@@ -813,6 +813,23 @@ pub(crate) mod tests {
         assert!(matches!(e, GraftError::Unavailable(m) if m.starts_with("no run to rebuild")));
     }
 
+    #[test]
+    fn live_fool_reward_rebuilds_on_the_fool_build() {
+        let state = json!({
+            "type": "advice_request",
+            "advice_for": "card_reward",
+            "seed": "FOOLTEST",
+            "act": 1,
+            "floor": 1,
+            "run_state": {"character": "FOOL", "ascension": 10, "hp": 60, "max_hp": 77}
+        });
+        let (rm, _) = graft_run(&state, "v0.113.0").expect("rebuild the live Fool run");
+        assert_eq!(
+            rm.run_state.character_id,
+            sts2_core::potions::CharacterId::Fool
+        );
+    }
+
     /// A run's act map as the agent sends it: the mod's map (flat `nodes`
     /// without the start, `current`, `visited`, `boss`) with the boss ids the
     /// screen shows.

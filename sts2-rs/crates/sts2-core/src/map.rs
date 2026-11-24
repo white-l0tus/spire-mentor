@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 /// (column, row) coordinate on the act-map grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapCoord {
     pub col: i32,
     pub row: i32,
@@ -54,6 +55,7 @@ impl MapCoord {
 /// history via [`crate::runstate::RunState::count_map_point_history_entries`].
 /// Bead `sts2-rs-2c0ze` (P9.2.m audit §2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapPointHistoryEntry {
     /// Map-node type as rolled at generation. Mirrors Python
     /// `MapPointHistoryEntry.map_point_type`.
@@ -227,6 +229,7 @@ impl MapPointType {
 /// `has_child_at`) live on `ActMap` in P9.1.b so they can read both
 /// endpoints atomically without aliasing.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct MapPoint {
     pub coord: MapCoord,
     pub point_type: MapPointType,
@@ -273,6 +276,7 @@ impl MapPoint {
 /// `start` / `boss` are `Option<MapPointIdx>` until the generator
 /// fills them in; an empty `ActMap::new(n)` has neither set.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct ActMap {
     pub points: Vec<MapPoint>,
     /// Coord → index into `points`. Mirrors Python's `_grid` dict.

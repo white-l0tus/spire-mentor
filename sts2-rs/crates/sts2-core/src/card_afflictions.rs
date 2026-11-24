@@ -23,6 +23,7 @@ use crate::cards::CardType;
 // the derived order is declaration order — arbitrary but stable, which is all
 // the sort needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum CardAfflictionKind {
     /// `MegaCrit.Sts2.Core.Models.Afflictions/Bound.cs`.
     Bound,
@@ -63,6 +64,7 @@ pub enum CardAfflictionKind {
 /// `CardAffliction` `Copy` is the design goal so it lives inline on
 /// `Card` with no allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct CardAffliction {
     pub kind: CardAfflictionKind,
     /// Stack count. Mirrors `AfflictionModel._amount`.

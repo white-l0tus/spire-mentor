@@ -520,3 +520,23 @@ mod tests {
         m.push((K::A, 4));
     }
 }
+
+#[cfg(feature = "boss-state")]
+impl<K: InlineKvKey + serde::Serialize, const N: usize> serde::Serialize for InlineKv<K, N> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+#[cfg(feature = "boss-state")]
+impl<'de, K: InlineKvKey + serde::Deserialize<'de>, const N: usize> serde::Deserialize<'de>
+    for InlineKv<K, N>
+{
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let pairs = Vec::<(K, i32)>::deserialize(d)?;
+        if pairs.len() > N {
+            return Err(serde::de::Error::custom("too many card modifiers"));
+        }
+        Ok(pairs.into_iter().collect())
+    }
+}

@@ -439,6 +439,7 @@ macro_rules! define_uid {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(transparent)]
+        #[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
         pub struct $name(pub NonZeroU32);
 
         impl $name {

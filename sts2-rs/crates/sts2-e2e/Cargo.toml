@@ -11,7 +11,12 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+boss-state = ["sts2-core/boss-state", "dep:ciborium", "dep:flate2"]
+
 [dependencies]
+ciborium = { version = "0.2", optional = true }
+flate2 = { version = "1", optional = true }
 sts2-core = { workspace = true }
 sts2-content = { workspace = true }
 sts2-wire = { workspace = true }
@@ -27,3 +32,7 @@ sts2-srchash = { path = "../sts2-srchash" }
 
 [dev-dependencies]
 flate2 = "1"
+
+[[example]]
+name = "compact_boss"
+required-features = ["boss-state"]

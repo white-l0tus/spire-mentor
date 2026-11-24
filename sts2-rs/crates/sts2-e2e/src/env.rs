@@ -2068,3 +2068,6 @@ mod claws_tests {
         assert!(ids[2..].iter().all(|&c| c == CardId::Maul));
     }
 }
+
+#[cfg(feature = "boss-state")]
+pub mod boss_state;

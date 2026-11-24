@@ -31,6 +31,7 @@
 /// (`LostWisp` shared, `TrashHeap` shared); per-act sub-beads
 /// (`6ynt.4.2`–`6ynt.4.7`) fill the remaining ~61 entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum EventId {
     /// `LostWisp` — shared event (acts 0/1/2). Choices:
     /// `claim` (gain `LOST_WISP` relic + `Decay` curse) /

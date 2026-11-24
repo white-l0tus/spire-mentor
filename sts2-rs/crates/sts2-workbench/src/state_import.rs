@@ -90,6 +90,7 @@ const CHARACTER_ID_TO_DISPLAY: &[(&str, &str)] = &[
     ("DEFECT", "Defect"),
     ("NECROBINDER", "Necrobinder"),
     ("REGENT", "Regent"),
+    ("FOOL", "Fool"),
 ];
 
 fn character_display_name(character_id: &str) -> Option<&'static str> {

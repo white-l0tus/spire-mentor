@@ -43,7 +43,7 @@ pub enum GameVersion {
     V0_111_0,
     /// v0.113.0 — the Steam `public-beta` build (commit `16ac0fe3`). Same
     /// seeding as v0.111.0; content differences branch on `>= V0_113_0`.
-    #[serde(rename = "v0.113.0")]
+    #[serde(rename = "v0.113.0", alias = "v0.113.1")]
     V0_113_0,
 }
 
@@ -360,6 +360,13 @@ mod tests {
         assert_eq!(json, "\"v0.111.0\"");
         let back: GameVersion = serde_json::from_str("\"v0.107.1\"").unwrap();
         assert_eq!(back, GameVersion::V0_107_1);
+    }
+
+    #[test]
+    fn saved_hotfix_build_uses_the_same_rules_as_a_new_run() {
+        let saved: GameVersion = serde_json::from_str(r#""v0.113.1""#).unwrap();
+        assert_eq!(Ok(saved), "v0.113.1".parse::<GameVersion>());
+        assert_eq!(serde_json::to_string(&saved).unwrap(), r#""v0.113.0""#);
     }
 
     // ── Seed derivation (GH #788) ───────────────────────────────────────

@@ -25,6 +25,7 @@
 /// by this enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[allow(non_camel_case_types)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum RelicId {
     /// `RelicId.BURNING_BLOOD` in Python.
     BurningBlood,

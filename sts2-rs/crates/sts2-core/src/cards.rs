@@ -82,6 +82,7 @@ pub const fn run_persistent_scaled_stat(id: CardId) -> Option<RunScaledStat> {
 // replaced (`crate::energy_cost`). The one move is `StarCostFreeThisTurn`,
 // 31 -> 4, which gives a gated key its own "may be nonzero" bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum VarKey {
     /// Stacked extra damage for Rampage. Python: `combat_vars["damage"]`.
     RampageDamage = 0,
@@ -327,6 +328,7 @@ pub enum VarKey {
 // reward-object surface in `run/reward_objects.py`. Add new variants here
 // when the Python pin grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum EnchantmentId {
     // --- Static (apply-time) keyword / cost mutators -------------------
     /// Adds `innate` + `retain`. Attack/Skill only.
@@ -600,6 +602,7 @@ impl CardTag {
 /// enum past 8 variants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct CardTags(pub u16);
 
 impl CardTags {
@@ -678,6 +681,7 @@ impl CardTags {
 /// It used to be folded into `Skill`, which made every `== Skill` check
 /// match them where C#'s `Type == CardType.Skill` does not (GH #1111).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum CardType {
     Attack,
     Skill,
@@ -710,6 +714,7 @@ impl CardType {
 /// the five distinct semantics relevant for Phase-1 starter cards. The
 /// `Self_` spelling avoids the `Self` keyword.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum TargetType {
     Enemy,
     AllEnemies,
@@ -769,6 +774,7 @@ pub fn effective_target_type(state: &crate::CombatState, card: &Card) -> TargetT
 /// bit copy. Keep the two in sync if either grows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeywordOverride(pub u8);
 
 impl KeywordOverride {
@@ -888,6 +894,7 @@ pub type CardEnchantments = crate::inline_kv::InlineKv<EnchantmentId, 6>;
 /// `InlineKv`'s manual `Hash` hashes its live prefix as a slice, exactly
 /// like the `SmallVec` it replaced, so the hash stream is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct Card {
     pub uid: CardUid,
     pub card_id: CardId,

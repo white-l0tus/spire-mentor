@@ -11,6 +11,7 @@ description = "Deterministic STS2 combat engine: state, hooks, commands, RNG, da
 workspace = true
 
 [features]
+boss-state = []
 # Bead sts2-rs-ung (P8-4): opt-in mimalloc global allocator. Default OFF
 # so library consumers don't have a transitive opinion on allocators.
 # Only sts2-bench opts in (`--features mimalloc`, default off). The sts2_rs

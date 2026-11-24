@@ -938,6 +938,23 @@ fn ascenders_bane_card() -> crate::cards::Card {
 }
 
 impl RunManager {
+    /// Whether a map move is free of suspended room or reward continuations.
+    /// Boss-entry checkpoints regenerate the manager at this boundary.
+    #[cfg(feature = "boss-state")]
+    #[must_use]
+    pub fn is_boss_checkpoint_boundary(&self) -> bool {
+        self.phase == Phase::MapChoice
+            && !self.pending_boss_act_advance
+            && !self.pending_run_win
+            && !self.resume_event_after_rewards
+            && self.resume_shop_after_rewards.is_none()
+            && self.parasol_resume.is_none()
+            && !self.resume_rest_site_after_rewards
+            && self.pending_choose_screen_post_add.is_empty()
+            && self.reward_screen.is_none()
+            && self.outer_reward_screens.is_empty()
+    }
+
     /// Construct a new run for `character_id` seeded by `seed`.
     /// Ascension defaults to 0 (the only ascension level at pin
     /// `01c094d`); use [`Self::with_ascension`] when the A1-A10

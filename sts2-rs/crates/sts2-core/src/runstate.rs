@@ -109,6 +109,7 @@ pub const WEARY_TRAVELER_HEAL_MULTIPLIER: f64 = 0.8;
 /// `sts2-content`'s richer `RelicRarity`) because the workspace dep
 /// direction is `content → core`. Bead `sts2-rs-l9vkh` (P9.2.r).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum RelicRarity {
     /// `RelicRarity.COMMON` — base-tier reward relic.
     Common,
@@ -252,6 +253,7 @@ impl RelicRarity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum RoomType {
     /// Engine-side catch-all when a caller doesn't yet have a real
     /// room category. No Python equivalent.
@@ -287,6 +289,7 @@ pub enum RoomType {
 /// and preserves the original "set current_room + fire
 /// `after_room_entered`" behaviour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct Room {
     /// Category of this room.
     pub room_type: RoomType,
@@ -1030,6 +1033,7 @@ pub const PUMPKIN_CANDLE_KINDLE_AMOUNT: i32 = 5;
 ///
 /// Bead `sts2-rs-ekf4j`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum RestSiteOption {
     /// Heal floor(max_hp * 0.3). Always available.
     Rest,

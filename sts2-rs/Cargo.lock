@@ -2241,6 +2241,7 @@ dependencies = [
 name = "sts2-e2e"
 version = "0.0.1"
 dependencies = [
+ "ciborium",
  "flate2",
  "half",
  "serde",

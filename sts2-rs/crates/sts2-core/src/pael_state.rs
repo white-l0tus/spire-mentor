@@ -32,6 +32,7 @@
 /// sacrificed. Pael relics check / mutate these counters via the
 /// run-state accessor methods.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct PaelState {
     /// Pet maturity level. Mirrors a future `pael_pet_level: int` slot.
     /// Incremented by [`crate::runstate::RunState::pael_level_up`];

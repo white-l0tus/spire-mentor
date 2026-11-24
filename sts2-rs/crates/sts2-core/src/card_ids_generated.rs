@@ -27,6 +27,7 @@
 /// base and `+` variants. Enchantments live in `Card::enchantments`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[allow(non_camel_case_types)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum CardId {
     /// `CardId.STRIKE_IRONCLAD` in Python.
     StrikeIronclad,

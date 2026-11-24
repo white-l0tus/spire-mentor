@@ -149,6 +149,7 @@ const SCARCITY_CARD_UPGRADE_ODD_SCALING: f64 = 0.125;
 /// named constants only (no NaN reachable), so bitwise comparison is
 /// total and lets the containing `RunState` keep its derived `Eq`.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 struct RarityOdds {
     common: f32,
     uncommon: f32,
@@ -173,6 +174,7 @@ impl Eq for RarityOdds {}
 /// non-rare rolls increment by `rarity_growth` capped at
 /// [`MAX_RARITY_OFFSET`]. Boss rolls bypass the offset entirely.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct CardRarityOdds {
     /// Ascension level (gates the scarcity branch). Identity at the
     /// current pin; honored here for parity once ascension scaling
@@ -590,6 +592,7 @@ pub const POTION_REWARD_SWING: f32 = 0.10;
 ///
 /// Bead `sts2-rs-vk9av`.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct PotionRewardOdds {
     /// Live drop probability (excluding elite bonus). Starts at
     /// [`POTION_REWARD_INITIAL_VALUE`].

@@ -182,6 +182,7 @@ pub fn parse_character(s: &str) -> Result<CharacterId, String> {
         "defect" => Ok(CharacterId::Defect),
         "regent" => Ok(CharacterId::Regent),
         "necrobinder" => Ok(CharacterId::Necrobinder),
+        "fool" => Ok(CharacterId::Fool),
         other => Err(format!("unknown character '{other}'")),
     }
 }

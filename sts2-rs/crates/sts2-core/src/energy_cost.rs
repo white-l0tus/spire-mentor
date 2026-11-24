@@ -59,6 +59,7 @@ impl CostExpiry {
 /// One C# `LocalCostModifier`: an amount and a flag byte. `Ord` is a plain
 /// total order (amount, then flags) for sorting identity keys.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct LocalCostMod {
     amount: i8,
     flags: u8,
@@ -194,6 +195,22 @@ pub struct CardEnergyCost {
     base: i8,
     len: u8,
     mods: [LocalCostMod; MAX_COST_MODS],
+}
+
+#[cfg(feature = "boss-state")]
+impl serde::Serialize for CardEnergyCost {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.base(), self.mods()).serialize(serializer)
+    }
+}
+
+#[cfg(feature = "boss-state")]
+impl<'de> serde::Deserialize<'de> for CardEnergyCost {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (base, mods) = <(i8, Vec<LocalCostMod>)>::deserialize(deserializer)?;
+        Self::from_raw(base, &mods)
+            .ok_or_else(|| serde::de::Error::custom("too many cost modifiers"))
+    }
 }
 
 impl Default for CardEnergyCost {

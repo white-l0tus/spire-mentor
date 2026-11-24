@@ -84,6 +84,7 @@ pub enum PotionTargetType {
 /// so the (eventual) parity exporter walks the same sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub enum PotionKind {
     // ── Common (20) ─────────────────────────────────────────────────
     AttackPotion,

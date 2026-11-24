@@ -83,6 +83,7 @@ pub fn fallback_order(rt: RoomType) -> u8 {
 // from named constants only (no NaN reachable) and mutated by adding
 // those same constants, so bitwise comparison is total and lets the
 // containing `RunState` keep its derived `Eq`.
+#[cfg_attr(feature = "boss-state", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnknownMapPointOdds {
     /// Live odds per room type — the value compared against the roll.
     pub current: BTreeMap<RoomType, f32>,
