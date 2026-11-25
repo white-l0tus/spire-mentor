@@ -429,6 +429,7 @@ Observation fixes (adapter):
   - Hits stop counting once the target is dead (C# `if (!Dead(f)) Add`). The target's death check includes the card's own damage and Intangible's 1-per-hit cap.
   - Auto-play block includes `BlockGains` (Cho Limbs twice; Cho Firm twice with arrows).
 - **One hover record per canonical model** (LS02747 step 427, LS02781 step 444; first reported as item state diffs on the fresh sets `d9`/`d10`). C# `Observation.Ref` caches records by object, so two Future of Potions options offering the same potion share one hover record. The adapter now caches event-option hover records (relic, potion, static card) per frame.
+- **Pael's Wing counter** (LS02758 step 244, relic 1: C# 1, Rust 0). `ShowCounter` is always true and `DisplayAmount` = `RewardsSacrificed % Sacrifices(2)`. The adapter reads the engine's `pael_state.sacrificed_count`, a run-level counter.
 
 ## Reproduce
 
