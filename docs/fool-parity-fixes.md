@@ -438,6 +438,7 @@ Observation fixes (adapter):
   - `CardGains` energy and draw are multiplied by plays, as in C# (Double Energy is `left × (2^plays − 1)`).
   - Replays drop Aim and Quietus (C# `PdNoAim`) in both the candidate's own damage (Twin Shot 40, not 52) and the end-turn knapsack (Infested Prism monster 18).
 - **Unpowered damage vars and zero hits** (LS02620 step 685). Capture Spirit, Cacophony and God Byrd carry `DamageVar(…, Unpowered)`, so Strength does not apply (Capture Spirit 3, not 4). `CalculatedHits` may be 0: Barrage with no orbs hits nothing, as in C# version 13.
+- **Replays from enchantments** (LS02748 steps 515–602, `cs_only CARDMOD:REPLAY`). C# `Cards.cs` emits `CARDMOD:REPLAY` from `GetEnchantedReplayCount`, which includes Glam (while unused) and Spiral, on every card record: hand, deck, run screens and card rewards. The adapter emitted only `base_replay_count`, and only on combat cards.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
