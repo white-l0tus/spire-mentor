@@ -128,10 +128,19 @@ pub(crate) fn play_wah_cho(state: &mut CombatState, t: Option<CreatureUid>) -> E
 }
 
 /// `WahChoKi.cs`: `GainBlock` (9, +3), the attack (9, +3), `Draw(1 (+1))`.
+/// v0.114.0 swaps the first two: the attack (8, +2), then `GainBlock` (8, +2)
+/// (`WahChoKi.cs:45-48`). The block reads the card after the attack, so a
+/// kill that ends Dampen (Magi Knight) grants the re-upgraded block
+/// (lockstep LS02700 step 518: C# 11, Rust 9).
 pub(crate) fn play_wah_cho_ki(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "WahChoKi");
-    card_effects::gain_block_player(state, current_block(state));
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+        card_effects::gain_block_player(state, current_block(state));
+    } else {
+        card_effects::gain_block_player(state, current_block(state));
+        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    }
     let n = var(state, 1, 2);
     draw_then(state, n, DrawThen::None);
     EffectResult::Resolved

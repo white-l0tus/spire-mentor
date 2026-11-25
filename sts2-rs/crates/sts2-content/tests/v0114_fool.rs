@@ -429,3 +429,23 @@ fn happy_flower_grants_in_the_early_turn_start_pass_from_v0114() {
         assert_eq!(s.player.energy, energy, "{v:?}");
     }
 }
+
+/// v0.114.0 `WahChoKi.cs:45-48` attacks before `GainBlock` (v0.113.0 gained
+/// block first). Against Thorns the order shows: block first soaks the
+/// reflected hit, attack first takes it on HP. Lockstep LS02700 step 518: the
+/// attack killed Magi Knight, Dampen's removal re-upgraded the card, and C#
+/// gained the upgraded block (11) where Rust had already gained the
+/// downgraded one (9).
+#[test]
+fn wah_cho_ki_attacks_before_block_on_v0114() {
+    for (version, hp, block) in [(V113, 80, 9 - 3), (V114, 80 - 3, 8)] {
+        let mut s = fresh(version);
+        add_enemy_power(&mut s, 50, PowerKind::Thorns, 3);
+        play(&mut s, CardId::WahChoKi, false, Some(0));
+        assert_eq!(
+            (s.player.current_hp, s.player.block),
+            (hp, block),
+            "{version:?}"
+        );
+    }
+}
