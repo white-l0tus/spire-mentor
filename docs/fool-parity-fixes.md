@@ -432,6 +432,7 @@ Observation fixes (adapter):
 - **Pael's Wing counter** (LS02758 step 244, relic 1: C# 1, Rust 0). `ShowCounter` is always true and `DisplayAmount` = `RewardsSacrificed % Sacrifices(2)`. The adapter reads the engine's `pael_state.sacrificed_count`, a run-level counter.
 - **Relic rider damage feeds `hl`** (LS02576 step 461, candidates 10–11 on skills: C# 0/38, Rust 2–14/24–36). C# `RelicRiders` adds Letter Opener's 5 to each enemy's hp lost this step, and the end-of-turn sure hits (Parrying Shield here) then finish the 9-HP Louse Progenitor. The adapter now adds the rider damage to `hl` in `cand_loss` (`relic_rider_hits`).
 - **Relic additive damage with no living enemy** (LS02592 step 909, Strike 16: C# 9, Rust 6). With the only enemy reviving, C# `Hook.ModifyDamage(target: null)` still adds Strike Dummy's +3. The adapter's `card_damage` skipped relic additives when no living enemy was available as the context target. It now falls back to the first enemy slot.
+- **Replayed block without Stretch** (LS02610 step 551, Wah Cho and Cho Firm candidate 8 under Ki Verse: C# 16/19, Rust 14/17). C# `PbNoStretch` takes the floored block with and without Stretch and subtracts the difference (Wah Cho 10 − (10 − 2) = 2; Cho Ki keeps the full value). The adapter subtracted the raw Stretch amount, which drove the replay's block to 0 under Frail.
 
 ## Reproduce
 
