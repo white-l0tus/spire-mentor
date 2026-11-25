@@ -447,6 +447,7 @@ Observation fixes (adapter):
 - **Spiraling Whirlpool heal is a decimal** (LS02591 step 40, event option 8: C# 25.41, Rust 25). `CalculateVars` sets `Heal` = MaxHp × 0.33 without rounding.
 - **Simpleton's end-of-turn auto-plays** (LS02594 steps 361/382: candidates 10–11, character 17/19, monster 16–17). C# `SimpletonPlays` picks the cheapest playable group in hand for each stack: the first card when the group is identical, the whole group when it fits the remaining stacks, otherwise nothing more. These cards leave the hand's end-of-turn effects (and Regret's count). Their block (with `BlockGains`) and damage (all enemies, or a single target when one enemy is hittable, else spread) join the end-of-turn sure and passive damage. Ported as `simpleton_plays` in `end_turn_preview`.
 - **Decimal event vars** (LS02575 step 21, Jungle Maze: C# 154.73/43.0993, Rust 154/43; LS02566 step 94, Wuppy in Trouble: 2.25, not 2). Jungle Maze adds the event RNG's `NextFloat(±15)` to its gold bases. The engine already kept the exact decimal and now exposes it as `events::act2_hive::jungle_maze_gold_decimal`. Wuppy's `GetHpLoss` is CurrentHp × 0.05.
+- **Judgement executes** (LS02593 step 118, candidate 7: C# 1, Rust 0). C# `Fool.cs` treats a living target at or below `Threshold` HP as killed (`Judgement.OnPlay` sets HP to 0). It now counts in candidate 7 and leaves candidate 10.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
