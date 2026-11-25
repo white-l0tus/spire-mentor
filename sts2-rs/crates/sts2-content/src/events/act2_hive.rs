@@ -1165,6 +1165,16 @@ fn jungle_maze_gold_exact(rs: &RunState) -> ((i128, i128), (i128, i128)) {
     jungle_maze_gold_exact_for(&rs.rng)
 }
 
+/// The exact `(SoloGold, JoinForcesGold)` decimals as floats — what C# keeps
+/// in the event's `DynamicVars` and an observation encoder reads (the
+/// screen's numbers before `PlayerCmd.GainGold` truncates).
+#[must_use]
+pub fn jungle_maze_gold_decimal(rs: &RunState) -> (f64, f64) {
+    let ((sn, sd), (jn, jd)) = jungle_maze_gold_exact(rs);
+    #[allow(clippy::cast_precision_loss)]
+    (sn as f64 / sd as f64, jn as f64 / jd as f64)
+}
+
 /// [`jungle_maze_gold`] off a run's RNG set alone: `(SoloGold,
 /// JoinForcesGold)` as the screen shows them. A seedless rebuild searches
 /// placeholder seeds with it for the pair the screen rolled, without
