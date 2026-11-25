@@ -430,6 +430,7 @@ Observation fixes (adapter):
   - Auto-play block includes `BlockGains` (Cho Limbs twice; Cho Firm twice with arrows).
 - **One hover record per canonical model** (LS02747 step 427, LS02781 step 444; first reported as item state diffs on the fresh sets `d9`/`d10`). C# `Observation.Ref` caches records by object, so two Future of Potions options offering the same potion share one hover record. The adapter now caches event-option hover records (relic, potion, static card) per frame.
 - **Pael's Wing counter** (LS02758 step 244, relic 1: C# 1, Rust 0). `ShowCounter` is always true and `DisplayAmount` = `RewardsSacrificed % Sacrifices(2)`. The adapter reads the engine's `pael_state.sacrificed_count`, a run-level counter.
+- **Relic rider damage feeds `hl`** (LS02576 step 461, candidates 10–11 on skills: C# 0/38, Rust 2–14/24–36). C# `RelicRiders` adds Letter Opener's 5 to each enemy's hp lost this step, and the end-of-turn sure hits (Parrying Shield here) then finish the 9-HP Louse Progenitor. The adapter now adds the rider damage to `hl` in `cand_loss` (`relic_rider_hits`).
 
 ## Reproduce
 
