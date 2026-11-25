@@ -453,6 +453,8 @@ Observation fixes (adapter):
   - Poison power 12–13: C# `PoisonNext`, the HP the next enemy-turn poison takes (min(amount, 1 + Accelerant) ticks, each through the damage hooks; Slippery makes each tick 1, Buffer absorbs one, Hardened Shell caps the total) and whether that kills.
   - Card 18 (Sly) uses the versioned `card_sly_in`; Haze lost Sly in v0.111.0.
 - **Upgraded options on choose-a-card screens** (LS02806 step 60, an interface stop on the fresh set `k11`: Brain Leech's Share Knowledge offered Tune+ under Frozen Egg; C# candidate `aux (1,)`, Rust `(0,)`). The engine already upgrades the slate (`offer_card_slate` → `TryModifyCardRewardOptionsLate`; test `brain_leech_share_knowledge_frozen_egg_upgrades_powers` pins it). The adapter's `ChooseCard` candidate ignored `card_reward_upgraded_flags`.
+- **Combats won counted per combat identity** (LS02869 step 411, header 12: C# 19, Rust 18, then every later frame; 1092 frames on `k14`). A fight that starts and ends within one step (no undecided combat frame) never set the adapter's live-combat flag. The adapter now counts a won combat once per identity (combat RNG seed and counter, round, enemies).
+- **Lava Lamp's took-damage flag** (LS02873 step 597, relic 6): `TookDamageThisCombat` (engine counter 1) shows in combat and on the screens after it, until the next room clears it.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
