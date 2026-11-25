@@ -428,7 +428,7 @@ Observation fixes (adapter):
   - Damage uses the printed value. A draw-pile card's preview does not run global hooks (`CardModel.UpdateDynamicVarPreview`), so Wah Hammer counts 9, not 18 with its Impaled ×2.
   - Hits stop counting once the target is dead (C# `if (!Dead(f)) Add`). The target's death check includes the card's own damage and Intangible's 1-per-hit cap.
   - Auto-play block includes `BlockGains` (Cho Limbs twice; Cho Firm twice with arrows).
-- **One hover record per canonical model** (LS02747 step 427, LS02781 step 444; first reported as item state diffs on the fresh sets `d9`/`d10`). C# `Observation.Ref` caches records by object, so two Future of Potions options offering the same potion share one hover record. The adapter now caches event-option hover records (relic, potion, static card) per frame.
+- **One hover record per canonical model** (LS02747 step 427, LS02781 step 444; first reported as item state diffs on the fresh sets `d9`/`d10`). C# `Observation.Ref` caches records by object, so two Future of Potions options offering the same potion share one hover record. The adapter now caches event-option hover records per frame for relics and potions only. A first version also cached cards and broke Trial (LS02640 step 535 and four other seeds, `cs_only CARD.DOUBT`), because C# builds a fresh card per option.
 - **Pael's Wing counter** (LS02758 step 244, relic 1: C# 1, Rust 0). `ShowCounter` is always true and `DisplayAmount` = `RewardsSacrificed % Sacrifices(2)`. The adapter reads the engine's `pael_state.sacrificed_count`, a run-level counter.
 - **Relic rider damage feeds `hl`** (LS02576 step 461, candidates 10–11 on skills: C# 0/38, Rust 2–14/24–36). C# `RelicRiders` adds Letter Opener's 5 to each enemy's hp lost this step, and the end-of-turn sure hits (Parrying Shield here) then finish the 9-HP Louse Progenitor. The adapter now adds the rider damage to `hl` in `cand_loss` (`relic_rider_hits`).
 - **Relic additive damage with no living enemy** (LS02592 step 909, Strike 16: C# 9, Rust 6). With the only enemy reviving, C# `Hook.ModifyDamage(target: null)` still adds Strike Dummy's +3. The adapter's `card_damage` skipped relic additives when no living enemy was available as the context target. It now falls back to the first enemy slot.
@@ -438,6 +438,7 @@ Observation fixes (adapter):
   - `CardGains` energy and draw are multiplied by plays, as in C# (Double Energy is `left × (2^plays − 1)`).
   - Replays drop Aim and Quietus (C# `PdNoAim`) in both the candidate's own damage (Twin Shot 40, not 52) and the end-turn knapsack (Infested Prism monster 18).
 - **Unpowered damage vars and zero hits** (LS02620 step 685). Capture Spirit, Cacophony and God Byrd carry `DamageVar(…, Unpowered)`, so Strength does not apply (Capture Spirit 3, not 4). `CalculatedHits` may be 0: Barrage with no orbs hits nothing, as in C# version 13.
+- Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
 
