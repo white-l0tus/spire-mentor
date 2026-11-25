@@ -403,6 +403,12 @@ fn melody_tracking_follows_the_history() {
     assert_eq!(fool::melodies_this_turn(&state), 2);
     assert_eq!(fool::melody_cards_played_this_turn(&state), 3);
     assert_eq!(fool::started_this_turn(&state, CardTag::Wah), 2);
+    // An extra player turn starts in the same combat round.
+    state.combat_log.extra_turns_taken_this_combat += 1;
+    assert_eq!(fool::melodies_this_turn(&state), 0);
+    fool::note_play_started(&mut state, wah);
+    assert!(fool::is_first_play_this_turn(&state, CardTag::Wah));
+    fool::note_play_finished(&mut state, wah);
     state.round = 2;
     assert_eq!(fool::melodies_this_turn(&state), 0);
     assert!(!fool::played_this_turn(&state, CardTag::Wah));
@@ -479,6 +485,24 @@ fn whittling_knife_aims_on_shuffle() {
     let _ = dispatch_after_shuffle_bus(&mut state, &ctx);
     let _ = dispatch_after_shuffle_bus(&mut state, &ctx);
     assert_eq!(aim(&state), 10);
+}
+
+#[test]
+fn whittling_knife_grants_aim_once_on_card_effect_reshuffle() {
+    let (mut state, _) = fresh();
+    add_relic(&mut state, sts2_core::RelicKind::WhittlingKnife);
+    let first = add_card(&mut state, CardId::DeepStretch);
+    let second = add_card(&mut state, CardId::FoolishShot);
+    state.player.hand.clear();
+    state.player.draw.push(first);
+    state.player.discard.push(second);
+
+    assert_eq!(sts2_core::cards::draw_via_state(&mut state, 1), 1);
+    assert_eq!(aim(&state), 0);
+    assert_eq!(sts2_core::cards::draw_via_state(&mut state, 1), 1);
+    assert_eq!(aim(&state), 5);
+    assert_eq!(sts2_core::cards::draw_via_state(&mut state, 1), 0);
+    assert_eq!(aim(&state), 5);
 }
 
 /// `ConductorsBaton.AfterCardPlayed`: once three distinct melodies were

@@ -306,6 +306,7 @@ pub fn pending_choice_to_bridge_value(pc: &PendingChoice, cards: &[Card]) -> Val
         crate::ChoiceKind::ApplySlyInHand => "apply_sly_in_hand",
         crate::ChoiceKind::ApplyEtherealInHand => "apply_ethereal_in_hand",
         crate::ChoiceKind::TransformInHandToMinionStrike => "transform_in_hand_to_minion_strike",
+        crate::ChoiceKind::TransformInHandToTheShot => "transform_in_hand_to_the_shot",
         crate::ChoiceKind::TransformInHandToMinionSacrifice => {
             "transform_in_hand_to_minion_sacrifice"
         }
@@ -317,6 +318,7 @@ pub fn pending_choice_to_bridge_value(pc: &PendingChoice, cards: &[Card]) -> Val
         crate::ChoiceKind::CloneChosenCardNextTurn => "clone_chosen_card_next_turn",
         crate::ChoiceKind::RetainAtTurnEnd => "retain_at_turn_end",
         crate::ChoiceKind::AutoPlaySkillFromHand => "auto_play_skill_from_hand",
+        crate::ChoiceKind::EntropyTransformInHand => "entropy_transform_in_hand",
     };
     json!({
         "type": "card_select",

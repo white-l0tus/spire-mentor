@@ -109,12 +109,20 @@ fn turn_start(
     state.phase = CombatPhase::PlayerTurnStart;
     state.round = 2;
     let _ = sts2_core::combat_loop::start_player_turn(&mut state);
-    assert!(state.pending_choice.is_none(), "{:?}", state.pending_choice);
     (state, blade)
 }
 
 fn furnace_forges_before_entropy_transforms(version: GameVersion) {
-    let (state, blade) = turn_start(version, 5, true);
+    let (mut state, blade) = turn_start(version, 5, true);
+    let choice = state
+        .pending_choice
+        .as_ref()
+        .expect("interactive Entropy selection");
+    assert_eq!(choice.kind, sts2_core::ChoiceKind::EntropyTransformInHand);
+    assert_eq!(choice.options[0].card_uid, Some(blade));
+    assert_eq!(state.cards[blade.get() as usize - 1].base_damage, 20);
+    sts2_core::resolve_choice_atomic_apply(&mut state, &[0]);
+    assert!(state.pending_choice.is_none());
     assert!(
         blades(&state).is_empty(),
         "{version:?}: Furnace forged onto the held blade, then Entropy transformed it; \
@@ -155,6 +163,16 @@ fn assert_transform_then_fresh_blade(state: &CombatState, blade: sts2_core::Card
     assert_ne!(now[0], blade);
     assert_eq!(state.cards[now[0].0.get() as usize - 1].base_damage, 20);
     assert_eq!(state.player.hand.len(), hand);
+}
+
+#[test]
+fn entropy_transforms_the_selected_card_even_if_it_is_not_first() {
+    let (mut state, blade) = turn_start(GameVersion::V0_113_0, 5, true);
+    let other = state.player.hand[1];
+    sts2_core::resolve_choice_atomic_apply(&mut state, &[1]);
+    assert!(state.pending_choice.is_none());
+    assert_eq!(state.player.hand[0], blade);
+    assert!(!state.player.hand.contains(&other));
 }
 
 /// No screen (the hand is the blade alone).

@@ -200,6 +200,20 @@ pub fn enchant_block_additive(card: &crate::cards::Card) -> i32 {
     total
 }
 
+/// Whether the card's one-shot enchantment is spent (C# `EnchantmentStatus.
+/// Disabled`, grey on the card face): Vigorous / Glam after their first play,
+/// Swift / Sown once their `AfterCardPlayed` disabled them.
+#[must_use]
+pub fn enchantment_disabled(card: &crate::cards::Card) -> bool {
+    let bits = card.combat_var(VarKey::EnchantmentUsed);
+    (card.has_enchantment(EnchantmentId::Vigorous) && bits & VIGOROUS_USED_BIT != 0)
+        || (card.has_enchantment(EnchantmentId::Glam) && bits & GLAM_USED_BIT != 0)
+        || (card.has_enchantment(EnchantmentId::Swift)
+            && bits & (SWIFT_USED_BIT | SWIFT_PENDING_BIT) != 0)
+        || (card.has_enchantment(EnchantmentId::Sown)
+            && bits & (SOWN_USED_BIT | SOWN_PENDING_BIT) != 0)
+}
+
 /// Extra plays the *played card's* enchantment grants (Spiral / Glam).
 ///
 /// C# `CardModel.GeneratePlayCount` (v0.107.1 `CardModel.cs:2016-2021`,

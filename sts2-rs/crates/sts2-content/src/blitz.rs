@@ -272,6 +272,7 @@ pub fn give_neow_rewards(rs: &mut RunState) {
                 options: cards,
                 pick,
                 min_pick: pick,
+                picked: Vec::new(),
             });
     }
 }

@@ -2925,7 +2925,7 @@ fn reshuffle_rank(card_id: CardId) -> u16 {
         // LATEST build, or a v0.113 card (MyShinies) indexes past the end.
         // Adding names only shifts ranks uniformly; the relative order of
         // older cards, which is all the sort compares, is unchanged.
-        let all = CardId::all_for(crate::GameVersion::V0_113_0);
+        let all = CardId::all_for(crate::GameVersion::V0_114_0);
         let mut by_name: Vec<CardId> = all.clone();
         by_name.sort_by(|a, b| card_model_entry(*a).cmp(card_model_entry(*b)));
         // `presort_small_stable` packs a rank into 10 bits, below 1023.
@@ -4776,7 +4776,7 @@ mod tests {
     ///    `UnstableShuffle` (no pre-sort).
     #[test]
     fn compare_ranks_cover_the_v0113_only_cards() {
-        for id in CardId::V0113_ONLY {
+        for id in CardId::V0113_ONLY.into_iter().chain(CardId::V0114_ONLY) {
             let c = Card {
                 card_id: id,
                 ..Card::pod_defaults()

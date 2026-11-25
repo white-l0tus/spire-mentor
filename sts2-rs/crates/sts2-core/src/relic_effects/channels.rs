@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// re-indexing the card store. Tag plumbing landed with bead
 /// `sts2-rs-3f8`; the per-instance enchantment / upgrade state lives on
 /// the `Card` POD in `crate::cards` and is reached via `card_uid`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CardEventCtx {
     /// Stable identity of the played card.
     pub card_id: crate::cards::CardId,

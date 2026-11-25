@@ -48,7 +48,170 @@ pub fn spec_for(spec: CardSpec, version: GameVersion) -> CardSpec {
     if !is_v0113(version) {
         return spec;
     }
-    v0113_spec(spec).unwrap_or(spec)
+    let spec = v0113_spec(spec).unwrap_or(spec);
+    if !is_v0114(version) {
+        return spec;
+    }
+    v0114_spec(spec).unwrap_or(spec)
+}
+
+/// The v0.114.0 spec of a card whose spec-level metadata changed against
+/// v0.113.0 (`s` is already the v0.113.0 spec), `None` for an unchanged
+/// card. Each arm cites `sts2-wiki/decompiled/v0.114.0/MegaCrit.Sts2.Core.Models.Cards/<File>.cs`.
+fn v0114_spec(mut s: CardSpec) -> Option<CardSpec> {
+    use CardRarity as R;
+    match s.id {
+        // ArrowStab.cs: cost 1 -> 2, DamageVar 9 -> 13 (+ AimPower 6).
+        CardId::ArrowStab => {
+            s.cost = 2;
+            s.base_damage = 13;
+        }
+        // Florescence.cs: cost 0 -> 1, no longer Exhaust (now a Transform).
+        CardId::Florescence => {
+            s.cost = 1;
+            s.keywords = s.keywords.without(CardKeywords::EXHAUST);
+        }
+        // Growth.cs: a BlockVar 8 card now.
+        CardId::Growth => s.base_block = 8,
+        // HeavyShot.cs: Common -> Uncommon, DamageVar 20 -> 16.
+        CardId::HeavyShot => {
+            s.rarity = R::Uncommon;
+            s.base_damage = 16;
+        }
+        // MythicForm.cs: gains Ethereal (the upgrade removes it).
+        CardId::MythicFormCard => s.keywords = s.keywords.with(CardKeywords::ETHEREAL),
+        // PunchOfJoy.cs: DamageVar 13 -> 14.
+        CardId::PunchOfJoy => s.base_damage = 14,
+        // Recall.cs: cost 1 -> 0, Exhaust + Retain.
+        CardId::Recall => {
+            s.cost = 0;
+            s.keywords = s
+                .keywords
+                .with(CardKeywords::EXHAUST)
+                .with(CardKeywords::RETAIN);
+        }
+        // TheShot.cs: cost 1 -> 0, Exhaust, flat DamageVar 20.
+        CardId::TheShot => {
+            s.cost = 0;
+            s.keywords = s.keywords.with(CardKeywords::EXHAUST);
+            s.base_damage = 20;
+        }
+        // Tune.cs: cost 2 -> 1.
+        CardId::TuneCard => s.cost = 1,
+        // WahChoKi.cs: cost 1 -> 2, Damage / Block 9 -> 8.
+        CardId::WahChoKi => {
+            s.cost = 2;
+            s.base_damage = 8;
+            s.base_block = 8;
+        }
+        // WahKi.cs: DamageVar 2 -> 3.
+        CardId::WahKi => s.base_damage = 3,
+        // Lullaby.cs: cost 0 -> 1.
+        CardId::LullabyCard => s.cost = 1,
+        // Quiver.cs: Rare -> Uncommon.
+        CardId::Quiver => s.rarity = R::Uncommon,
+        // ExplosiveArrows.cs: Rare -> Uncommon.
+        CardId::ExplosiveArrowsCard => s.rarity = R::Uncommon,
+        // Archery.cs: Uncommon -> Rare.
+        CardId::ArcheryCard => s.rarity = R::Rare,
+        // Motif.cs: Uncommon -> Rare.
+        CardId::MotifCard => s.rarity = R::Rare,
+        // ChoReady.cs: BlockVar 8 -> 7.
+        CardId::ChoReady => s.base_block = 7,
+        // ChoBarbs.cs: BlockVar 7 -> 8.
+        CardId::ChoBarbsCard => s.base_block = 8,
+        // ChoChorus.cs: BlockVar 12 -> 14.
+        CardId::ChoChorus => s.base_block = 14,
+        // ChoFirm.cs: BlockVar 6 -> 5.
+        CardId::ChoFirm => s.base_block = 5,
+        // Jest.cs: BlockVar 14 -> 15.
+        CardId::Jest => s.base_block = 15,
+        // Temperance.cs: BlockVar 30 -> 20.
+        CardId::Temperance => s.base_block = 20,
+        // Uproot.cs: cost 1 -> 0.
+        CardId::Uproot => s.cost = 0,
+        // ShowOff.cs: cost 1 -> 0.
+        CardId::ShowOffCard => s.cost = 0,
+        // MyShinies.cs: DamageVar 1 -> 2.
+        CardId::MyShinies => s.base_damage = 2,
+        // RepeatShot.cs: DamageVar 15 -> 13.
+        CardId::RepeatShot => s.base_damage = 13,
+        _ => return None,
+    }
+    Some(s)
+}
+
+/// `Some(delta)` for a card whose spec-level v0.114.0 upgrade differs from
+/// v0.113.0 (the inner `None` = no spec-level upgrade any more), `None`
+/// when the v0.113.0 answer still holds. Values are absolute.
+#[allow(clippy::unnecessary_wraps, clippy::too_many_lines)]
+fn v0114_upgrade_delta(card_id: CardId) -> Option<Option<CardUpgradeDelta>> {
+    let d = |cost: Option<i8>, dmg: Option<i32>, blk: Option<i32>, kw: Option<CardKeywords>| {
+        Some(CardUpgradeDelta {
+            cost,
+            base_damage: dmg,
+            base_block: blk,
+            keywords: kw,
+        })
+    };
+    Some(match card_id {
+        // ArrowStab.cs: Damage +2 (AimPower +2 in the handler).
+        CardId::ArrowStab => d(None, Some(15), None, None),
+        // Growth.cs: Block +3.
+        CardId::Growth => d(None, None, Some(11), None),
+        // HeavyShot.cs: Damage +1 (AimMultiplier +1 in the handler).
+        CardId::HeavyShot => d(None, Some(17), None, None),
+        // MythicForm.cs: OnUpgrade removes Ethereal.
+        CardId::MythicFormCard => d(None, None, None, Some(CardKeywords::NONE)),
+        // PunchOfJoy.cs: Damage +2 (Cards +1 in the handler).
+        CardId::PunchOfJoy => d(None, Some(16), None, None),
+        // Recall.cs: OnUpgrade removes Exhaust (keeps Retain); no cost change.
+        CardId::Recall => d(None, None, None, Some(CardKeywords::RETAIN)),
+        // TheShot.cs: Damage +5.
+        CardId::TheShot => d(None, Some(25), None, None),
+        // TrickShot.cs: Damage +2 (Cards +1 in the handler).
+        CardId::TrickShot => d(None, Some(14), None, None),
+        // Tune.cs: the upgrade is Cards +1, no cost change.
+        CardId::TuneCard => None,
+        // WahChoKi.cs: Damage / Block +2.
+        CardId::WahChoKi => d(None, Some(10), Some(10), None),
+        // WahKi.cs: Damage +1.
+        CardId::WahKi => d(None, Some(4), None, None),
+        // MelodicShot.cs: Damage +2, no cost change.
+        CardId::MelodicShot => d(None, Some(14), None, None),
+        // Lullaby.cs: the upgrade is LullabyPower +4, no Innate.
+        CardId::LullabyCard => None,
+        // Quiver.cs: the upgrade adds Innate.
+        CardId::Quiver => d(None, None, None, Some(CardKeywords::INNATE)),
+        // Simpleton.cs: the upgrade is SimpletonPower +1, no cost change.
+        CardId::SimpletonCard => None,
+        // ChoReady.cs: Block +2.
+        CardId::ChoReady => d(None, None, Some(9), None),
+        // ChoBarbs.cs: Block +2.
+        CardId::ChoBarbsCard => d(None, None, Some(10), None),
+        // ChoChorus.cs: Block +4.
+        CardId::ChoChorus => d(None, None, Some(18), None),
+        // ChoFirm.cs: Block +2.
+        CardId::ChoFirm => d(None, None, Some(7), None),
+        // Jest.cs: Block +4.
+        CardId::Jest => d(None, None, Some(19), None),
+        // Temperance.cs: Block +5.
+        CardId::Temperance => d(None, None, Some(25), None),
+        // WahHammer.cs: Damage +2.
+        CardId::WahHammer => d(None, Some(11), None, None),
+        // MyShinies.cs: Damage +1.
+        CardId::MyShinies => d(None, Some(3), None, None),
+        // RepeatShot.cs: Damage +3 (was +5).
+        CardId::RepeatShot => d(None, Some(16), None, None),
+        _ => return None,
+    })
+}
+
+/// `true` from game build v0.114.0 on.
+#[inline]
+#[must_use]
+pub fn is_v0114(version: GameVersion) -> bool {
+    version >= GameVersion::V0_114_0
 }
 
 /// `true` from game build v0.113.0 on.
@@ -249,6 +412,11 @@ fn v0111_spec(mut s: CardSpec) -> Option<CardSpec> {
 /// [`super::card_upgrades_generated::upgrade_delta`]).
 #[must_use]
 pub fn upgrade_delta_for(card_id: CardId, version: GameVersion) -> Option<CardUpgradeDelta> {
+    if is_v0114(version) {
+        if let Some(delta) = v0114_upgrade_delta(card_id) {
+            return delta;
+        }
+    }
     if is_v0113(version) {
         if let Some(delta) = v0113_upgrade_delta(card_id) {
             return delta;
@@ -379,6 +547,9 @@ fn v0111_upgrade_delta(card_id: CardId) -> Option<Option<CardUpgradeDelta>> {
 pub fn pool_substitute(card_id: CardId, version: GameVersion) -> Option<fn() -> CardSpec> {
     match card_id {
         CardId::Scare if is_v0111(version) => Some(super::silent::sidestep::spec),
+        // v0.114.0 `FoolCardPool.cs` lists TwinShot exactly where v0.113.0
+        // listed RapidShot (RainShot < TwinShot slot < Recall).
+        CardId::RapidShot if is_v0114(version) => Some(super::fool::specs::twin_shot),
         _ => None,
     }
 }
@@ -423,7 +594,59 @@ pub fn can_be_generated_in_combat(card_id: CardId, version: GameVersion) -> bool
 pub fn pod_changes_in(card_id: CardId, version: GameVersion) -> bool {
     (is_v0111(version) && v0111_pods().contains_key(&(card_id, false)))
         || (is_v0113(version) && v0113_pods().contains_key(&(card_id, false)))
+        || (is_v0114(version) && v0114_pods().contains_key(&(card_id, false)))
 }
+
+/// The v0.114.0 PODs of every card whose spec or upgrade changed against
+/// v0.113.0, plus the two new cards.
+fn v0114_pods() -> &'static std::collections::BTreeMap<(CardId, bool), sts2_core::cards::Card> {
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    static PODS: OnceLock<BTreeMap<(CardId, bool), sts2_core::cards::Card>> = OnceLock::new();
+    PODS.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for id in V0114_POD_CARDS {
+            for upgraded in [false, true] {
+                if let Some(card) = build_pod_in(*id, upgraded, GameVersion::V0_114_0) {
+                    map.insert((*id, upgraded), card);
+                }
+            }
+        }
+        map
+    })
+}
+
+/// Every card [`v0114_spec`] or [`v0114_upgrade_delta`] touches (rarity-only
+/// changes excluded: rarity is not on the POD).
+const V0114_POD_CARDS: &[CardId] = &[
+    CardId::ArrowStab,
+    CardId::Florescence,
+    CardId::Growth,
+    CardId::HeavyShot,
+    CardId::MythicFormCard,
+    CardId::PunchOfJoy,
+    CardId::Recall,
+    CardId::TheShot,
+    CardId::TrickShot,
+    CardId::TuneCard,
+    CardId::WahChoKi,
+    CardId::WahKi,
+    CardId::MelodicShot,
+    CardId::LullabyCard,
+    CardId::Quiver,
+    CardId::SimpletonCard,
+    CardId::ChoReady,
+    CardId::ChoBarbsCard,
+    CardId::ChoChorus,
+    CardId::ChoFirm,
+    CardId::Jest,
+    CardId::Temperance,
+    CardId::WahHammer,
+    CardId::Uproot,
+    CardId::ShowOffCard,
+    CardId::MyShinies,
+    CardId::RepeatShot,
+];
 
 /// The v0.113.0 PODs of every card whose spec or upgrade changed against
 /// v0.111.0. Cards that changed only in v0.111.0 stay in [`v0111_pods`].
@@ -560,6 +783,11 @@ pub fn card_pod_for(
     upgraded: bool,
     version: GameVersion,
 ) -> Option<sts2_core::cards::Card> {
+    if is_v0114(version) {
+        if let Some(card) = v0114_pods().get(&(card_id, upgraded)) {
+            return Some(*card);
+        }
+    }
     if is_v0113(version) {
         if let Some(card) = v0113_pods().get(&(card_id, upgraded)) {
             return Some(*card);

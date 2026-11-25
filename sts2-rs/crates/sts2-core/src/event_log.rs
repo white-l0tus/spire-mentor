@@ -343,6 +343,8 @@ pub enum EventLogEntry {
         /// The evoked orb.
         orb: OrbKind,
     },
+    /// An arrow left the player’s quiver (C# `ArrowShotEntry`).
+    ArrowShot,
     /// C# `PotionUsedEntry`.
     PotionUsed {
         /// The potion drunk.
@@ -377,6 +379,7 @@ impl EventLogEntry {
             Self::CardExhausted { .. } => "CardExhaustedEntry",
             Self::OrbChanneled { .. } => "OrbChanneledEntry",
             Self::OrbEvoked { .. } => "OrbEvokedEntry",
+            Self::ArrowShot => "ArrowShotEntry",
             Self::PotionUsed { .. } => "PotionUsedEntry",
             Self::EnergySpent { .. } => "EnergySpentEntry",
         }
@@ -460,6 +463,7 @@ impl EventLogEntry {
             }
             Self::OrbChanneled { orb } => format!("{me} channeled {}", orb_entry(*orb)),
             Self::OrbEvoked { orb } => format!("{me} evoked {}", orb_entry(*orb)),
+            Self::ArrowShot => format!("{me} shot an arrow"),
             Self::PotionUsed { potion, target } => {
                 let mut s = format!("{me} drank {}", potion.python_name());
                 if let Some(t) = target {
@@ -486,6 +490,10 @@ pub struct EventLogRow {
     /// hit during the player's turn has an enemy dealer and `Side::Player`
     /// here, exactly as C# documents on `CombatHistoryEntry.CurrentSide`.
     pub side: Side,
+    /// The player's turn number when the event happened (C# records
+    /// `PlayerCombatState.TurnNumber` per entry; `HappenedThisTurn` compares
+    /// it, so an extra turn in the same round is a new turn).
+    pub turn: u16,
     /// The event.
     pub entry: EventLogEntry,
     /// The card or monster move that was mid-flight, innermost first — the
@@ -528,6 +536,8 @@ pub struct EventLog {
     recording: bool,
     /// Rows refused after [`MAX_ROWS`].
     dropped: u32,
+    /// Turn number stamped on the next rows ([`record`] keeps it current).
+    turn: u16,
 }
 
 /// Two states that differ only in their event log are the SAME state.
@@ -631,6 +641,7 @@ impl EventLog {
         let row = EventLogRow {
             round,
             side,
+            turn: self.turn,
             entry,
             source: self.open.last().copied(),
         };
@@ -702,7 +713,18 @@ impl EventLog {
 /// stderr as they are recorded.
 #[must_use]
 pub fn forced_by_env() -> bool {
-    echo_enabled()
+    echo_enabled() || ARM_NEW_COMBATS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static ARM_NEW_COMBATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arm the log for every combat this process starts, from the combat's first
+/// event (turn-1 start hooks included), without the stderr echo. For
+/// observers that read the whole combat history (C# `CombatManager.History`
+/// starts with the combat); re-arming after the first decision misses the
+/// opening turn (Royal Poison's self-hit, the opening draw).
+pub fn arm_new_combats(on: bool) {
+    ARM_NEW_COMBATS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Is the stderr echo armed? Read once — the env var is process-scoped and
@@ -730,10 +752,10 @@ pub fn record(state: &mut crate::CombatState, entry: EventLogEntry) {
         return;
     }
     let (round, side, character) = (state.round, state.side, state.player.character);
-    state
-        .combat_log
-        .event_log
-        .push(round, side, entry, character);
+    let turn = state.turn_number();
+    let log = &mut state.combat_log.event_log;
+    log.turn = turn;
+    log.push(round, side, entry, character);
 }
 
 /// Record that `power`, owned by the creature at `uid`, just triggered.

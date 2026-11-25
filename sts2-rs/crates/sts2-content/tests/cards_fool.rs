@@ -1512,3 +1512,311 @@ fn tender_and_lost_lute_fire_in_application_order() {
         assert_eq!(player_power(&s, PowerKind::Strength), -2);
     }
 }
+
+/// `ArrowCmd.ImpaleTarget`: the shot's `AttackCommand` (and its
+/// `Hook.AfterAttack`, Skittish's block) finishes before
+/// `Hook.AfterArrowImpaled` (Explosive Arrows' damage) runs (lockstep seed
+/// LS00608, Phantasmal Gardener: C# 27 -> 6 HP with 1 block).
+#[test]
+fn skittish_blocks_explosive_arrows_after_the_shot() {
+    sts2_content::monsters::act1_underdocks::install_skittish_handlers();
+    let mut s = fool_state();
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::ExplosiveArrows, 6);
+    let e = first_enemy(&s);
+    sts2_core::card_effects::apply_power_to_creature(&mut s, e, PowerKind::Skittish, 7);
+    play(&mut s, CardId::FoolishShot, false, Some(0));
+    assert_eq!(enemy_hp(&s), 100 - 15);
+    assert_eq!(s.creatures[0].block, 7 - 6);
+}
+
+/// `LostLutePower.AfterCardPlayed` awaits its auto-play
+/// (`CardPileCmd.AutoPlayFromDrawPile`, LostLutePower.cs:24-49), so a select
+/// the auto-played card opens is answered before the next listener — Motif's
+/// draw — runs. Lockstep seed LS00939: Cho Firm auto-played Ki Chant; Rust
+/// drew a Maul with Motif while Ki Chant's top-card select was open, so the
+/// select offered a card from the hand.
+#[test]
+fn lost_lute_select_is_answered_before_motif_draws() {
+    let mut s = fool_state();
+    let p = s.player.creature_uid.expect("player");
+    for kind in [PowerKind::LostLute, PowerKind::Motif] {
+        sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, 1);
+    }
+    for id in [
+        CardId::KiChant,
+        CardId::StrikeFool,
+        CardId::DefendFool,
+        CardId::Jest,
+        CardId::DefendFool,
+        CardId::DefendFool,
+        CardId::DefendFool,
+    ] {
+        push_draw(&mut s, id);
+    }
+    play(&mut s, CardId::ChoFirm, false, None);
+    let pc = s
+        .pending_choice
+        .as_ref()
+        .expect("Ki Chant's top-card select");
+    assert!(hand_ids(&s).is_empty(), "Motif waits for the select");
+    let jest = pc
+        .options
+        .iter()
+        .position(|o| o.card_id == CardId::Jest)
+        .expect("Jest offered");
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[u8::try_from(jest).unwrap()]);
+    assert!(s.pending_choice.is_none());
+    // Jest, then Ki Chant's Motif draw, then Cho Firm's.
+    assert_eq!(
+        hand_ids(&s),
+        vec![CardId::Jest, CardId::DefendFool, CardId::DefendFool]
+    );
+}
+
+/// Calamity after Lost Lute waits for the auto-played card's select too:
+/// `CalamityPower.AfterCardPlayed` is the next listener in the walk. Lockstep
+/// seed LS00416: Ki Whip auto-played Arrow Stab, and Rust conjured Ki Whip's
+/// Calamity card while Arrow Stab's select was open.
+#[test]
+fn lost_lute_select_is_answered_before_calamity_conjures() {
+    let mut s = fool_state();
+    let p = s.player.creature_uid.expect("player");
+    for kind in [PowerKind::LostLute, PowerKind::Calamity] {
+        sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, 1);
+    }
+    for id in [
+        CardId::KiChant,
+        CardId::StrikeFool,
+        CardId::DefendFool,
+        CardId::Jest,
+    ] {
+        push_draw(&mut s, id);
+    }
+    play(&mut s, CardId::KiWhip, false, Some(0));
+    let pc = s
+        .pending_choice
+        .as_ref()
+        .expect("Ki Chant's top-card select");
+    assert!(hand_ids(&s).is_empty(), "Calamity waits for the select");
+    let jest = pc
+        .options
+        .iter()
+        .position(|o| o.card_id == CardId::Jest)
+        .expect("Jest offered");
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[u8::try_from(jest).unwrap()]);
+    assert!(s.pending_choice.is_none());
+    let hand = hand_ids(&s);
+    assert_eq!(hand.len(), 2, "Jest and Ki Whip's Calamity card: {hand:?}");
+    assert_eq!(hand[0], CardId::Jest);
+}
+
+/// A nested Lost Lute auto-play whose select surfaces inside an AUTO-PLAYED
+/// card's `AfterCardPlayed`: C# awaits it before that card's relic listeners
+/// (`Hook.AfterCardPlayed` awaits each listener, Hook.cs). Cho Firm
+/// auto-plays Wah Touch, whose Lost Lute auto-plays Ki Chant. Rust ran Wah
+/// Touch's Iron Club draw before Ki Chant's select, so the select offered a
+/// card from the hand (async-suspension audit, pilot).
+#[test]
+fn nested_lost_lute_select_waits_for_the_auto_played_cards_relics() {
+    let mut s = fool_state();
+    s.relics.push(sts2_core::Relic {
+        id: NonZeroU32::new(1).expect("nz"),
+        kind: sts2_core::RelicKind::IronClub,
+        counter: 2,
+        is_wax: false,
+        is_melted: false,
+    });
+    // A Ki card first, before the Lost Lute: Ki Chant is then not the turn's
+    // first Ki and auto-plays nothing itself.
+    play(&mut s, CardId::KiWhip, false, Some(0));
+    assert_eq!(s.relics[0].counter, 3);
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::LostLute, 1);
+    for id in [
+        CardId::WahTouch,
+        CardId::KiChant,
+        CardId::StrikeFool,
+        CardId::DefendFool,
+        CardId::Jest,
+        CardId::Vitriol,
+    ] {
+        push_draw(&mut s, id);
+    }
+    play(&mut s, CardId::ChoFirm, false, None);
+    let pc = s.pending_choice.as_ref().expect("Ki Chant's select");
+    assert!(hand_ids(&s).is_empty(), "no relic draw before the select");
+    let jest = pc
+        .options
+        .iter()
+        .position(|o| o.card_id == CardId::Jest)
+        .expect("Jest offered");
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[u8::try_from(jest).unwrap()]);
+    assert!(s.pending_choice.is_none());
+    // Ki Chant's Iron Club tick (the 4th card) draws Vitriol; Wah Touch's and
+    // Cho Firm's follow.
+    assert_eq!(hand_ids(&s), vec![CardId::Jest, CardId::Vitriol]);
+    assert_eq!(s.relics[0].counter, 6);
+}
+
+/// An auto-played card stays on Play until its `AfterCardPlayed` finishes
+/// (`OnPlayWrapper` awaits the hook before the result-pile move,
+/// CardModel.cs). Cho Firm auto-plays Wah Touch, Wah Touch auto-plays Ki
+/// Chant (a select), and Ki Chant auto-plays Vitriol, whose Iron Club draw
+/// reshuffles the discard. Wah Touch and Cho Firm are still on Play then, so
+/// they stay out of the new draw pile. Rust had already discarded Wah Touch
+/// and drew it back (async-suspension audit).
+#[test]
+fn nested_lost_lute_keeps_the_waiting_auto_play_on_play() {
+    let mut s = fool_state();
+    s.relics.push(sts2_core::Relic {
+        id: NonZeroU32::new(1).expect("nz"),
+        kind: sts2_core::RelicKind::IronClub,
+        counter: 3,
+        is_wax: false,
+        is_melted: false,
+    });
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::LostLute, 1);
+    for id in [
+        CardId::WahTouch,
+        CardId::KiChant,
+        CardId::StrikeFool,
+        CardId::DefendFool,
+        CardId::Jest,
+        CardId::Vitriol,
+    ] {
+        push_draw(&mut s, id);
+    }
+    play(&mut s, CardId::ChoFirm, false, None);
+    let pc = s.pending_choice.as_ref().expect("Ki Chant's select");
+    assert!(hand_ids(&s).is_empty());
+    let jest = pc
+        .options
+        .iter()
+        .position(|o| o.card_id == CardId::Jest)
+        .expect("Jest offered");
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[u8::try_from(jest).unwrap()]);
+    assert!(s.pending_choice.is_none());
+    let hand = hand_ids(&s);
+    assert!(hand.contains(&CardId::Jest), "{hand:?}");
+    assert!(!hand.contains(&CardId::WahTouch), "{hand:?}");
+    assert!(!hand.contains(&CardId::ChoFirm), "{hand:?}");
+    assert_eq!(count_in(&s, &s.player.discard, CardId::WahTouch), 1);
+    assert_eq!(count_in(&s, &s.player.discard, CardId::ChoFirm), 1);
+    assert!(s.player.play.is_empty());
+    assert_eq!(s.relics[0].counter, 7);
+}
+
+/// A Lost Lute auto-play that reshuffles while it collects (draw pile empty)
+/// opens Stratagem's pick inside `AutoPlayFromDrawPile`; C# awaits it there,
+/// so Motif, the next listener, draws only after the pick. Lockstep seed
+/// LS01090: Wah Cho Ki drew Cho Firm, Lost Lute took the last card (Strike)
+/// and reshuffled, and Rust's Motif drew Vitriol from the new pile before the
+/// pick (async-suspension audit, L39).
+#[test]
+fn lost_lute_reshuffle_pick_is_answered_before_motif_draws() {
+    let mut s = fool_state();
+    let p = s.player.creature_uid.expect("player");
+    for kind in [PowerKind::LostLute, PowerKind::Motif, PowerKind::Stratagem] {
+        sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, 1);
+    }
+    for id in [CardId::ChoFirm, CardId::StrikeFool] {
+        push_draw(&mut s, id);
+    }
+    for id in [CardId::Vitriol, CardId::Jest, CardId::DefendFool] {
+        push_discard(&mut s, id);
+    }
+    play(&mut s, CardId::WahChoKi, false, Some(0));
+    let pc = s.pending_choice.as_ref().expect("Stratagem's pick");
+    assert_eq!(pc.kind, sts2_core::ChoiceKind::AddFromDrawToHand);
+    assert_eq!(hand_ids(&s), vec![CardId::ChoFirm], "Motif waits");
+    assert_eq!(count_in(&s, &s.player.play, CardId::StrikeFool), 1);
+    assert_eq!(count_in(&s, &s.player.draw, CardId::Vitriol), 1);
+    let total = |s: &CombatState| {
+        s.player.hand.len()
+            + s.player.draw.len()
+            + s.player.discard.len()
+            + s.player.exhaust.len()
+            + s.player.play.len()
+    };
+    let before = total(&s);
+    for _ in 0..8 {
+        if s.pending_choice.is_none() {
+            break;
+        }
+        let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[0]);
+    }
+    assert!(s.pending_choice.is_none());
+    assert!(s.player.play.is_empty(), "every auto-play finished");
+    // Vitriol generates Sadness; every other card is still somewhere.
+    let sadness = count_in(&s, &s.player.hand, CardId::Sadness)
+        + count_in(&s, &s.player.discard, CardId::Sadness)
+        + count_in(&s, &s.player.draw, CardId::Sadness)
+        + count_in(&s, &s.player.exhaust, CardId::Sadness);
+    assert_eq!(total(&s) - sadness, before, "no card lost");
+}
+
+/// Dual Wield+ clones its pick `Cards` = 2 times (DualWield.cs: `CardsVar(1)`,
+/// `UpgradeValueBy(1)`); a lone candidate is taken without a screen, two open
+/// one (lockstep seed LS01982).
+#[test]
+fn dual_wield_upgraded_clones_twice_and_picks_between_candidates() {
+    let mut s = fool_state();
+    let _ = push_hand(&mut s, CardId::StrikeFool, false);
+    play(&mut s, CardId::DualWield, true, None);
+    assert!(s.pending_choice.is_none());
+    assert_eq!(hand_ids(&s), vec![CardId::StrikeFool; 3]);
+
+    let mut s = fool_state();
+    let _ = push_hand(&mut s, CardId::StrikeFool, false);
+    let _ = push_hand(&mut s, CardId::MythicFormCard, false);
+    play(&mut s, CardId::DualWield, false, None);
+    let pc = s.pending_choice.as_ref().expect("two candidates");
+    let form = pc
+        .options
+        .iter()
+        .position(|o| o.card_id == CardId::MythicFormCard)
+        .expect("Mythic Form offered");
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[u8::try_from(form).unwrap()]);
+    assert_eq!(
+        hand_ids(&s),
+        vec![
+            CardId::StrikeFool,
+            CardId::MythicFormCard,
+            CardId::MythicFormCard
+        ]
+    );
+}
+
+/// `StretchPower.AfterCardPlayed` spends the latched card's Stretch at its
+/// place in the power walk (application order). With Stretch before Lost
+/// Lute, Cho Ki's Stretch is settled before Lost Lute auto-plays a Defend,
+/// which then takes the Stretch (and spends it); the other way round the
+/// Defend plays inside Cho Ki's latch and gets nothing. Lockstep seed
+/// LS02186: Rust released Stretch after the whole walk (block 58 vs C# 75).
+#[test]
+fn stretch_releases_in_power_order_before_a_later_lost_lute() {
+    for (stretch_first, block, stretch_left) in [(true, 27, 0), (false, 20, 7)] {
+        let mut s = fool_state();
+        let p = s.player.creature_uid.expect("player");
+        let order = if stretch_first {
+            [PowerKind::Stretch, PowerKind::LostLute]
+        } else {
+            [PowerKind::LostLute, PowerKind::Stretch]
+        };
+        for kind in order {
+            let amount = if kind == PowerKind::Stretch { 7 } else { 1 };
+            sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, amount);
+        }
+        push_draw(&mut s, CardId::DefendFool);
+        play(&mut s, CardId::ChoKi, false, None);
+        assert!(s.pending_choice.is_none());
+        assert_eq!(s.player.block, block, "stretch_first={stretch_first}");
+        assert_eq!(
+            player_power(&s, PowerKind::Stretch),
+            stretch_left,
+            "stretch_first={stretch_first}"
+        );
+    }
+}

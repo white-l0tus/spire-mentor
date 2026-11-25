@@ -79,3 +79,20 @@ fn havoc_that_auto_plays_nostalgia_still_goes_to_discard() {
         );
     }
 }
+
+#[test]
+#[serial_test::serial(global_registry)]
+fn rebound_is_spent_before_cascade_auto_plays_a_card() {
+    let mut state = fresh(GameVersion::V0_113_0);
+    let rebound = mint(&mut state, CardId::Rebound);
+    let cascade = mint(&mut state, CardId::Cascade);
+    let defend = mint(&mut state, CardId::DefendIronclad);
+    state.player.hand.extend([rebound, cascade]);
+    state.player.draw.push(defend);
+    sts2_core::combat_loop::play_card(&mut state, 0, Some(0));
+    state.player.energy = 1;
+    sts2_core::combat_loop::play_card(&mut state, 0, None);
+    assert_eq!(state.player.draw.as_slice(), &[cascade]);
+    assert!(state.player.discard.contains(&defend));
+    assert_eq!(state.player_power_amount(sts2_core::PowerKind::Rebound), 0);
+}

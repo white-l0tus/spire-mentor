@@ -828,7 +828,26 @@ pub fn dispatch_modify_rest_site_heal_rewards(
     }
     let listeners = listeners_modify_rest_site_heal_rewards();
     let mut any_resolved = false;
-    for (_id, f) in listeners {
+    // C# `Hook.ModifyRestSiteHealRewards` walks `IterateHookListeners`, i.e.
+    // the owned relics in order: Dream Catcher's card ahead of Tiny Mailbox's
+    // potions when it was obtained first, which decides the Rewards-stream
+    // order the set populates in (`RewardsSet.GenerateWithoutOffering`).
+    let owned: Vec<crate::RelicId> = run_state.relics.clone();
+    let mut ran: Vec<crate::RelicId> = Vec::new();
+    for rid in owned {
+        if ran.contains(&rid) {
+            continue;
+        }
+        ran.push(rid);
+        for (id, f) in listeners.iter().filter(|(id, _)| *id == rid) {
+            let _ = id;
+            if f(run_state, rewards) == EffectResult::Resolved {
+                any_resolved = true;
+            }
+        }
+    }
+    for (id, f) in listeners.iter().filter(|(id, _)| !ran.contains(id)) {
+        let _ = id;
         if f(run_state, rewards) == EffectResult::Resolved {
             any_resolved = true;
         }

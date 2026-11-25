@@ -63,7 +63,7 @@ pub const fn engine_wiki_version(version: GameVersion) -> &'static str {
     match version {
         GameVersion::V0_107_1 => ENGINE_WIKI_VERSION,
         GameVersion::V0_111_0 => "v0.111.0",
-        GameVersion::V0_113_0 => "v0.113.0",
+        GameVersion::V0_113_0 | GameVersion::V0_114_0 => "v0.113.0",
     }
 }
 
@@ -261,7 +261,7 @@ macro_rules! bundled {
             GameVersion::V0_111_0 => {
                 include_str!(concat!(env!("OUT_DIR"), "/game/v0.111.0/", $name))
             }
-            GameVersion::V0_113_0 => {
+            GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
                 include_str!(concat!(env!("OUT_DIR"), "/game/v0.113.0/", $name))
             }
         };
@@ -376,7 +376,7 @@ impl Data {
                     GameVersion::V0_111_0 => {
                         include_str!(concat!(env!("OUT_DIR"), "/game/v0.111.0/card_tags.json"))
                     }
-                    GameVersion::V0_113_0 => {
+                    GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
                         include_str!(concat!(env!("OUT_DIR"), "/game/v0.113.0/card_tags.json"))
                     }
                 };
@@ -513,7 +513,7 @@ macro_rules! zh_versioned {
                     $name
                 ))
             }
-            GameVersion::V0_113_0 => {
+            GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
                 include_str!(concat!(
                     env!("OUT_DIR"),
                     "/game/v0.113.0/localization_zhs/",
@@ -693,9 +693,10 @@ mod tests {
     #[test]
     fn build_script_versions_match_game_version_all() {
         let staged: Vec<&str> = env!("WORKBENCH_VERSIONED").split(',').collect();
+        // v0.114.0 has no bundle of its own: it reads v0.113.0's.
         let expected: Vec<&str> = GameVersion::ALL
             .into_iter()
-            .filter(|v| !v.is_default())
+            .filter(|v| !v.is_default() && engine_wiki_version(*v) == v.as_str())
             .map(GameVersion::as_str)
             .collect();
         assert_eq!(staged, expected);
@@ -738,7 +739,13 @@ mod tests {
         );
         assert_eq!(engine_wiki_version(GameVersion::V0_111_0), "v0.111.0");
         for v in GameVersion::ALL {
-            assert_eq!(engine_wiki_version(v), v.as_str());
+            // v0.114.0 shares v0.113.0's bundle.
+            let want = if v == GameVersion::V0_114_0 {
+                "v0.113.0"
+            } else {
+                v.as_str()
+            };
+            assert_eq!(engine_wiki_version(v), want);
         }
     }
 

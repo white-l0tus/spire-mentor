@@ -2639,6 +2639,12 @@ pub enum ChoiceKind {
     /// Resolved via [`resolve_transform_in_hand_to_minion_strike`]. Bead
     /// `sts2-rs-begone-select`.
     TransformInHandToMinionStrike,
+    /// v0.114.0 `Florescence.OnPlay`: `CardSelectCmd.FromHand(prefs(1),
+    /// filter: null)`, then `CardCmd.Transform(pick, TheShot)`, the TheShot
+    /// upgraded iff the Florescence is. The Begone shape
+    /// ([`ChoiceKind::TransformInHandToMinionStrike`]): it opens only with 2+
+    /// hand cards. Resolved via [`resolve_transform_in_hand_to_the_shot`].
+    TransformInHandToTheShot,
     /// Pick ANY number of hand cards (0..=hand size) and transform each into
     /// `MinionSacrifice` (upgraded iff the resolving card is upgraded). Mirrors
     /// C# `Guards.OnPlay` (Guards.cs:24-35):
@@ -2773,6 +2779,8 @@ pub enum ChoiceKind {
     /// auto-plays it — mirroring C# `CardCmd.AutoPlay` taking the `CardModel`
     /// reference directly and replaying it regardless of pile.
     AutoPlaySkillFromHand,
+    /// EntropyPower.AfterPlayerTurnStart: transform the chosen hand cards in order.
+    EntropyTransformInHand,
 }
 
 impl ChoiceKind {
@@ -2816,6 +2824,8 @@ impl ChoiceKind {
         Self::CloneChosenCardNextTurn,
         Self::RetainAtTurnEnd,
         Self::AutoPlaySkillFromHand,
+        Self::EntropyTransformInHand,
+        Self::TransformInHandToTheShot,
     ];
 
     /// This variant's position in [`Self::ALL`].
@@ -2856,6 +2866,8 @@ impl ChoiceKind {
             Self::CloneChosenCardNextTurn => 28,
             Self::RetainAtTurnEnd => 29,
             Self::AutoPlaySkillFromHand => 30,
+            Self::EntropyTransformInHand => 31,
+            Self::TransformInHandToTheShot => 32,
         }
     }
 }
@@ -2951,6 +2963,10 @@ pub struct PendingChoice {
 /// through the card's upgrade state). Bead `sts2-rs-pe5zo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PostChoiceEffect {
+    /// Clone the picked card into the hand `count` times in all. Dual Wield
+    /// (`for i < Cards: AddGeneratedCardToCombat(selection.CreateClone())`,
+    /// DualWield.cs); read by the [`ChoiceKind::AddGeneratedToHand`] resolver.
+    CloneCopies(u8),
     /// Apply `StrengthPower(amount)` to the player. Brand
     /// (`→ Apply<StrengthPower>(Strength.BaseValue)`).
     GainStrength(i32),
@@ -4844,13 +4860,27 @@ impl Clone for TurnEvents {
 /// card play has finished: never a live card uid.
 pub const UNMOVABLE_EARLIER_PLAY: u32 = u32::MAX;
 
+/// The lowest tag [`TurnEvents::retire_unmovable_play`] hands out (card uids
+/// stay far below it).
+pub const UNMOVABLE_EARLIER_PLAY_FLOOR: u32 = 1 << 31;
+
 impl TurnEvents {
     /// C# `CardPlayFinished`: `card`'s gains this iteration now belong to an
     /// earlier `CardPlay` for Unmovable's count.
     pub fn retire_unmovable_play(&mut self, card: CardUid) {
+        // Each finished play gets its own tag (counting down from
+        // [`UNMOVABLE_EARLIER_PLAY`], far above any card uid), so v0.114.0's
+        // `DistinctBy(e => e.CardPlay)` count can tell earlier plays apart.
+        let fresh = self
+            .unmovable_card_block_plays
+            .iter()
+            .copied()
+            .filter(|&t| t >= UNMOVABLE_EARLIER_PLAY_FLOOR)
+            .min()
+            .map_or(UNMOVABLE_EARLIER_PLAY, |t| t - 1);
         for tag in &mut self.unmovable_card_block_plays {
             if *tag == card.0.get() {
-                *tag = UNMOVABLE_EARLIER_PLAY;
+                *tag = fresh;
             }
         }
     }
@@ -5432,6 +5462,13 @@ pub struct CombatState {
     /// `RunState::has_agent_decisions` by the run→combat builder; constant
     /// for the whole fight (not hashed).
     pub interactive_turn_start_picks: bool,
+    /// The AlphaDefect headless host's turn-start order: a setup pick does not
+    /// pause `StartTurn`, so `AfterSideTurnStart` and Plasma wait for the pick
+    /// (and the rest of `SetupPlayerTurn`) instead of running while the screen
+    /// is open ([`crate::combat_loop`]'s setup-pause fire). Off for the game's
+    /// own order. Set from `RunState::host_defers_side_turn_start` by the
+    /// run→combat builder; constant for the fight (not hashed).
+    pub defer_side_turn_start_on_pick: bool,
     pub combat_log: TurnEvents,
 
     /// Cards stolen from the run deck this combat by `SwipePower` thieves
@@ -5729,6 +5766,7 @@ impl Clone for CombatState {
             autoplay_inline_resolve,
             vakuu_selector,
             interactive_turn_start_picks,
+            defer_side_turn_start_on_pick,
             combat_log,
             swipe_stolen,
             deck_link,
@@ -5792,6 +5830,7 @@ impl Clone for CombatState {
             autoplay_inline_resolve: *autoplay_inline_resolve,
             vakuu_selector: *vakuu_selector,
             interactive_turn_start_picks: *interactive_turn_start_picks,
+            defer_side_turn_start_on_pick: *defer_side_turn_start_on_pick,
             combat_log: combat_log.clone(),
             swipe_stolen: clone_vec_or_empty(swipe_stolen),
             deck_link: *deck_link,
@@ -5876,6 +5915,7 @@ impl Default for CombatState {
             autoplay_inline_resolve: false,
             vakuu_selector: false,
             interactive_turn_start_picks: false,
+            defer_side_turn_start_on_pick: false,
             combat_log: TurnEvents::default(),
             swipe_stolen: Vec::new(),
             deck_link: None,
@@ -6677,6 +6717,9 @@ impl CombatState {
         let new_uid = CardUid::new(raw).expect("non-zero uid");
         let mut new_card = new_card;
         new_card.uid = new_uid;
+        // The replacement is a fresh `CreateCard` instance: C# `DeckVersion ==
+        // null`, as `card_effects::transform_card_in_pile` stamps it.
+        crate::card_effects::stamp_generated_in_combat(&mut new_card);
         // v0.111.0 values for a card minted on a v0.107.1-only path (GH #793).
         new_card.normalize_for_version(self.game_version);
         self.cards.push(new_card);
@@ -7790,10 +7833,14 @@ impl CombatState {
             return CreatureUid(c.id);
         }
         let uid = self.restore_wuppy(current_hp, max_hp, 0);
-        if self
-            .creatures
-            .iter()
-            .any(|c| c.id == uid.0 && c.current_hp == 0)
+        // v0.114.0 `Wuppy.SummonPet` sets the HP with `SetMaxHpInternal` /
+        // `SetCurrentHpInternal`: no `CreatureCmd`, so a 0-HP pet fires no
+        // death hooks (no Melancholy rider).
+        if self.game_version < GameVersion::V0_114_0
+            && self
+                .creatures
+                .iter()
+                .any(|c| c.id == uid.0 && c.current_hp == 0)
         {
             self.reduce_melancholy_cost_on_death();
         }
@@ -9273,15 +9320,16 @@ impl CombatState {
         // Perf: every power term below is `player_power_amount(k) > 0` (0
         // when `k` is not in `present_kinds`, a superset of the live kinds)
         // or the Cacophony presence test itself, so with none of these kinds
-        // present only the two relic terms can be true.
+        // present only the shuffle relics can require this path.
+        let shuffle_relic_active = self.relics.owns(crate::RelicKind::BiiigHug)
+            || self.relics.owns(crate::RelicKind::TheAbacus)
+            || self.relics.owns(crate::RelicKind::WhittlingKnife);
         if !crate::hooks::kinds_live(self, crate::hooks::KindGate::PerCardDraw) {
-            return self.relics.owns(crate::RelicKind::BiiigHug)
-                || self.relics.owns(crate::RelicKind::TheAbacus);
+            return shuffle_relic_active;
         }
         self.after_shuffle_choice_listener_active()
             || self.player_power_amount(PowerKind::Hellraiser) > 0
-            || self.relics.owns(crate::RelicKind::BiiigHug)
-            || self.relics.owns(crate::RelicKind::TheAbacus)
+            || shuffle_relic_active
             || self.player_power_amount(PowerKind::Pagestorm) > 0
             || self.player_power_amount(PowerKind::Iteration) > 0
             // SpeedsterPower's per-card `AfterCardDrawn` damage can down the
@@ -11784,6 +11832,10 @@ impl CombatState {
             // flood) advance the Shuffle stream the harness reads.
             let insert_at = self.run_rng.shuffle.next_int(0, len as i32) as usize;
             self.player.draw.insert(insert_at, uid);
+            // A random insert makes the known top unknown again: the new card may
+            // have landed above it (C# `Observation.DrawTop` clears the known
+            // segment on a `Random` add).
+            self.player.pinned_top.clear();
         } else {
             self.player.draw.insert(0, uid);
             // Definite-position insert at draw-top — same "player watched
@@ -12611,7 +12663,13 @@ fn resolve_choice_atomic(
     match pc.kind {
         ChoiceKind::PutBack => resolve_putback_choice(state, &pc, selection),
                 ChoiceKind::AddGeneratedToHand => {
-                    resolve_add_generated_choice(state, &pc, selection, false, false);
+                    let copies = match pc.post_effect {
+                        Some(PostChoiceEffect::CloneCopies(n)) => n,
+                        _ => 1,
+                    };
+                    for _ in 0..copies {
+                        resolve_add_generated_choice(state, &pc, selection, false, false);
+                    }
                 }
                 ChoiceKind::AddGeneratedRetainedToHand => {
                     resolve_add_generated_choice(state, &pc, selection, true, false);
@@ -12657,8 +12715,18 @@ fn resolve_choice_atomic(
                 ChoiceKind::ApplyEtherealInHand => {
                     resolve_apply_ethereal_in_hand(state, &pc, selection);
                 }
+                ChoiceKind::EntropyTransformInHand => {
+                    for &index in selection {
+                        if let Some(uid) = pc.options.get(usize::from(index)).and_then(|o| o.card_uid) {
+                            let _ = card_effects::transform_card_to_random(state, uid);
+                        }
+                    }
+                }
                 ChoiceKind::TransformInHandToMinionStrike => {
                     resolve_transform_in_hand_to_minion_strike(state, &pc, selection);
+                }
+                ChoiceKind::TransformInHandToTheShot => {
+                    resolve_transform_in_hand_to_the_shot(state, &pc, selection);
                 }
                 ChoiceKind::TransformInHandToMinionSacrifice => {
                     resolve_transform_in_hand_to_minion_sacrifice(state, &pc, selection);
@@ -12839,6 +12907,15 @@ fn resolve_choice_atomic(
     if state.pending_choice.is_none() {
         if let Some(collect) = state.pending_collect_resume.take() {
             if crate::combat_loop::resume_collect(state, collect) {
+                return StepResult::PendingChoice;
+            }
+            // A Lost Lute collect that parked on its reshuffle select held
+            // back the listeners after it (Motif's draw). With an auto-play
+            // parked, its resume below runs them after the auto-play's tail.
+            if state.pending_autoplay_resume.is_none()
+                && state.pending_choice.is_none()
+                && crate::fool::run_deferred_walks(state)
+            {
                 return StepResult::PendingChoice;
             }
         }
@@ -13084,6 +13161,11 @@ fn resolve_choice_atomic(
                 state.pending_draw_resume = outer_draw;
             }
             if suspended {
+                return StepResult::PendingChoice;
+            }
+            // The Fool listeners a surfaced Lost Lute auto-play held back
+            // (Motif's draw) run now that the auto-play finished.
+            if crate::fool::run_deferred_walks(state) {
                 return StepResult::PendingChoice;
             }
             // A drawn card whose Hellraiser auto-play this was owes its
@@ -13619,6 +13701,34 @@ fn resolve_transform_in_hand_to_minion_strike(
         return;
     };
     let _ = state.transform_card(uid, minion);
+}
+
+/// Resolve a [`ChoiceKind::TransformInHandToTheShot`] pending choice: the
+/// pick becomes a TheShot (this build's values), upgraded iff the Florescence
+/// on the Play pile is.
+fn resolve_transform_in_hand_to_the_shot(
+    state: &mut CombatState,
+    pc: &PendingChoice,
+    selection: &[u8],
+) {
+    let Some(uid) = selected_card_uid(pc, selection) else {
+        return;
+    };
+    let upgraded = state
+        .player
+        .play
+        .last()
+        .map(|u| u.0.get() as usize - 1)
+        .and_then(|i| state.cards.get(i))
+        .is_some_and(|c| c.upgraded);
+    let Some(factory) = lookup_card_factory() else {
+        return;
+    };
+    let Some(mut shot) = factory(crate::cards::CardId::TheShot, upgraded) else {
+        return;
+    };
+    shot.normalize_for_version(state.game_version);
+    let _ = card_effects::transform_card_in_place(state, uid, shot);
 }
 
 /// Resolve a [`ChoiceKind::TransformInHandToMinionSacrifice`] pending choice
@@ -16773,7 +16883,12 @@ const LF_SLOW_GATES: u8 = LF_STAR | LF_ANY_ALLY | LF_OWN_GATE;
 /// Same idea as SpireZero kernel's per-spec `unplayable`/`targeted` table.
 const CARD_LEGAL_FLAGS: [u8; 1024] = {
     use crate::cards::CardId;
-    let lists: [&[CardId]; 3] = [CardId::all(), &CardId::V0111_ONLY, &CardId::V0113_ONLY];
+    let lists: [&[CardId]; 4] = [
+        CardId::all(),
+        &CardId::V0111_ONLY,
+        &CardId::V0113_ONLY,
+        &CardId::V0114_ONLY,
+    ];
     let mut flags = [0u8; 1024];
     let mut l = 0;
     while l < lists.len() {
@@ -22852,9 +22967,10 @@ mod tests {
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
             .copied()
             .collect();
-        let n = cards::CardId::Amnesia as usize + 1;
+        let n = cards::CardId::TwinShot as usize + 1;
         let mut seen = vec![false; n];
         for id in &ids {
             let d = *id as usize;
@@ -22870,6 +22986,7 @@ mod tests {
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
         {
             assert_eq!(card_has_star_cost_bit(id), card_has_star_cost(id), "{id:?}");
         }
@@ -22882,6 +22999,7 @@ mod tests {
             .iter()
             .chain(&cards::CardId::V0111_ONLY)
             .chain(&cards::CardId::V0113_ONLY)
+            .chain(&cards::CardId::V0114_ONLY)
         {
             let f = card_legal_flags(id);
             assert_eq!(f & LF_STAR != 0, card_has_star_cost(id), "{id:?}");
@@ -25135,7 +25253,11 @@ mod tests {
         use crate::GameVersion;
 
         const BOTH: &[GameVersion] = &GameVersion::ALL;
-        const V0111: &[GameVersion] = &[GameVersion::V0_111_0, GameVersion::V0_113_0];
+        const V0111: &[GameVersion] = &[
+            GameVersion::V0_111_0,
+            GameVersion::V0_113_0,
+            GameVersion::V0_114_0,
+        ];
         // C# v0.107.1 / v0.111.0 `Monsters/<Class>.cs` property, apply line.
         let rows: &[(MonsterKind, PowerKind, i32, u8, i32, &[GameVersion])] = &[
             // TerrorEel.cs:39,65 ShriekAmount (ToughEnemies, 75, 70)

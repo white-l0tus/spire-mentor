@@ -16,6 +16,7 @@ pub(crate) mod helpers;
 pub(crate) mod melody;
 pub(crate) mod misc;
 pub(crate) mod powers;
+pub(crate) mod preview;
 pub mod specs;
 pub(crate) mod tarot;
 
@@ -84,6 +85,102 @@ pub const FOOL_POOL_V0113: [CardId; 90] = [
     CardId::Quiver,
     CardId::RainShot,
     CardId::RapidShot,
+    CardId::Recall,
+    CardId::RepeatShot,
+    CardId::RhythmStrike,
+    CardId::Rummage,
+    CardId::SelfDeprecate,
+    CardId::SerratedArrowsCard,
+    CardId::ShowOffCard,
+    CardId::SimpletonCard,
+    CardId::SkyShot,
+    CardId::SongPathCard,
+    CardId::SorrowfulStrike,
+    CardId::SteadyCadence,
+    CardId::StrikeFool,
+    CardId::Timber,
+    CardId::TrickShot,
+    CardId::TuneCard,
+    CardId::Uproot,
+    CardId::ViolentChordCard,
+    CardId::Vitriol,
+    CardId::WahBlast,
+    CardId::WahCho,
+    CardId::WahChoKi,
+    CardId::WahHammer,
+    CardId::WahKi,
+    CardId::WahSymphony,
+    CardId::WahSweep,
+    CardId::WahTouch,
+    CardId::WhistlingArrows,
+    CardId::Wrest,
+    CardId::YahCard,
+    CardId::Yoga,
+];
+
+/// `FoolCardPool.GenerateAllCards()` (v0.114.0), in decomp order: the
+/// v0.113.0 list with Optimism after Nock and TwinShot in RapidShot's slot.
+pub const FOOL_POOL_V0114: [CardId; 91] = [
+    CardId::AllIsWellCard,
+    CardId::Anguish,
+    CardId::ArcheryCard,
+    CardId::ArrowStab,
+    CardId::BlossomShot,
+    CardId::BlotOutTheSky,
+    CardId::Bounce,
+    CardId::BowSmack,
+    CardId::Brace,
+    CardId::BrightenUp,
+    CardId::ChoBarbsCard,
+    CardId::ChoChorus,
+    CardId::ChoFirm,
+    CardId::ChoKi,
+    CardId::ChoLimbs,
+    CardId::ChoReady,
+    CardId::Coda,
+    CardId::CompostCard,
+    CardId::CoveringFireCard,
+    CardId::DeepStretch,
+    CardId::DefendFool,
+    CardId::DislikeYouCard,
+    CardId::DivineShot,
+    CardId::EcstasyCard,
+    CardId::EncoreCard,
+    CardId::EnnuiCard,
+    CardId::Enrapture,
+    CardId::EnsembleCard,
+    CardId::EpicRetrieval,
+    CardId::ExplosiveArrowsCard,
+    CardId::Florescence,
+    CardId::Growth,
+    CardId::HarmonicShield,
+    CardId::HeavyShot,
+    CardId::HiddenRootsCard,
+    CardId::HobblingShot,
+    CardId::HoningCard,
+    CardId::Jest,
+    CardId::KiChant,
+    CardId::KiHop,
+    CardId::KiRest,
+    CardId::KiVerseCard,
+    CardId::KiWhip,
+    CardId::LockedIn,
+    CardId::FoolishShot,
+    CardId::LostLuteCard,
+    CardId::LullabyCard,
+    CardId::MelodicShot,
+    CardId::MotifCard,
+    CardId::MourningBlow,
+    CardId::MythicFormCard,
+    CardId::Nail,
+    CardId::Nock,
+    CardId::Optimism,
+    CardId::PunchOfJoy,
+    CardId::QuickShot,
+    CardId::QuietusCard,
+    CardId::Quiver,
+    CardId::RainShot,
+    CardId::TwinShot,
     CardId::Recall,
     CardId::RepeatShot,
     CardId::RhythmStrike,
@@ -241,7 +338,7 @@ pub const FOOL_CARDS: [CardId; 115] = [
 /// Whether `id` is one of The Fool's cards ([`FOOL_CARDS`]).
 #[must_use]
 pub fn is_fool_card(id: CardId) -> bool {
-    FOOL_CARDS.contains(&id)
+    FOOL_CARDS.contains(&id) || CardId::V0114_ONLY.contains(&id)
 }
 
 /// Register every Fool play handler. Called from
@@ -326,6 +423,8 @@ const POOL: &[(CardId, PlayCardFn)] = &[
     (CardId::SkyShot, arrows::play_shot as PlayCardFn),
     (CardId::DivineShot, arrows::play_shot as PlayCardFn),
     (CardId::RapidShot, arrows::play_rapid_shot as PlayCardFn),
+    (CardId::TwinShot, arrows::play_twin_shot as PlayCardFn),
+    (CardId::Optimism, generate::play_optimism as PlayCardFn),
     (CardId::RepeatShot, arrows::play_repeat_shot as PlayCardFn),
     (
         CardId::HobblingShot,

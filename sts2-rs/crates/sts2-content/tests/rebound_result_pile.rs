@@ -8,16 +8,12 @@
 //! (`CardModel.cs:1891`), before `OnPlay` runs. The Rebound card's `OnPlay`
 //! grants `Rebound(1)`, so at the moment its own result pile was decided the
 //! power did not exist — the card goes to Discard and the stack survives for
-//! the NEXT card. Rust resolves the pile late, in `finish_card_play`, so a port
+//! the NEXT card. A port
 //! reading the LIVE stack there sees the power the card just applied, sends the
 //! Rebound card to draw-top and burns the stack immediately.
 //!
-//! That is not hypothetical: it is what the first cut of GH #637 did, and the
-//! C#-oracle coverage sweep caught it as
-//! `card:REBOUND -> PILE_COUNT :: discard_count` (C# discard 1 / Rust 0,
-//! `draw_ids[0]` REBOUND vs DEFEND_IRONCLAD, `player.powers.len` 2 vs 1). The
-//! fix is `CardPlayFinish::rebound_amount_at_play_start`, the same play-start
-//! snapshot `echo_form_amount_at_play_start` already uses for the same reason.
+//! The simulator claims the destination and spends the stack at play start.
+//! It moves the card when the play finishes, after any nested auto-plays.
 //!
 //! The card lives in sts2-content, so only a content-side test can play it.
 

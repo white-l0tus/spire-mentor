@@ -1490,6 +1490,13 @@ pub enum CardId {
     /// `KnowledgeDemon.IChoosable` only `KnowledgeDemonDominion` offers; its
     /// `OnChosen` applies `AmnesiaPower` 1 (GH #1346).
     Amnesia,
+    // ── v0.114.0-only. Not in [`CardId::all`]; see [`CardId::V0114_ONLY`].
+    /// v0.114.0 Fool Rare Skill (`Cards/Optimism.cs`), cost 1, Exhaust:
+    /// exhaust every Sadness in hand, then draw that many. MANUAL
+    Optimism,
+    /// v0.114.0 Fool Common Attack (`Cards/TwinShot.cs`), cost 1: one arrow,
+    /// 2 hits of 7 (+3). Replaces RapidShot in the pool. MANUAL
+    TwinShot,
 }
 
 impl CardId {
@@ -2217,6 +2224,8 @@ impl CardId {
             Self::WheelOfFortune => "WHEEL_OF_FORTUNE",
             Self::Sadness => "SADNESS",
             Self::Amnesia => "AMNESIA",
+            Self::Optimism => "OPTIMISM",
+            Self::TwinShot => "TWIN_SHOT",
         }
     }
 
@@ -2955,6 +2964,11 @@ impl CardId {
         Self::Amnesia,
     ];
 
+    /// Cards new in game build v0.114.0 (`FoolCardPool.cs`: Optimism,
+    /// TwinShot). Not in [`Self::all`] or [`Self::V0113_ONLY`]; appended last
+    /// so every earlier index is unchanged.
+    pub const V0114_ONLY: [CardId; 2] = [Self::Optimism, Self::TwinShot];
+
     /// The build a card first exists in.
     #[must_use]
     pub const fn introduced_in(self) -> crate::GameVersion {
@@ -3099,6 +3113,7 @@ impl CardId {
             | Self::WheelOfFortune
             | Self::Sadness
             | Self::Amnesia => crate::GameVersion::V0_113_0,
+            Self::Optimism | Self::TwinShot => crate::GameVersion::V0_114_0,
             _ => crate::GameVersion::V0_107_1,
         }
     }
@@ -3113,6 +3128,9 @@ impl CardId {
         }
         if version >= crate::GameVersion::V0_113_0 {
             v.extend_from_slice(&Self::V0113_ONLY);
+        }
+        if version >= crate::GameVersion::V0_114_0 {
+            v.extend_from_slice(&Self::V0114_ONLY);
         }
         v
     }

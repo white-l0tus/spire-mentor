@@ -592,11 +592,36 @@ pub(crate) fn combat_generatable_pool_in(
         character: sts2_core::potions::CharacterId,
         version: sts2_core::GameVersion,
     ) -> Vec<CardSpec> {
-        combat_generatable_pool(character)
+        let mut pool: Vec<CardSpec> = combat_generatable_pool(character)
             .iter()
             .map(|s| crate::cards::v0111::pool_spec_of(*s, version))
             .filter(|s| crate::cards::v0111::can_be_generated_in_combat(s.id, version))
-            .collect()
+            .collect();
+        // v0.114.0 Fool pool: Optimism is new (after Nock in
+        // `FoolCardPool.cs`) and MythicForm lost `CanBeGeneratedInCombat =>
+        // false` (`MythicForm.cs`). Each goes in at its `FoolCardPool` slot:
+        // after the nearest earlier pool card that is generatable.
+        if version >= sts2_core::GameVersion::V0_114_0
+            && character == sts2_core::potions::CharacterId::Fool
+        {
+            let order = &crate::cards::fool::FOOL_POOL_V0114;
+            for (id, spec) in [
+                (
+                    CardId::MythicFormCard,
+                    crate::cards::fool::specs::mythic_form(),
+                ),
+                (CardId::Optimism, crate::cards::fool::specs::optimism()),
+            ] {
+                let slot = order.iter().position(|&c| c == id).expect("in the pool");
+                let at = order[..slot]
+                    .iter()
+                    .rev()
+                    .find_map(|prev| pool.iter().position(|s| s.id == *prev))
+                    .map_or(0, |i| i + 1);
+                pool.insert(at, crate::cards::v0111::spec_for(spec, version));
+            }
+        }
+        pool
     }
     if crate::unlocks::any_locked() {
         // Same generation-keyed leak as `locked_filtered_combat_pool`.

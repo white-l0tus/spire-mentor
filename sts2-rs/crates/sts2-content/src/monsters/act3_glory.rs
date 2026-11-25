@@ -2461,12 +2461,19 @@ fn queen_youre_mine_effect(state: &mut CombatState, _owner: CreatureUid) {
 /// isn't self, then `CreatureCmd.GainBlock(self, 20m, Move, …)`.
 fn queen_burn_bright_effect(state: &mut CombatState, owner: CreatureUid) {
     use sts2_core::CreatureKind;
+    // `GetTeammatesOf` is the Queen's own side: a player-side monster ally
+    // (Pael's Legion, Osty) is not her teammate (LS02604 step 694).
+    let owner_is_enemy = state.enemy_uids.contains(&owner);
     let teammates: Vec<CreatureUid> = state
         .creatures
         .iter()
         .filter(|c| c.current_hp > 0)
         .map(|c| CreatureUid(c.id))
-        .filter(|&uid| uid != owner && state.creature_kind(uid) == CreatureKind::Monster)
+        .filter(|&uid| {
+            uid != owner
+                && state.creature_kind(uid) == CreatureKind::Monster
+                && state.enemy_uids.contains(&uid) == owner_is_enemy
+        })
         .collect();
     // `strengthAmount = IsDread() ? 2 : 1` (v0.113.0 `Queen.cs:205`, GH #1346).
     let strength = 1 + crate::dread_bosses::power_bonus(
@@ -6976,6 +6983,40 @@ mod tests {
         assert_eq!(str_of(&combat, dead_ally), 0, "dead teammate not buffed");
         assert_eq!(str_of(&combat, queen), 0, "Queen does not buff herself");
         assert_eq!(creature_block(&combat, queen), 20, "Queen gains 20 block");
+    }
+
+    /// `GetTeammatesOf(Queen)` is her own side: a player-side monster ally
+    /// (Pael's Legion) gets no Strength (LS02604 step 694).
+    #[test]
+    fn queen_burn_bright_skips_player_side_monsters() {
+        use sts2_core::MonsterKind;
+        let mut combat = CombatState::default();
+        let queen = push_enemy(&mut combat, 1, MonsterKind::Queen, 200);
+        let mate = push_enemy(&mut combat, 2, MonsterKind::FrogKnight, 30);
+        let legion = push_enemy(&mut combat, 3, MonsterKind::FrogKnight, 30);
+        combat.enemy_uids.retain(|u| *u != legion);
+
+        queen_burn_bright_effect(&mut combat, queen);
+
+        let has_str = |uid: sts2_core::CreatureUid| {
+            combat
+                .creatures
+                .iter()
+                .find(|c| c.id == uid.0)
+                .is_some_and(|c| {
+                    c.powers.iter().any(|pu| {
+                        combat
+                            .powers
+                            .iter()
+                            .any(|p| p.id == pu.0 && p.kind == PowerKind::Strength)
+                    })
+                })
+        };
+        assert!(has_str(mate), "the Queen's teammate gains Strength");
+        assert!(
+            !has_str(legion),
+            "a player-side monster is not her teammate"
+        );
     }
 
     /// `queen_has_amalgam_died` (line 2529): `counter > 0`. Kills the

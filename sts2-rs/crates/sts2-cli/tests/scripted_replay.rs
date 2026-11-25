@@ -48,6 +48,15 @@ fn run_script(script: &Path, args: &[&str]) -> String {
         .as_mut()
         .unwrap()
         .write_all(stdin_data.as_bytes())
+        // An agent that never reads stdin (`random`) can exit before the
+        // script is written; the closed pipe is not a test failure.
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
         .unwrap();
     let out = child.wait_with_output().expect("wait_with_output");
     String::from_utf8_lossy(&out.stdout).to_string()

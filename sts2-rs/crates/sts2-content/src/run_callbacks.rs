@@ -58,6 +58,8 @@ pub fn ironclad_content_callbacks() -> ContentCallbacks {
         ),
         generate_extra_combat_card_reward: Some(generate_extra_combat_card_reward),
         roll_hook_card_reward: Some(roll_hook_card_reward),
+        reroll_combat_card_reward: Some(reroll_combat_card_reward),
+        reroll_uniform_card_reward: Some(reroll_uniform_card_reward),
         generate_boss_relic_pool: Some(generate_boss_relic_pool),
         setup_boss_relic_ancient: Some(setup_boss_relic_ancient),
         generate_treasure_relic_pools: Some(generate_treasure_relic_pools),
@@ -1453,6 +1455,39 @@ pub fn roll_hook_card_reward(rs: &mut RunState, room: RoomType) -> sts2_core::ru
     let opts = CardRewardGenerationOptions {
         context,
         is_from_combat: false,
+        ..CardRewardGenerationOptions::default()
+    };
+    let character = rs.character_id;
+    let cards = crate::cards::spec_index::roll_card_reward_cards(rs, opts, character);
+    sts2_core::runstate::CardReward::from_cards(&cards)
+}
+
+/// Driftwood's re-roll of a combat room's own card reward: its options are
+/// the room reward's (`ForRoom` with `IsFromCombat`), so LastingCandy's extra
+/// Power card applies (`LastingCandy.TryModifyCardRewardOptions`; lockstep seed
+/// LS00634).
+/// Driftwood's re-roll of a uniform-odds reward
+/// ([`sts2_core::runstate::CardReward::reroll_uniform`]): the same pool,
+/// rarity and count, rolled as the event first rolled it.
+pub fn reroll_uniform_card_reward(
+    rs: &mut RunState,
+    spec: (sts2_core::potions::CharacterId, u8, u8, u8),
+) -> sts2_core::runstate::CardReward {
+    crate::events::shared::reroll_uniform_card_reward(rs, spec)
+}
+
+pub fn reroll_combat_card_reward(
+    rs: &mut RunState,
+    room: RoomType,
+) -> sts2_core::runstate::CardReward {
+    let context = match room {
+        RoomType::Elite => "elite",
+        RoomType::Boss => "boss",
+        _ => "regular",
+    };
+    let opts = CardRewardGenerationOptions {
+        context,
+        is_from_combat: true,
         ..CardRewardGenerationOptions::default()
     };
     let character = rs.character_id;

@@ -3309,6 +3309,10 @@ pub fn add_generated_card_to_draw_random(
         let len = state.player.draw.len();
         let idx = state.run_rng.shuffle.next_int(0, len as i32) as usize;
         state.player.draw.insert(idx, uid);
+        // A random insert makes the known top unknown again: the new card may
+        // have landed above it (C# `Observation.DrawTop` clears the known
+        // segment on a `Random` add).
+        state.player.pinned_top.clear();
     }
     fire_card_generation_listeners(state, uid, PileKind::Draw, added_by_player);
 }
@@ -4087,6 +4091,10 @@ pub fn spawn_card_into_draw_pile_random_position(
         let len = state.player.draw.len();
         let idx = state.run_rng.shuffle.next_int(0, len as i32) as usize;
         state.player.draw.insert(idx, uid);
+        // A random insert makes the known top unknown again: the new card may
+        // have landed above it (C# `Observation.DrawTop` clears the known
+        // segment on a `Random` add).
+        state.player.pinned_top.clear();
     }
     // Every caller passes `creator: Owner` (see below), so the generation counts
     // toward Supermassive — TeaOfDiscourtesy's Dazed and FuneraryMask's Souls

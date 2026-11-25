@@ -999,11 +999,58 @@ fn colorful_philosophers_offer(
             None,
         );
         let cards = state.offer_card_slate(cards, true);
-        state
-            .pending_rewards
-            .push(Reward::Card(CardReward::from_cards(&cards)));
+        let mut reward = CardReward::from_cards(&cards);
+        reward.reroll_uniform = Some((pool, rarity as u8, COLORFUL_PHILOSOPHERS_CARDS as u8, 0));
+        state.pending_rewards.push(Reward::Card(reward));
     }
     EventOutcome::finished(format!("The philosophers offer {pool:?} cards."))
+}
+
+/// Re-roll a uniform-odds reward ([`CardReward::reroll_uniform`]) the way
+/// [`colorful_philosophers_offer`] first rolled it.
+pub fn reroll_uniform_card_reward(
+    state: &mut RunState,
+    spec: (sts2_core::potions::CharacterId, u8, u8, u8),
+) -> CardReward {
+    use crate::cards::CardRarity;
+    let (pool, rarity_ord, count, flags) = spec;
+    let rarity = match rarity_ord {
+        r if r == CardRarity::Common as u8 => CardRarity::Common,
+        r if r == CardRarity::Uncommon as u8 => CardRarity::Uncommon,
+        _ => CardRarity::Rare,
+    };
+    let type_code = (flags >> sts2_core::runstate::REROLL_TYPED_UPGRADED_SHIFT) & 3;
+    if type_code != 0 {
+        let card_type = match type_code {
+            1 => sts2_core::cards::CardType::Attack,
+            2 => sts2_core::cards::CardType::Skill,
+            _ => sts2_core::cards::CardType::Power,
+        };
+        let mut reward =
+            crate::events::act2_hive_wave_b::future_of_potions_reward(state, rarity, card_type)
+                .unwrap_or_else(|| CardReward::from_cards(&[]));
+        reward.reroll_uniform = Some(spec);
+        return reward;
+    }
+    let allow_mods = flags & sts2_core::runstate::REROLL_ALLOWS_POOL_MODIFICATIONS != 0;
+    let mut rng = (flags & sts2_core::runstate::REROLL_CRYSTAL_SPHERE_RNG != 0)
+        .then(|| state.crystal_sphere_reward_rng.take())
+        .flatten();
+    let cards = crate::cards::spec_index::roll_uniform_rarity_reward_cards(
+        state,
+        pool,
+        rarity,
+        usize::from(count),
+        allow_mods,
+        rng.as_mut(),
+    );
+    if rng.is_some() {
+        state.crystal_sphere_reward_rng = rng;
+    }
+    let cards = state.offer_card_slate(cards, true);
+    let mut reward = CardReward::from_cards(&cards);
+    reward.reroll_uniform = Some(spec);
+    reward
 }
 
 fn colorful_philosophers_necrobinder(state: &mut RunState) -> EventOutcome {
@@ -3677,6 +3724,57 @@ mod colorful_philosophers_tests {
             let rs = rs_for(CharacterId::Silent, seed);
             let opts = (COLORFUL_PHILOSOPHERS.generate_options)(&rs, &COLORFUL_PHILOSOPHERS);
             assert!(opts.iter().all(|o| o.option_id != "fool"));
+        }
+    }
+
+    /// Driftwood's `CardReward.Reroll` keeps the reward's creation options:
+    /// a Colorful Philosophers reward re-rolls from the chosen pool at its
+    /// rarity. Lockstep seed LS01213: the re-roll of a Silent reward offered
+    /// Fool cards.
+    #[test]
+    fn colorful_philosophers_reward_rerolls_from_its_own_pool() {
+        use crate::cards::CardRarity;
+        for seed in 0..10 {
+            let mut rs = rs_for(CharacterId::Fool, seed);
+            rs.game_version = sts2_core::GameVersion::V0_113_0;
+            let _ = colorful_philosophers_silent(&mut rs);
+            let specs: Vec<_> = rs
+                .pending_rewards
+                .iter()
+                .filter_map(|r| match r {
+                    Reward::Card(c) => c.reroll_uniform,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(specs.len(), 3);
+            let (pool, rarity, count, flags) = specs[1];
+            assert_eq!(
+                (pool, rarity, count, flags),
+                (CharacterId::Silent, CardRarity::Uncommon as u8, 3, 0)
+            );
+            let mut twin = rs.clone();
+            let want = crate::cards::spec_index::roll_uniform_rarity_reward_cards(
+                &mut twin,
+                CharacterId::Silent,
+                CardRarity::Uncommon,
+                3,
+                false,
+                None,
+            );
+            let want: Vec<_> = twin
+                .offer_card_slate(want, true)
+                .iter()
+                .map(|c| c.card_id)
+                .collect();
+            let rerolled = reroll_uniform_card_reward(&mut rs, specs[1]);
+            assert_eq!(rerolled.options, want, "seed {seed}");
+            for id in &rerolled.options {
+                assert_eq!(
+                    crate::cards::spec_index::rarity_for_card_id_in(*id, rs.game_version),
+                    Some(CardRarity::Uncommon)
+                );
+            }
+            assert_eq!(rerolled.reroll_uniform, Some(specs[1]));
         }
     }
 

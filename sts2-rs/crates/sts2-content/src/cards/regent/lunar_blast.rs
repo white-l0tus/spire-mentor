@@ -30,8 +30,12 @@ pub(crate) fn play_lunar_blast(
         state,
         resolving_preview(state, preview_lunar_blast, target),
     );
+    // `DamageCmd.Attack(Damage.BaseValue).WithHitCount(n)` reads the damage
+    // once: a mid-attack upgrade (Dampen lifting when its caster dies to an
+    // earlier hit) does not change the later hits.
+    let damage = current_damage(state);
     for _ in 0..hits {
-        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+        let _ = deal_damage_player_to_enemy(state, t, damage);
         if !state
             .creatures
             .iter()

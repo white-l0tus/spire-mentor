@@ -2405,8 +2405,25 @@ fn listener_music_box_card_played(state: &mut CombatState, ctx: &CardEventCtx) -
     state.combat_log.music_box_card_being_played = None;
     // C# `cardPlay.Card.CreateClone()` (MusicBox.cs:77): a new instance, so
     // no inherited play-history stamp (Ironclad-6161-a0-act2#b0).
-    let mut cloned = state.cards[idx].create_clone();
+    // Music Box's CreateClone on a History Course dupe uses the DupeOf source.
+    let played = &state.cards[idx];
+    let source = if state.game_version >= sts2_core::GameVersion::V0_113_0
+        && played.combat_var(VarKey::IsDupe) != 0
+    {
+        state
+            .combat_log
+            .prev_round_last_attack_skill_played
+            .and_then(|(_, _, uid)| uid)
+            .and_then(|uid| sts2_core::card_by_uid(&state.cards, uid))
+            .filter(|source| source.card_id == played.card_id)
+            .unwrap_or(played)
+    } else {
+        played
+    };
+    let source_uid = source.uid;
+    let mut cloned = source.create_clone();
     if state.game_version >= sts2_core::GameVersion::V0_113_0 {
+        cloned.combat_vars.zero(VarKey::IsDupe);
         // v0.113.0: Swift / Sown disable after Music Box (relics precede card
         // enchantments in `AfterCardPlayed`), so the clone keeps them Normal.
         sts2_core::enchantment_hooks::clear_pending_first_play_disable(&mut cloned);
@@ -2415,7 +2432,7 @@ fn listener_music_box_card_played(state: &mut CombatState, ctx: &CardEventCtx) -
     // player-created regardless of Play-pile occupancy.
     let new_uid = spawn_card_into_hand_with_origin(state, cloned, true);
     // `CreateClone` keeps the played card's Retain / Sly flags.
-    state.inherit_clone_flags(state.cards[idx].uid, new_uid);
+    state.inherit_clone_flags(source_uid, new_uid);
     // C# `CardCmd.ApplyKeyword(card, Ethereal)` adds to a keyword set: on a
     // card that is Ethereal already (Fear) it changes nothing, and the clone
     // is the same card as the one in hand (corpus seed 180000641).
@@ -2475,7 +2492,9 @@ const SEAL_OF_GOLD_ENERGY: i32 = 1;
 const fn seal_of_gold_cost(version: sts2_core::GameVersion) -> i32 {
     match version {
         sts2_core::GameVersion::V0_107_1 => SEAL_OF_GOLD_COST,
-        sts2_core::GameVersion::V0_111_0 | sts2_core::GameVersion::V0_113_0 => 3,
+        sts2_core::GameVersion::V0_111_0
+        | sts2_core::GameVersion::V0_113_0
+        | sts2_core::GameVersion::V0_114_0 => 3,
     }
 }
 
@@ -2587,7 +2606,9 @@ fn listener_signet_ring(rs: &mut RunState) -> EffectResult {
     // v0.111.0: `GoldVar(999)` -> `GoldVar(888)` (decomp SignetRing.cs:13).
     let gold = match rs.game_version {
         sts2_core::GameVersion::V0_107_1 => SIGNET_RING_GOLD,
-        sts2_core::GameVersion::V0_111_0 | sts2_core::GameVersion::V0_113_0 => 888,
+        sts2_core::GameVersion::V0_111_0
+        | sts2_core::GameVersion::V0_113_0
+        | sts2_core::GameVersion::V0_114_0 => 888,
     };
     rs.gain_gold(gold);
     EffectResult::Resolved
@@ -3821,6 +3842,7 @@ fn listener_dollys_mirror(rs: &mut RunState) -> EffectResult {
                     options,
                     pick: 1,
                     min_pick: 1,
+                    picked: Vec::new(),
                 }),
         }
         return EffectResult::Resolved;
@@ -4292,7 +4314,11 @@ fn listener_paels_growth_rest_site_options(
     rs: &RunState,
     options: &mut Vec<RestSiteOption>,
 ) -> EffectResult {
-    if !rs.owns_active_relic(RelicId::PaelsGrowth) {
+    // v0.114.0: the option belongs to the `Clone` enchantment instead
+    // (`RunState::rest_site_options`).
+    if !rs.owns_active_relic(RelicId::PaelsGrowth)
+        || rs.game_version >= sts2_core::GameVersion::V0_114_0
+    {
         return EffectResult::NotImplemented;
     }
     options.push(RestSiteOption::Clone);
@@ -4598,6 +4624,7 @@ fn listener_sea_glass(rs: &mut RunState) -> EffectResult {
                 options,
                 pick,
                 min_pick: 0,
+                picked: Vec::new(),
             });
     }
     EffectResult::Resolved
@@ -5108,7 +5135,13 @@ fn listener_pandoras_box(rs: &mut RunState) -> EffectResult {
         .master_deck
         .iter()
         .enumerate()
-        .filter(|(_, card)| card.card_id == strike_id || card.card_id == defend_id)
+        // `PandorasBox.AfterObtained`: `IsBasicStrikeOrDefend && IsRemovable`, so
+        // an Eternal one (Tezcatara's Ember, Nutritious Soup) stays (lockstep
+        // seed LS00659).
+        .filter(|(_, card)| {
+            (card.card_id == strike_id || card.card_id == defend_id)
+                && crate::cards::spec_index::card_is_removable_instance(card)
+        })
         .map(|(idx, _)| idx)
         .collect();
     if indices.is_empty() {
@@ -5598,7 +5631,9 @@ pub const TOY_BOX_RELICS: usize = 4;
 pub const fn toy_box_relics(version: sts2_core::GameVersion) -> usize {
     match version {
         sts2_core::GameVersion::V0_107_1 => TOY_BOX_RELICS,
-        sts2_core::GameVersion::V0_111_0 | sts2_core::GameVersion::V0_113_0 => 5,
+        sts2_core::GameVersion::V0_111_0
+        | sts2_core::GameVersion::V0_113_0
+        | sts2_core::GameVersion::V0_114_0 => 5,
     }
 }
 
@@ -5796,7 +5831,9 @@ pub const FUR_COAT_COMBATS: usize = 7;
 pub const fn fur_coat_combats(version: sts2_core::GameVersion) -> usize {
     match version {
         sts2_core::GameVersion::V0_107_1 => FUR_COAT_COMBATS,
-        sts2_core::GameVersion::V0_111_0 | sts2_core::GameVersion::V0_113_0 => 8,
+        sts2_core::GameVersion::V0_111_0
+        | sts2_core::GameVersion::V0_113_0
+        | sts2_core::GameVersion::V0_114_0 => 8,
     }
 }
 
@@ -14472,6 +14509,32 @@ mod tests {
     /// length is unchanged and the non-basic anchor card survives
     /// (shifted to the head, since the C# deck transform removes each
     /// basic and appends its replacement to the tail).
+    /// `PandorasBox.AfterObtained` keeps an Eternal basic: `IsRemovable` is
+    /// false once Tezcatara's Ember stamps it (lockstep seed LS00659).
+    #[test]
+    fn listener_pandoras_box_keeps_an_eternal_strike() {
+        use sts2_core::cards::{CardId as InnerCardId, EnchantmentId};
+        use sts2_core::potions::CharacterId;
+        use sts2_core::run_effects::dispatch_after_obtained;
+        use sts2_core::runstate::RunState;
+        crate::relics::dispatch::ensure_installed();
+        let mut rs = RunState::new();
+        rs.character_id = CharacterId::Ironclad;
+        rs.relics.push(RelicId::PandorasBox);
+        let _ = pandoras_box_seed_ironclad_deck(&mut rs);
+        rs.master_deck[0]
+            .enchantments
+            .set(EnchantmentId::TezcatarasEmber, 1);
+        rs.last_obtained_relic = Some(RelicId::PandorasBox);
+        let _ = dispatch_after_obtained(&mut rs);
+        let kept = rs
+            .master_deck
+            .iter()
+            .filter(|c| c.card_id == InnerCardId::StrikeIronclad)
+            .count();
+        assert_eq!(kept, 1, "the Eternal Strike is not transformed");
+    }
+
     #[test]
     fn listener_pandoras_box_transforms_all_basic_strikes_and_defends() {
         use sts2_core::cards::CardId as InnerCardId;

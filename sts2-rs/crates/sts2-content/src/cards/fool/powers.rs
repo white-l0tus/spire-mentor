@@ -42,10 +42,47 @@ pub(crate) fn self_power(id: sts2_core::cards::CardId) -> Option<(PowerKind, i32
     })
 }
 
+/// [`self_power`] in game build `version`: the v0.114.0 power-var changes
+/// (decomp `v0.114.0/MegaCrit.Sts2.Core.Models.Cards/<File>.cs`).
+pub(crate) fn self_power_for(
+    id: sts2_core::cards::CardId,
+    version: sts2_core::GameVersion,
+) -> Option<(PowerKind, i32, i32)> {
+    use sts2_core::cards::CardId as C;
+    use PowerKind as P;
+    let base = self_power(id)?;
+    if version < sts2_core::GameVersion::V0_114_0 {
+        return Some(base);
+    }
+    Some(match id {
+        // AllIsWell.cs: AllIsWellPower upgrade +1 -> +2.
+        C::AllIsWellCard => (P::AllIsWell, 4, 6),
+        // Archery.cs: AimPower 4 (+1) -> 6 (+2).
+        C::ArcheryCard => (P::Archery, 6, 8),
+        // ExplosiveArrows.cs: 6 (+2) -> 8 (+3).
+        C::ExplosiveArrowsCard => (P::ExplosiveArrows, 8, 11),
+        // Honing.cs: HoningPower 50 -> 100.
+        C::HoningCard => (P::Honing, 100, 100),
+        // Lullaby.cs: 20 (upgrade Innate) -> 12 (+4).
+        C::LullabyCard => (P::Lullaby, 12, 16),
+        // SerratedArrows.cs: 25 (+25) -> 50 (+25).
+        C::SerratedArrowsCard => (P::SerratedArrows, 50, 75),
+        // Simpleton.cs: the upgrade is SimpletonPower +1 (was cost -1).
+        C::SimpletonCard => (P::Simpleton, 1, 2),
+        // SongPath.cs: 5 (+2) -> 4 (+2).
+        C::SongPathCard => (P::SongPath, 4, 6),
+        // Tune.cs: `CardsVar(1)` (+1), the cards TunePower upgrades.
+        C::TuneCard => (P::Tune, 1, 2),
+        // ViolentChord.cs: 9 (+3) -> 7 (+2).
+        C::ViolentChordCard => (P::ViolentChord, 7, 9),
+        _ => base,
+    })
+}
+
 /// `PowerCmd.Apply<XPower>(Owner.Creature, amount)` for [`self_power`] cards.
 pub(crate) fn play_self_power(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     let id = card_effects::originating_card_id(state).expect("resolving card");
-    let (kind, base, up) = self_power(id).expect("self-power card");
+    let (kind, base, up) = self_power_for(id, state.game_version).expect("self-power card");
     let n = var(state, base, up);
     apply_to_player(state, kind, n);
     EffectResult::Resolved
@@ -54,7 +91,12 @@ pub(crate) fn play_self_power(state: &mut CombatState, _t: Option<CreatureUid>) 
 /// `ChoBarbs.cs`: `GainBlock` (7, +2), then ChoBarbsPower 3 (+1).
 pub(crate) fn play_cho_barbs(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     card_effects::gain_block_player(state, current_block(state));
-    let n = var(state, 3, 4);
+    // v0.114.0 `ChoBarbs.cs`: ChoBarbsPower 2 (+1).
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 2, 3)
+    } else {
+        var(state, 3, 4)
+    };
     apply_to_player(state, PowerKind::ChoBarbs, n);
     EffectResult::Resolved
 }
@@ -62,7 +104,12 @@ pub(crate) fn play_cho_barbs(state: &mut CombatState, _t: Option<CreatureUid>) -
 /// `ChoReady.cs`: `GainBlock` (8, +3), then Aim 3 (+2).
 pub(crate) fn play_cho_ready(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     card_effects::gain_block_player(state, current_block(state));
-    let n = var(state, 3, 5);
+    // v0.114.0 `ChoReady.cs`: AimPower upgrade +2 -> +1.
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 3, 4)
+    } else {
+        var(state, 3, 5)
+    };
     apply_to_player(state, PowerKind::Aim, n);
     EffectResult::Resolved
 }

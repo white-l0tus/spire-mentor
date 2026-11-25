@@ -8,7 +8,7 @@ use sts2_core::energy_cost::CostExpiry;
 use sts2_core::potions::CharacterId;
 use sts2_core::{CardUid, CombatState, CreatureUid, PowerKind};
 
-use super::helpers::{apply_to_player, current_damage, fool_card, upgraded, var};
+use super::helpers::{apply_to_player, current_block, current_damage, fool_card, upgraded, var};
 
 /// C# `CardPile.MaxCardsInHand - hand.Count`, floored at 0. The played card
 /// is already on the Play pile, so it does not count.
@@ -44,9 +44,14 @@ pub(crate) fn play_the_hierophant(
 ) -> EffectResult {
     let count = usize::try_from(var(state, 3, 4)).unwrap_or(0);
     let ids = crate::cards::colorless::distinct_colorless_modifier_ids(state, count);
+    // v0.114.0 `TheHierophant.cs`: `AddGeneratedCardsToCombat` with no cost
+    // change.
+    let discount = state.game_version < sts2_core::GameVersion::V0_114_0;
     for id in ids {
         if let Some(mut card) = crate::cards::spec_index::card_pod_from_id(id, false) {
-            card.cost.add(-1, CostExpiry::TurnOrPlayed);
+            if discount {
+                card.cost.add(-1, CostExpiry::TurnOrPlayed);
+            }
             let _ = card_effects::spawn_card_into_hand(state, card);
         }
     }
@@ -138,6 +143,9 @@ fn sadness_in_hand(state: &CombatState) -> SmallVec<[CardUid; 10]> {
 /// `Growth.cs`: exhaust every Sadness in hand, then
 /// `Apply<StretchPower>(4 (+2) x count)` (a 0 amount applies nothing).
 pub(crate) fn play_growth(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        return play_growth_v0114(state);
+    }
     let sadness = sadness_in_hand(state);
     for &uid in &sadness {
         let _ = card_effects::exhaust_card_uid(state, uid);
@@ -145,6 +153,59 @@ pub(crate) fn play_growth(state: &mut CombatState, _t: Option<CreatureUid>) -> E
     let per = var(state, 4, 6);
     let n = i32::try_from(sadness.len()).unwrap_or(i32::MAX);
     apply_to_player(state, PowerKind::Stretch, per.saturating_mul(n));
+    EffectResult::Resolved
+}
+
+/// `Growth.cs` (v0.114.0): `GainBlock` (8, +3); then, when the hand holds
+/// Sadness, `StableShuffle(Rng.CombatCardSelection)` them and transform the
+/// first into a clone of this Growth.
+fn play_growth_v0114(state: &mut CombatState) -> EffectResult {
+    card_effects::gain_block_player(state, current_block(state));
+    let mut sadness = sadness_in_hand(state);
+    if sadness.is_empty() {
+        return EffectResult::Resolved;
+    }
+    shuffle_sadness(state, &mut sadness);
+    let Some(me) = card_effects::resolving_card_uid(state) else {
+        return EffectResult::Resolved;
+    };
+    let clone = state.cards[me.0.get() as usize - 1].create_clone();
+    if let Some(new_uid) = card_effects::transform_card_in_place(state, sadness[0], clone) {
+        state.inherit_clone_flags(me, new_uid);
+    }
+    EffectResult::Resolved
+}
+
+/// `list.StableShuffle(Rng.CombatCardSelection)` over hand Sadness cards.
+fn shuffle_sadness(state: &mut CombatState, sadness: &mut [CardUid]) {
+    let version = state.game_version;
+    let cards = &state.cards;
+    let cmp = |a: CardUid, b: CardUid| {
+        sts2_core::cards::card_model_compare_for(
+            &cards[a.0.get() as usize - 1],
+            &cards[b.0.get() as usize - 1],
+            version,
+        )
+    };
+    state
+        .run_rng
+        .combat_card_selection
+        .stable_shuffle_by_for(version, sadness, &cmp);
+}
+
+/// `Optimism.cs` (v0.114.0): exhaust every Sadness in hand, then
+/// `Draw(count)` when there was any.
+pub(crate) fn play_optimism(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+    let sadness = sadness_in_hand(state);
+    for &uid in &sadness {
+        let _ = card_effects::exhaust_card_uid(state, uid);
+    }
+    if !sadness.is_empty() {
+        let n = i32::try_from(sadness.len()).unwrap_or(i32::MAX);
+        let was_suspended = state.pending_draw_resume.is_some();
+        let _ = sts2_core::cards::draw_via_state(state, n);
+        crate::cards::draw_then::after_draw(state, was_suspended, sts2_core::DrawThen::None);
+    }
     EffectResult::Resolved
 }
 
@@ -172,7 +233,15 @@ pub(crate) fn play_punch_of_joy(state: &mut CombatState, t: Option<CreatureUid>)
         sadness.as_mut_slice(),
         &cmp,
     );
-    let _ = card_effects::transform_card_in_place(state, sadness[0], fool_card(CardId::Joy));
+    // v0.114.0: the first `Cards` 1 (+1) of them, each into its own Joy.
+    let n = if version >= sts2_core::GameVersion::V0_114_0 {
+        usize::try_from(var(state, 1, 2)).unwrap_or(1)
+    } else {
+        1
+    };
+    for &uid in sadness.iter().take(n) {
+        let _ = card_effects::transform_card_in_place(state, uid, fool_card(CardId::Joy));
+    }
     EffectResult::Resolved
 }
 
@@ -190,7 +259,12 @@ pub(crate) fn play_locked_in(state: &mut CombatState, _t: Option<CreatureUid>) -
 /// one card resolves without a prompt; a combat already ending opens nothing
 /// (`FromHand` returns empty) and goes straight to the draw.
 pub(crate) fn play_the_hermit(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    let draw = var(state, 2, 3);
+    // v0.114.0 `TheHermit.cs`: `CardsVar(3)` (+1).
+    let draw = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 3, 4)
+    } else {
+        var(state, 2, 3)
+    };
     let hand: SmallVec<[CardUid; 16]> = state.player.hand.iter().copied().collect();
     if sts2_core::combat_loop::combat_is_ending(state) {
         card_effects::discard_or_exhaust_curses_then_draw(state, &[], draw);

@@ -182,6 +182,7 @@ fn room_full_of_cheese_gorge(state: &mut RunState) -> EventOutcome {
             options,
             pick,
             min_pick: pick,
+            picked: Vec::new(),
         });
     EventOutcome::finished("Pick 2 of 8 common cards to gain.")
 }

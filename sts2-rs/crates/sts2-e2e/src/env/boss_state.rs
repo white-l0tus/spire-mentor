@@ -280,6 +280,14 @@ pub fn serialize(
 
 /// Construct the playable boss entry from a compact blob with no pre-boss action replay.
 pub fn restore(bytes: &[u8]) -> Result<(E2eEnv, Step)> {
+    let mut env = restore_entry(bytes)?;
+    let _scope = crate::build::Scope::enter(GameVersion::V0_113_0);
+    let step = env.run_to_decision();
+    Ok((env, step))
+}
+
+/// Restore the room before the policy driver consumes forced combat actions.
+pub fn restore_entry(bytes: &[u8]) -> Result<E2eEnv> {
     let mut raw = Vec::new();
     ZlibDecoder::new(bytes)
         .take(1_048_577)
@@ -308,6 +316,5 @@ pub fn restore(bytes: &[u8]) -> Result<(E2eEnv, Step)> {
     if !env.rm.run_state.awaiting_second_boss() {
         return Err("move did not enter the first boss".into());
     }
-    let step = env.run_to_decision();
-    Ok((env, step))
+    Ok(env)
 }

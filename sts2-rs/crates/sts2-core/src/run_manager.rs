@@ -205,6 +205,11 @@ pub enum RunAction {
     /// Mirrors Python `_do_card_reward_sacrifice` at
     /// `sts2-rl-agent@01c094d:sts2_env/run/run_manager.py:1380-1399`.
     SacrificeCardReward,
+    /// CardReward: Driftwood's REROLL (C# `CardRewardAlternative` "REROLL",
+    /// `CardReward.Reroll`): replace the open card reward's cards once.
+    /// Offered only on a
+    /// [`crate::runstate::RunState::card_reward_reroll_actions`] run.
+    RerollCardReward,
     /// Remove the master-deck card at `idx`, draining one pending
     /// interactive removal (see [`crate::runstate::RunState::pending_deck_removals`]).
     /// Phase-agnostic: an on-obtain card-removal relic (Precise Scissors,
@@ -437,6 +442,21 @@ pub struct ContentCallbacks {
     /// pre-resolved [`crate::runstate::CardReward`].
     pub roll_hook_card_reward: Option<
         fn(rs: &mut RunState, room: crate::runstate::RoomType) -> crate::runstate::CardReward,
+    >,
+    /// Re-roll a combat room's own card reward with its creation options
+    /// (`CardCreationOptions.ForRoom` with `IsFromCombat`, so LastingCandy
+    /// applies): Driftwood's `CardReward.Reroll` uses the reward's
+    /// `RerollOptions`.
+    pub reroll_combat_card_reward: Option<
+        fn(rs: &mut RunState, room: crate::runstate::RoomType) -> crate::runstate::CardReward,
+    >,
+    /// Re-roll a uniform-odds card reward from its pool and rarity
+    /// ([`crate::runstate::CardReward::reroll_uniform`]).
+    pub reroll_uniform_card_reward: Option<
+        fn(
+            rs: &mut RunState,
+            spec: (crate::potions::CharacterId, u8, u8, u8),
+        ) -> crate::runstate::CardReward,
     >,
     /// Generate the 3-relic option list for a boss-relic reward.
     pub generate_boss_relic_pool: Option<fn(rs: &mut RunState) -> Vec<crate::RelicId>>,
@@ -691,6 +711,14 @@ impl core::fmt::Debug for ContentCallbacks {
             )
             .field("restock_shop_entry", &self.restock_shop_entry.is_some())
             .field(
+                "reroll_combat_card_reward",
+                &self.reroll_combat_card_reward.is_some(),
+            )
+            .field(
+                "reroll_uniform_card_reward",
+                &self.reroll_uniform_card_reward.is_some(),
+            )
+            .field(
                 "roll_potion_reward_kind",
                 &self.roll_potion_reward_kind.is_some(),
             )
@@ -904,6 +932,25 @@ pub struct RunManager {
     /// (`RewardsSet.WithSkippingDisallowed`, Neow's Bones, GH #1641): the
     /// player must take every reward; no skip, no proceed.
     reward_screen_must_take: bool,
+    explicit_combat_reward_proceed: bool,
+    /// The open card pick came off a custom (non-combat) reward screen (an
+    /// [`Self::set_explicit_combat_reward_proceed`] run).
+    card_reward_from_custom_screen: bool,
+    /// Driftwood can reroll the open card pick: `Some(room)` for a combat
+    /// room's reward (`CardCreationOptions.ForRoom`), `Some(None)` for a
+    /// non-combat one.
+    card_reward_reroll: Option<Option<crate::runstate::RoomType>>,
+    /// Offer positions of the pick-N select being applied, in pick order.
+    deferred_pick_order: Vec<usize>,
+    /// The open card reward's uniform re-roll options
+    /// ([`crate::runstate::CardReward::reroll_uniform`]).
+    card_reward_reroll_uniform: Option<(crate::potions::CharacterId, u8, u8, u8)>,
+    /// A card reward of the open custom reward screen was skipped: the set can
+    /// no longer complete, so the screen stays up until it is left.
+    custom_reward_skipped: bool,
+    combat_reward_screen_open: bool,
+    interactive_ancient_entry: bool,
+    awaiting_ancient_entry: bool,
 }
 
 /// One reward still on the open reward screen ([`RunManager::reward_screen`]).
@@ -1305,6 +1352,15 @@ impl RunManager {
             reward_screen: None,
             outer_reward_screens: Vec::new(),
             reward_screen_must_take: false,
+            explicit_combat_reward_proceed: false,
+            card_reward_from_custom_screen: false,
+            card_reward_reroll: None,
+            deferred_pick_order: Vec::new(),
+            card_reward_reroll_uniform: None,
+            custom_reward_skipped: false,
+            combat_reward_screen_open: false,
+            interactive_ancient_entry: false,
+            awaiting_ancient_entry: false,
         }
     }
 
@@ -1972,6 +2028,7 @@ impl RunManager {
                 options,
                 pick,
                 min_pick: min_pick.min(pick),
+                picked: Vec::new(),
             });
     }
 
@@ -2533,6 +2590,9 @@ impl RunManager {
                     if self.run_state.owns_active_relic(crate::RelicId::PaelsWing) {
                         v.push(RunAction::SacrificeCardReward);
                     }
+                    if self.card_reward_reroll.is_some() {
+                        v.push(RunAction::RerollCardReward);
+                    }
                     v
                 } else if !self.run_state.relic_rewards.is_empty() {
                     vec![RunAction::PickRelicReward, RunAction::SkipRelic]
@@ -2540,6 +2600,17 @@ impl RunManager {
                     Vec::new()
                 }
             }
+            Phase::BossRelic if self.awaiting_ancient_entry => self
+                .run_state
+                .current_act_map
+                .as_ref()
+                .and_then(|m| {
+                    m.start.map(|i| RunAction::Move {
+                        col: m.point(i).coord.col,
+                    })
+                })
+                .into_iter()
+                .collect(),
             Phase::BossRelic => (0..self.boss_relic_options.len())
                 .map(|idx| RunAction::PickBossRelic { idx })
                 .collect(),
@@ -3010,6 +3081,22 @@ impl RunManager {
             (Phase::CardReward, RunAction::PickRelicReward) => self.do_relic_reward_pick(),
             (Phase::CardReward, RunAction::SkipRelic) => self.do_relic_reward_skip(),
             (Phase::CardReward, RunAction::SacrificeCardReward) => self.do_card_reward_sacrifice(),
+            (Phase::CardReward, RunAction::RerollCardReward) => self.do_card_reward_reroll(),
+            (Phase::BossRelic, RunAction::Move { col }) if self.awaiting_ancient_entry => {
+                if !self
+                    .get_available_actions()
+                    .contains(&RunAction::Move { col })
+                {
+                    return ActionResult::InvalidForPhase;
+                }
+                self.awaiting_ancient_entry = false;
+                let _ = self.run_state.apply_ancient_event_heal();
+                if let Some(setup) = self.callbacks.setup_boss_relic_ancient {
+                    setup(&mut self.run_state, &self.boss_relic_options);
+                }
+                self.fire_ancient_room_entered();
+                ActionResult::Advanced
+            }
             (Phase::BossRelic, RunAction::PickBossRelic { idx }) => self.do_boss_relic_pick(idx),
             (
                 Phase::Rewards,
@@ -5020,8 +5107,21 @@ impl RunManager {
                 self.card_reward_options.clear();
             }
             Some(_) => return ActionResult::InvalidForPhase,
-            None => self.card_reward_options.clear(),
+            None => {
+                self.card_reward_options.clear();
+                // A skipped card reward leaves its custom set incomplete: the
+                // screen stays up, with only the exit once nothing else is left.
+                if self.card_reward_from_custom_screen {
+                    self.custom_reward_skipped = true;
+                    if self.reward_screen.is_none() {
+                        self.reward_screen = Some(Vec::new());
+                        self.reward_screen_must_take = false;
+                    }
+                }
+            }
         }
+        self.card_reward_from_custom_screen = false;
+        self.card_reward_reroll = None;
         // A resolved choose screen (HeftyTablet / LeadPaperweight) appends
         // its deferred cards now — after the chosen card, on pick AND skip —
         // matching C#'s post-select `CardPileCmd.Add([chosen?, Injury], Deck)`.
@@ -5050,23 +5150,53 @@ impl RunManager {
         ActionResult::Advanced
     }
 
+    /// Driftwood's REROLL (`CardReward.Reroll`): `CanReroll = false`, then
+    /// `Populate` rolls the same count afresh with the reward's own options
+    /// (`CardFactory.CreateForReward(player, OptionCount, RerollOptions)`) —
+    /// the room's odds for a combat reward, base odds otherwise.
+    fn do_card_reward_reroll(&mut self) -> ActionResult {
+        let Some(room) = self.card_reward_reroll.take() else {
+            return ActionResult::InvalidForPhase;
+        };
+        if self.card_reward_options.is_empty() {
+            return ActionResult::InvalidForPhase;
+        }
+        let uniform = self.card_reward_reroll_uniform.and_then(|spec| {
+            self.callbacks
+                .reroll_uniform_card_reward
+                .map(|f| f(&mut self.run_state, spec))
+        });
+        let rolled = match room {
+            _ if uniform.is_some() => uniform,
+            Some(room) => self
+                .callbacks
+                .reroll_combat_card_reward
+                .or(self.callbacks.roll_hook_card_reward)
+                .map(|f| f(&mut self.run_state, room)),
+            None => None,
+        };
+        let reward = rolled
+            .unwrap_or_else(|| self.roll_card_reward_slate(crate::runstate::CardReward::empty()));
+        self.card_reward_options = reward.options;
+        self.card_reward_upgraded = reward.upgraded;
+        self.card_reward_enchantments = reward.enchantments;
+        ActionResult::Advanced
+    }
+
     /// `PAELS_WING.sacrifice_card_reward` (bead sts2-rs-1jg54). Consumes
     /// the current card-reward offering and, on every Nth sacrifice
     /// (N=2 per `sts2-rl-agent@01c094d:sts2_env/relics/shop_event.py:
     /// 2827 class PaelsWing.SACRIFICES`), pulls one relic from the
-    /// player's grab-bag and obtains it.
+    /// player's grab-bag and obtains it, at a rarity rolled on the rewards
+    /// stream (`RelicFactory.PullNextRelicForRewardFromFront`).
     ///
     /// The sacrifice-counter lives on [`RunState`] (see
     /// [`crate::runstate::RunState::pael_record_sacrifice`]) so it
     /// survives `RunManager` reconstruction and matches Python's
     /// per-instance `_rewards_sacrificed` semantics (collapsed into the
-    /// Pael cluster ledger at bead `sts2-rs-70anj.3.20`). Pull rarity
-    /// defaults to Common — Python rolls a random rarity via the
-    /// rewards RNG; the cross-rarity fallback in
-    /// [`crate::runstate::RunState::pop_relic_from_grab_bag`] covers
-    /// the degenerate exhaustion path. A follow-up bead can wire the
-    /// proper rarity-roll once a per-RunState rewards-RNG handle is
-    /// threaded.
+    /// Pael cluster ledger at bead `sts2-rs-70anj.3.20`). The cross-rarity
+    /// fallback in [`crate::runstate::RunState::pop_relic_from_grab_bag`]
+    /// covers the degenerate exhaustion path.
     fn do_card_reward_sacrifice(&mut self) -> ActionResult {
         if self.card_reward_options.is_empty() {
             return ActionResult::InvalidForPhase;
@@ -5079,10 +5209,12 @@ impl RunManager {
         }
         let count = self.run_state.pael_record_sacrifice();
         if count.is_multiple_of(2) {
-            if let Some(relic) = self
-                .run_state
-                .pop_relic_from_grab_bag(crate::RelicRarity::Common)
-            {
+            // `RelicFactory.PullNextRelicForRewardFromFront` rolls the rarity
+            // on the rewards stream first (`RollRarityForReward`,
+            // RelicFactory.cs), so the next card reward reads the stream
+            // after it (lockstep seeds LS01160 / LS01169 / LS01184).
+            let rarity = self.run_state.roll_reward_relic_rarity();
+            if let Some(relic) = self.run_state.pop_relic_from_grab_bag(rarity) {
                 self.run_state.relics.push(relic);
                 self.run_state.last_obtained_relic = Some(relic);
                 // Bead `sts2-rs-wt4w1`: fire the on-obtain channel
@@ -5093,6 +5225,7 @@ impl RunManager {
                 let _ = crate::run_effects::dispatch_after_obtained(&mut self.run_state);
             }
         }
+        self.card_reward_reroll = None;
         self.card_reward_options.clear();
         // Defensive: a sacrifice consuming a choose screen still owes its
         // post-add cards (HeftyTablet's Injury is unconditional in C#).
@@ -5169,6 +5302,7 @@ impl RunManager {
                 upgraded: std::mem::take(&mut self.card_reward_upgraded),
                 enchantments: std::mem::take(&mut self.card_reward_enchantments),
                 for_room: None,
+                reroll_uniform: None,
             }));
         }
         let mut i = pending_before;
@@ -5188,13 +5322,14 @@ impl RunManager {
             items.push(item);
         }
         items.sort_by_key(ScreenReward::rewards_set_index);
-        if items.is_empty() {
+        if items.is_empty() && !self.explicit_combat_reward_proceed {
             // Nothing to take: on as `open_card_reward_phase` would have.
             if self.phase == Phase::CardReward && self.card_reward_options.is_empty() {
                 self.advance_after_card_reward();
             }
             return;
         }
+        self.combat_reward_screen_open = self.explicit_combat_reward_proceed;
         self.reward_screen_must_take = false;
         self.reward_screen = Some(
             items
@@ -5244,9 +5379,27 @@ impl RunManager {
             return ActionResult::InvalidForPhase;
         };
         let entry = screen.remove(pos);
-        if screen.is_empty() {
+        let custom = !(self.combat_reward_screen_open && self.outer_reward_screens.is_empty());
+        // The reference host closes a custom reward set only once every reward
+        // is selected (`RewardsFlow.Select`: `IsRewardsSetCompleted`).
+        if screen.is_empty() && custom && !self.custom_reward_skipped {
             self.reward_screen = None;
         }
+        self.card_reward_from_custom_screen = take
+            && custom
+            && self.explicit_combat_reward_proceed
+            && matches!(entry.reward, crate::runstate::ScreenReward::Card(_));
+        // C# `Driftwood.TryModifyRewardsLate` sets `CanReroll` on every card
+        // reward of the set it modifies.
+        self.card_reward_reroll = (take
+            && self.run_state.card_reward_reroll_actions
+            && matches!(entry.reward, crate::runstate::ScreenReward::Card(_))
+            && self.run_state.owns_active_relic(crate::RelicId::Driftwood))
+        .then(|| {
+            (!custom)
+                .then(|| self.run_state.current_room.map(|r| r.room_type))
+                .flatten()
+        });
         if take {
             self.take_screen_reward(entry.reward);
         } else if self.reward_screen.is_none() {
@@ -5267,6 +5420,10 @@ impl RunManager {
     }
 
     fn leave_reward_screen(&mut self) {
+        self.custom_reward_skipped = false;
+        if self.outer_reward_screens.is_empty() {
+            self.combat_reward_screen_open = false;
+        }
         // The screen under this one, if any (GH #1641), comes back once
         // whatever is still queued has been surfaced.
         self.pop_outer_reward_screen();
@@ -5286,7 +5443,7 @@ impl RunManager {
     /// [`Self::open_reward_screen`]'s) or a card pick is up. A direct potion
     /// procure (`PotionCmd.TryToProcure`) and a card removal are not set
     /// rewards here and stay queued.
-    fn open_custom_reward_screen(&mut self) -> bool {
+    pub fn open_custom_reward_screen(&mut self) -> bool {
         use crate::runstate::{Reward, ScreenReward};
         if !self.run_state.reward_screen
             || self.run_state.reward_capture.is_some()
@@ -5397,6 +5554,7 @@ impl RunManager {
             ScreenReward::Card(reward) => {
                 // `CardReward.OnSelect` opens its pick; a pick or a skip
                 // comes back to the screen (`advance_after_card_reward`).
+                self.card_reward_reroll_uniform = reward.reroll_uniform;
                 self.card_reward_options = reward.options;
                 self.card_reward_upgraded = reward.upgraded;
                 self.card_reward_enchantments = reward.enchantments;
@@ -5467,6 +5625,22 @@ impl RunManager {
         } else {
             self.leave_reward_screen();
         }
+    }
+
+    /// Present travel to the new act's Ancient before its heal and relic choice.
+    pub fn set_interactive_ancient_entry(&mut self, enabled: bool) {
+        self.interactive_ancient_entry = enabled;
+    }
+
+    /// True between advancing the act and selecting its starting map node.
+    pub fn awaiting_ancient_entry(&self) -> bool {
+        self.awaiting_ancient_entry
+    }
+
+    /// Require the host to leave room-end combat rewards explicitly, even
+    /// after taking the last item. Custom reward sets still close when empty.
+    pub fn set_explicit_combat_reward_proceed(&mut self, enabled: bool) {
+        self.explicit_combat_reward_proceed = enabled;
     }
 
     /// The open reward screen (GH #1620): the rewards not yet taken or
@@ -5617,6 +5791,7 @@ impl RunManager {
                         upgraded: pre_upgraded,
                         enchantments: pre_enchantments,
                         for_room,
+                        reroll_uniform: None,
                     });
                     self.card_reward_options = slate.options;
                     self.card_reward_upgraded = slate.upgraded;
@@ -5641,6 +5816,7 @@ impl RunManager {
             upgraded: pre_upgraded,
             enchantments: pre_enchantments,
             for_room,
+            reroll_uniform,
         } = reward;
         let room_roll = for_room
             .filter(|_| pre_resolved.is_empty())
@@ -5658,6 +5834,7 @@ impl RunManager {
                 upgraded: reward.upgraded,
                 enchantments: reward.enchantments,
                 for_room: None,
+                reroll_uniform: None,
             };
         }
         if pre_resolved.is_empty() {
@@ -5677,6 +5854,7 @@ impl RunManager {
                 upgraded: std::mem::take(&mut self.run_state.card_reward_upgraded_flags),
                 enchantments: std::mem::take(&mut self.run_state.card_reward_enchantments),
                 for_room: None,
+                reroll_uniform: None,
             };
         }
         // Empty flags unless the caller built the reward with
@@ -5688,6 +5866,7 @@ impl RunManager {
             upgraded: pre_upgraded,
             enchantments: pre_enchantments,
             for_room: None,
+            reroll_uniform,
         }
     }
 
@@ -5934,6 +6113,13 @@ impl RunManager {
             // `GenerateInitialOptions`: the player is already healed on this
             // screen, not only after the pick. `advance_boss_act` skips its
             // own heal then.
+            if self.interactive_ancient_entry && self.pending_boss_act_advance {
+                self.pending_boss_act_advance = false;
+                self.awaiting_ancient_entry = true;
+                self.advance_boss_act();
+                self.phase = Phase::BossRelic;
+                return;
+            }
             let entering_ancient = !self.ancient_heal_done;
             if entering_ancient {
                 let _ = self.run_state.apply_ancient_event_heal();
@@ -5964,7 +6150,7 @@ impl RunManager {
     }
 
     fn do_boss_relic_pick(&mut self, idx: usize) -> ActionResult {
-        if idx >= self.boss_relic_options.len() {
+        if self.awaiting_ancient_entry || idx >= self.boss_relic_options.len() {
             return ActionResult::InvalidForPhase;
         }
         let relic = self.boss_relic_options[idx];
@@ -6070,7 +6256,7 @@ impl RunManager {
             // phase-machine act-advance path driven by `do_boss_relic_pick`.
             // Already applied if the Ancient screen opened (see
             // `ancient_heal_done`); the empty-pool path still heals here.
-            if !ancient_heal_done {
+            if !ancient_heal_done && !self.awaiting_ancient_entry {
                 let _ = self.run_state.apply_ancient_event_heal();
             }
             // Each act opens with its Ancient event room (the "boss relic"
@@ -6134,7 +6320,7 @@ impl RunManager {
             self.run_state.current_act_map = Some(act_map);
             // No Ancient screen opened (empty pool): the Ancient room is still
             // entered, so fire its `AfterRoomEntered` here (EventRoom.cs:81).
-            if !ancient_heal_done {
+            if !ancient_heal_done && !self.awaiting_ancient_entry {
                 self.fire_ancient_room_entered();
             }
             // Pre-roll the new act's boss now that the map is laid out
@@ -6588,6 +6774,16 @@ impl RunManager {
                 // seed 2081 stashed its Strikes reversed).
                 let mut picks = std::mem::take(&mut self.run_state.pending_paels_tooth_picks);
                 picks.sort_by_key(|&(orig, _)| orig);
+                // A host returning the selection in pick order (lockstep
+                // seed LS00848): equal entries keep that order instead.
+                if self.run_state.host_selections_in_pick_order
+                    && !self.deferred_pick_order.is_empty()
+                {
+                    let order = &self.deferred_pick_order;
+                    picks.sort_by_key(|&(orig, _)| {
+                        order.iter().position(|&p| p == orig).unwrap_or(usize::MAX)
+                    });
+                }
                 picks.sort_by(|(_, a), (_, b)| {
                     crate::cards::card_model_entry(a.card_id)
                         .cmp(crate::cards::card_model_entry(b.card_id))
@@ -7116,7 +7312,7 @@ impl RunManager {
                 DeckSelectKind::Transform,
                 rs.pending_deck_transforms
                     .iter()
-                    .take_while(|t| *t == front)
+                    .take_while(|t| t.same_select(front))
                     .count(),
                 self.transform_eligible_deck_indices().len(),
             )
@@ -7160,13 +7356,21 @@ impl RunManager {
             return ActionResult::Advanced;
         }
         let mut picks = std::mem::take(&mut self.run_state.deck_select_picked);
+        let in_pick_order = picks.clone();
+        self.deferred_pick_order.clone_from(&in_pick_order);
         picks.sort_unstable();
         if sel.kind == DeckSelectKind::Transform {
-            for (k, p) in picks.iter().enumerate() {
+            // The callers transform the selected list one card at a time in
+            // the order it was picked (Trial's `NondescriptInnocent`:
+            // `foreach … TransformToRandom`, `Trial.cs:190-199`): each roll and
+            // each appended replacement follow the pick order. A pick's offer
+            // position moves down by the earlier picks below it.
+            for (k, &p) in in_pick_order.iter().enumerate() {
                 if self.phase == Phase::RunOver {
                     break;
                 }
-                let _ = self.do_transform_deck_card_at(p - k);
+                let shift = in_pick_order[..k].iter().filter(|&&q| q < p).count();
+                let _ = self.do_transform_deck_card_at(p - shift);
             }
         } else {
             for &p in picks.iter().rev() {
@@ -7179,6 +7383,7 @@ impl RunManager {
                 };
             }
         }
+        self.deferred_pick_order.clear();
         if self.run_state.cook_select_open && self.run_state.pending_deck_removals == 0 {
             // Cook's two removals and its max HP are in: the option is used.
             self.run_state.cook_select_open = false;
@@ -7219,6 +7424,13 @@ impl RunManager {
                 .pending_choice
                 .as_ref()
                 .is_some_and(|pc| pc.kind == crate::ChoiceKind::CardSelect)
+    }
+
+    /// Picks that complete the open pick-N deck select (GH #1621); `None`
+    /// when no such select is open.
+    #[must_use]
+    pub fn deck_select_target(&self) -> Option<usize> {
+        self.deferred_deck_select().map(|s| s.target)
     }
 
     /// Picks made so far in the open pick-N deck select (GH #1621), as
@@ -7296,14 +7508,17 @@ impl RunManager {
         let Some(sel) = self.run_state.pending_claws_selection.take() else {
             return ActionResult::InvalidForPhase;
         };
-        let (indices, mauls): (Vec<usize>, Vec<crate::cards::Card>) = sel
-            .candidates
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| sel.selected.contains(i))
-            .map(|(_, c)| c)
-            .unzip();
-        let _ = self.run_state.transform_specific_cards(&indices, mauls);
+        // The select resolves in pick order (C# returns the selected cards in
+        // the order they were picked); `CardCmd.Transform` then appends the
+        // Mauls in its own index order.
+        let picks: Vec<(usize, crate::cards::Card)> = sel
+            .selected
+            .iter()
+            .filter_map(|&i| sel.candidates.get(i).copied())
+            .collect();
+        let _ = self
+            .run_state
+            .transform_specific_cards_in_select_order(picks);
         self.settle_after_deck_pick();
         ActionResult::Advanced
     }
@@ -7452,10 +7667,10 @@ impl RunManager {
     }
 
     /// Resolve one pick of the FRONT pending card grant (RoomFullOfCheese
-    /// Gorge): append the chosen generated option to the master deck, remove it
-    /// from the grant's option list, and decrement the remaining-pick count.
-    /// When the count reaches 0 the grant is removed and its un-picked options
-    /// are discarded (C# `FromSimpleGridForRewards` keeps only the selected
+    /// Gorge): move the chosen generated option from the grant's option list to
+    /// its picks and decrement the remaining-pick count. When the count reaches
+    /// 0 the grant is removed, its picks land on the master deck in pick order
+    /// and its un-picked options are discarded (C# `FromSimpleGridForRewards` keeps only the selected
     /// cards). `idx` indexes the front grant's CURRENT options; `idx ==
     /// options.len()` confirms an optional grid once `min_pick` is 0;
     /// any other out-of-range index, or no grant, is rejected. Bead `sts2-rs-gorge-select`.
@@ -7463,24 +7678,28 @@ impl RunManager {
         let Some(grant) = self.run_state.pending_card_grants.first_mut() else {
             return ActionResult::InvalidForPhase;
         };
-        if idx == grant.options.len() && grant.min_pick == 0 {
-            // Confirm: keep the picks made so far, discard the rest.
-            self.run_state.pending_card_grants.remove(0);
-            return ActionResult::Advanced;
+        let confirm = idx == grant.options.len() && grant.min_pick == 0;
+        if !confirm {
+            if idx >= grant.options.len() {
+                return ActionResult::InvalidForPhase;
+            }
+            let card = grant.options.remove(idx);
+            grant.picked.push(card);
+            grant.pick = grant.pick.saturating_sub(1);
+            grant.min_pick = grant.min_pick.saturating_sub(1);
+            if grant.pick != 0 && !grant.options.is_empty() {
+                return ActionResult::Advanced;
+            }
         }
-        if idx >= grant.options.len() {
-            return ActionResult::InvalidForPhase;
-        }
-        let card = grant.options.remove(idx);
-        grant.pick = grant.pick.saturating_sub(1);
-        grant.min_pick = grant.min_pick.saturating_sub(1);
-        let done = grant.pick == 0 || grant.options.is_empty();
-        // C# `CardPileCmd.Add(card, PileType.Deck)` — default index -1 = tail,
-        // with the deck-add hooks (GH #806).
-        self.run_state
-            .add_card_to_deck_with_hooks(card, crate::relic_effects::AddSource::EventGain);
-        if done {
-            self.run_state.pending_card_grants.remove(0);
+        // The grid closed (confirmed, or every pick made): C#
+        // `SelectCardsToAddToDeckFromGrid` (`EventModel.cs`) then runs
+        // `CardPileCmd.Add(card, PileType.Deck)` per selected card, tail
+        // index, with the deck-add hooks (GH #806). Until then the deck is
+        // unchanged.
+        let grant = self.run_state.pending_card_grants.remove(0);
+        for card in grant.picked {
+            self.run_state
+                .add_card_to_deck_with_hooks(card, crate::relic_effects::AddSource::EventGain);
         }
         ActionResult::Advanced
     }
@@ -8357,6 +8576,18 @@ impl RunManager {
             blacklist.insert(RoomType::Shop);
         }
         blacklist
+    }
+
+    /// The room types a `?` node at `coord` would roll over if entered now
+    /// (shop blacklist and the room-type listeners applied), without rolling
+    /// or changing the run. For observers that show the node's odds.
+    #[must_use]
+    pub fn unknown_room_candidates(
+        &self,
+        coord: crate::map::MapCoord,
+    ) -> std::collections::BTreeSet<crate::runstate::RoomType> {
+        let blacklist = self.build_unknown_room_blacklist(coord);
+        self.run_state.clone().unknown_room_types(blacklist)
     }
 
     pub fn enter_room_for_point(
@@ -12057,6 +12288,50 @@ mod tests {
         }
     }
 
+    /// A host that hands the pick-N selection back in PICK order (AlphaDefect
+    /// `RunSession`, `host_selections_in_pick_order`): C#'s stable `OrderBy`
+    /// (`PaelsTooth.cs:83-88`) then keeps equal entries in that order.
+    /// Lockstep seed LS00848 stashed an enchanted Strike at a different slot,
+    /// so the post-combat roll returned another Strike. Off: offer order.
+    #[test]
+    fn paels_tooth_stash_follows_pick_order_when_the_host_returns_it() {
+        let card = |i: u32, id: crate::cards::CardId| crate::Card {
+            uid: crate::CardUid::new(i).expect("nz"),
+            card_id: id,
+            ..crate::Card::pod_defaults()
+        };
+        for (flag, want) in [(true, vec![4u32, 1, 5, 2]), (false, vec![1, 2, 4, 5])] {
+            let mut rm = RunManager::new(0, CharacterId::Ironclad);
+            rm.run_state.interactive_card_removal = true;
+            rm.run_state.deck_select_screens = true;
+            rm.run_state.host_selections_in_pick_order = flag;
+            rm.run_state.master_deck = vec![
+                card(1, crate::cards::CardId::StrikeIronclad),
+                card(2, crate::cards::CardId::StrikeIronclad),
+                card(3, crate::cards::CardId::Bash),
+                card(4, crate::cards::CardId::StrikeIronclad),
+                card(5, crate::cards::CardId::StrikeIronclad),
+            ];
+            rm.run_state.pending_removal_paels_tooth = true;
+            rm.run_state.pending_deck_removals = 4;
+            // Indices into the cards still offered: uid 4, 1, 5, 2.
+            for idx in [3usize, 0, 2, 0] {
+                assert_eq!(
+                    rm.take_action(RunAction::RemoveDeckCard { idx }),
+                    ActionResult::Advanced
+                );
+            }
+            let stored: Vec<u32> = rm
+                .run_state
+                .paels_tooth_stored
+                .iter()
+                .map(|c| c.uid.0.get())
+                .collect();
+            assert_eq!(stored, want, "pick order flag {flag}");
+            assert_eq!(rm.run_state.master_deck.len(), 1);
+        }
+    }
+
     /// ZenWeaver parks its cost in `pending_post_removal_gold_loss`
     /// (`ZenWeaver.cs:72-73`, both builds); it is spent once, when the removal
     /// batch drains.
@@ -12700,6 +12975,7 @@ mod tests {
                     options,
                     pick: 15,
                     min_pick,
+                    picked: Vec::new(),
                 });
             rm
         };
@@ -12776,6 +13052,7 @@ mod tests {
                 ],
                 pick: 2,
                 min_pick: 2,
+                picked: Vec::new(),
             });
         // Preempts the phase: one GrantDeckCard per current option.
         assert_eq!(
@@ -12795,6 +13072,12 @@ mod tests {
             rm.run_state.pending_card_grants.len(),
             1,
             "grant stays open after the 1st of 2 picks",
+        );
+        // C# adds the selection only once the grid closes
+        // (`EventModel.SelectCardsToAddToDeckFromGrid`, LS02561 step 29).
+        assert!(
+            rm.run_state.master_deck.is_empty(),
+            "the first pick waits for the grid to close",
         );
         assert_eq!(
             rm.take_action(RunAction::GrantDeckCard { idx: 1 }),
@@ -13509,6 +13792,7 @@ mod tests {
                 options: vec![option, option],
                 pick: 1,
                 min_pick: 1,
+                picked: Vec::new(),
             });
 
         rm.lords_parasol_purchase_everything();
@@ -13553,6 +13837,29 @@ mod tests {
 
         assert_eq!(rm.run_state.potions.len(), cap);
         assert_eq!(rm.shop_inventory().expect("inv").potions[0].price, 40);
+    }
+
+    /// Sozu vetoes every potion (`PotionCmd.TryToProcure` FailureForbidden):
+    /// the potion row buys nothing and the forced removal still opens
+    /// (lockstep LS02515).
+    #[test]
+    fn lords_parasol_with_sozu_still_forces_the_removal() {
+        let mut rm = make_rm_in_shop_phase_with_inventory(lords_parasol_shop_inventory());
+        rm.run_state.relics.push(crate::RelicId::LordsParasol);
+        // A refused potion stays stocked (Sozu; a full belt in this core
+        // harness, where Sozu's content listener is not installed).
+        let cap = rm.run_state.potion_belt_cap();
+        rm.run_state.potions = vec![crate::potions::PotionKind::FirePotion; cap];
+        rm.lords_parasol_purchase_everything();
+        assert_eq!(rm.shop_inventory().expect("inv").potions[0].price, 40);
+        let actions = rm.get_available_actions();
+        assert!(
+            !actions.is_empty()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a, RunAction::RemoveDeckCard { .. })),
+            "{actions:?}"
+        );
     }
 
     fn stub_after_obtained_opens_removal(rs: &mut RunState) -> crate::EffectResult {
@@ -14687,6 +14994,33 @@ mod tests {
     }
 
     #[test]
+    fn explicit_combat_reward_proceed_requires_leaving_after_last_gold() {
+        for explicit in [false, true] {
+            let mut rm = RunManager::new(0, CharacterId::Fool);
+            rm.run_state.reward_screen = true;
+            rm.set_explicit_combat_reward_proceed(explicit);
+            rm.run_state.reward_capture = Some(vec![crate::runstate::ScreenReward::Gold(7)]);
+            rm.open_reward_screen(0);
+            let gold = rm.run_state.gold;
+            assert_eq!(
+                rm.take_action(RunAction::TakeReward { idx: 0 }),
+                ActionResult::Advanced
+            );
+            assert_eq!(rm.run_state.gold, gold + 7);
+            if explicit {
+                assert_eq!(rm.phase(), Phase::Rewards);
+                assert!(rm.reward_screen().unwrap().is_empty());
+                assert_eq!(
+                    rm.take_action(RunAction::ProceedRewards),
+                    ActionResult::Advanced
+                );
+            }
+            assert!(rm.reward_screen().is_none());
+            assert_ne!(rm.phase(), Phase::Rewards);
+        }
+    }
+
+    #[test]
     fn collect_treasure_opens_relic_reward_screen_then_grants_on_take() {
         // Regression: CollectTreasure used to silently advance to the map,
         // either dropping the relic or auto-granting with no on-screen feedback.
@@ -15788,6 +16122,47 @@ mod tests {
             acts.contains(&RunAction::SacrificeCardReward),
             "with PAELS_WING the sacrifice action surfaces in CardReward"
         );
+    }
+
+    /// Every second sacrifice rolls the relic's rarity on the rewards stream
+    /// (`RelicFactory.PullNextRelicForRewardFromFront` → `RollRarityForReward`)
+    /// and pulls from that bucket. Lockstep seeds LS01160 / LS01169 /
+    /// LS01184: Rust pulled a Common without the roll, so every later card
+    /// reward read the stream one float early.
+    #[test]
+    fn paels_wing_relic_rolls_its_rarity_on_the_rewards_stream() {
+        let mut rm = RunManager::new(23, CharacterId::Ironclad);
+        rm.run_state.relics.push(RelicId::PaelsWing);
+        rm.run_state
+            .relic_grab_bag_by_rarity
+            .insert(crate::RelicRarity::Common, vec![RelicId::Anchor]);
+        rm.run_state
+            .relic_grab_bag_by_rarity
+            .insert(crate::RelicRarity::Uncommon, vec![RelicId::BronzeScales]);
+        rm.run_state
+            .relic_grab_bag_by_rarity
+            .insert(crate::RelicRarity::Rare, vec![RelicId::Vajra]);
+        let before = rm.run_state.rng.rewards.clone();
+        let mut expect = before.clone();
+        let rarity = crate::runstate::roll_relic_rarity(&mut expect);
+        for n in 0..2 {
+            rm.phase = Phase::CardReward;
+            rm.card_reward_options = vec![crate::cards::CardId::StrikeIronclad];
+            assert_eq!(
+                rm.take_action(RunAction::SacrificeCardReward),
+                ActionResult::Advanced
+            );
+            if n == 0 {
+                assert_eq!(rm.run_state.rng.rewards, before, "no roll on sac #1");
+            }
+        }
+        assert_eq!(rm.run_state.rng.rewards, expect, "one rarity roll");
+        let want = match rarity {
+            crate::RelicRarity::Common => RelicId::Anchor,
+            crate::RelicRarity::Uncommon => RelicId::BronzeScales,
+            _ => RelicId::Vajra,
+        };
+        assert_eq!(rm.run_state.last_obtained_relic, Some(want));
     }
 
     #[test]

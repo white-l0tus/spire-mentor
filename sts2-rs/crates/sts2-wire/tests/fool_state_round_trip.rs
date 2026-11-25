@@ -50,10 +50,12 @@ fn fool_state_round_trips() {
         quietus_latched: true,
         arrow_attack_depth: 1,
         stretch_latch: Some((card, 6, true)),
+        stretch_last_start: 0,
         encore_plays: 2,
         last_finished_seq: 6,
         lullaby_round: Some(round),
         attacked_card: Some(card),
+        deferred_walks: smallvec![],
     };
     st.player.fool = Some(Box::new(f.clone()));
     let back = state_from_json(&combat_state_to_value(&st).expect("emits")).expect("re-parses");

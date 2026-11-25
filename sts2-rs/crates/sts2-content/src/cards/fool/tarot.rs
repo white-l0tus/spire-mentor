@@ -77,5 +77,14 @@ pub(crate) fn play_the_sun(state: &mut CombatState, _t: Option<CreatureUid>) -> 
 pub(crate) fn the_sun_tail(state: &mut CombatState, upgraded: bool) {
     state.gain_energy(if upgraded { 3 } else { 2 });
     let soot = crate::cards::status::card_from_spec(&crate::cards::status_specs_generated::soot());
+    // v0.114.0 `TheSun.cs`: two Soot into the draw pile at random positions
+    // (`AddToCombatAndPreview<Soot>(.., Draw, 2, .., Random)`: one
+    // `Rng.Shuffle` read per card).
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        for _ in 0..2 {
+            let _ = card_effects::spawn_card_into_draw_pile_random(state, soot);
+        }
+        return;
+    }
     let _ = card_effects::spawn_card_into_pile(state, soot, PileKind::Discard);
 }

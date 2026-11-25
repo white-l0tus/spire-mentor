@@ -4112,13 +4112,16 @@ fn letter_opener_inert_on_attack_card() {
 
 #[test]
 #[serial_test::serial(global_registry)]
-fn letter_opener_after_combat_end_resets() {
+fn letter_opener_keeps_its_count_after_combat_end() {
+    // C# `LetterOpener.AfterCombatEnd` only clears `IsActivating`; the
+    // skills-this-turn count stays (the screens after a fight show it) until
+    // the next combat start / turn start resets it.
     ensure_installed();
     let mut state = fresh_state_with_player(70, 70);
     give_player_relic(&mut state, RelicKind::LetterOpener);
     set_letter_opener_counter(&mut state, 7);
     let _ = dispatch_after_combat_end(&mut state);
-    assert_eq!(letter_opener_counter(&state), 0);
+    assert_eq!(letter_opener_counter(&state), 7);
 }
 
 // -----------------------------------------------------------------
@@ -4366,13 +4369,15 @@ fn ornamental_fan_before_side_turn_start_resets_counter() {
 
 #[test]
 #[serial_test::serial(global_registry)]
-fn ornamental_fan_after_combat_end_resets_counter() {
+fn ornamental_fan_keeps_its_count_after_combat_end() {
+    // C# `OrnamentalFan.AfterCombatEnd` only clears `IsActivating`; the
+    // attacks-this-turn count stays until the next turn start.
     ensure_installed();
     let mut state = fresh_state_with_player(70, 70);
     give_player_relic(&mut state, RelicKind::OrnamentalFan);
     set_ornamental_fan_counter(&mut state, 7);
     let _ = dispatch_after_combat_end(&mut state);
-    assert_eq!(ornamental_fan_counter(&state), 0);
+    assert_eq!(ornamental_fan_counter(&state), 7);
 }
 
 // -----------------------------------------------------------------

@@ -16,6 +16,11 @@ pub(crate) fn on_after_side_turn_start_happy_flower(
     if side != Side::Player {
         return EffectResult::NotImplemented;
     }
+    // v0.114.0 counts in `BeforeSideTurnStart` and grants in
+    // `AfterPlayerTurnStartEarly` ([`happy_flowers_turn_start_early_v0114`]).
+    if state.game_version >= crate::GameVersion::V0_114_0 {
+        return EffectResult::NotImplemented;
+    }
     if !player_owns_relic(state, crate::RelicKind::HappyFlower) {
         return EffectResult::NotImplemented;
     }
@@ -37,6 +42,37 @@ pub(crate) fn on_after_side_turn_start_happy_flower(
         EffectResult::Resolved
     } else {
         EffectResult::NotImplemented
+    }
+}
+
+/// v0.114.0 `HappyFlower` / `FakeHappyFlower` (`HappyFlower.cs`,
+/// `FakeHappyFlower.cs`): `BeforeSideTurnStart` advances `TurnsSeen` and arms
+/// the grant on every `Turns`-th turn (3 / 5), `AfterPlayerTurnStartEarly`
+/// gains the energy. The Early pass runs before every listener's
+/// `AfterPlayerTurnStart`, so the energy is in before a turn-start select
+/// (Choices Paradox) opens (lockstep LS02562). Called at the head of the
+/// after-player-turn-start cluster; no RNG, no other state between the two.
+pub fn happy_flowers_turn_start_early_v0114(state: &mut CombatState) {
+    if state.game_version < crate::GameVersion::V0_114_0 {
+        return;
+    }
+    let mut energy = 0;
+    for relic in &mut state.relics {
+        if relic.is_melted {
+            continue;
+        }
+        let turns = match relic.kind {
+            crate::RelicKind::HappyFlower => 3,
+            crate::RelicKind::FakeHappyFlower => 5,
+            _ => continue,
+        };
+        relic.counter = relic.counter.saturating_add(1);
+        if relic.counter > 0 && relic.counter % turns == 0 {
+            energy += 1;
+        }
+    }
+    if energy > 0 {
+        state.gain_energy(energy);
     }
 }
 

@@ -110,6 +110,13 @@ fn museum_offered_relic(state: &RunState) -> RelicId {
     MUSEUM_RELICS[rng.next_int_exclusive(0, MUSEUM_RELICS.len() as i32) as usize]
 }
 
+/// The relic on display, read-only (the TAKE option's hover object,
+/// `HoverTipFactory.FromRelic(OfferedRelic)`).
+#[must_use]
+pub fn museum_offered_hover(state: &RunState) -> RelicId {
+    museum_offered_relic(state)
+}
+
 fn museum_options(state: &RunState, spec: &EventSpec) -> Vec<EventOptionInfo> {
     match state.event_state.page {
         0 => page(spec, &["enter"]),
@@ -270,6 +277,13 @@ fn thermae_allowed(state: &RunState) -> bool {
 }
 
 /// `CalculateVars`: the Drink the Waters relic, read #1 of the event stream.
+/// The relic DRINK_WATERS grants, read-only (its hover object,
+/// `HoverTipFactory.FromRelic(DrinkRelic)`).
+#[must_use]
+pub fn thermae_drink_hover(state: &RunState) -> RelicId {
+    thermae_drink_relic(state)
+}
+
 fn thermae_drink_relic(state: &RunState) -> RelicId {
     let mut rng = state.rng.named(THERMAE_STREAM);
     THERMAE_DRINK_RELICS[rng.next_int_exclusive(0, THERMAE_DRINK_RELICS.len() as i32) as usize]

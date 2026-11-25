@@ -134,6 +134,7 @@ pub const fn choice_kind_python_name(k: ChoiceKind) -> &'static str {
         ChoiceKind::ApplySlyInHand => "apply_sly_in_hand",
         ChoiceKind::ApplyEtherealInHand => "apply_ethereal_in_hand",
         ChoiceKind::TransformInHandToMinionStrike => "transform_in_hand_to_minion_strike",
+        ChoiceKind::TransformInHandToTheShot => "transform_in_hand_to_the_shot",
         ChoiceKind::TransformInHandToMinionSacrifice => "transform_in_hand_to_minion_sacrifice",
         ChoiceKind::TransfigureCardInHand => "transfigure_card_in_hand",
         ChoiceKind::TransformDrawCardToSoul => "transform_draw_card_to_soul",
@@ -143,6 +144,7 @@ pub const fn choice_kind_python_name(k: ChoiceKind) -> &'static str {
         ChoiceKind::CloneChosenCardNextTurn => "clone_chosen_card_next_turn",
         ChoiceKind::RetainAtTurnEnd => "retain_at_turn_end",
         ChoiceKind::AutoPlaySkillFromHand => "auto_play_skill_from_hand",
+        ChoiceKind::EntropyTransformInHand => "entropy_transform_in_hand",
     }
 }
 

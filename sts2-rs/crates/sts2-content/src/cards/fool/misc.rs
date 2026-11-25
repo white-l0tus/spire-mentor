@@ -12,7 +12,7 @@ use super::helpers::{apply_to_player, generate_into_hand, var};
 /// mints a fresh arena row stamped `GeneratedInCombat`, and a later
 /// transform (PunchOfJoy, Ecstasy) leaves that row behind, so the arena
 /// keeps the history.
-fn sadness_generated_this_combat(state: &CombatState) -> i32 {
+pub(super) fn sadness_generated_this_combat(state: &CombatState) -> i32 {
     let n = state
         .cards
         .iter()
@@ -55,7 +55,12 @@ pub(crate) fn play_self_deprecate(
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     // Read before the seats move: the played card stays with its owner.
-    let joy = var(state, 2, 3);
+    // v0.114.0 `SelfDeprecate.cs`: Joy 1 (+1).
+    let joy = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 1, 2)
+    } else {
+        var(state, 2, 3)
+    };
     generate_into_hand(state, CardId::Sadness, 1);
     sts2_core::coop::each_other_player(state, |state| {
         generate_into_hand(state, CardId::Joy, joy);
@@ -67,7 +72,13 @@ pub(crate) fn play_self_deprecate(
 /// to hand is the Bolas sweep (`combat_loop::bolas_hatchet_returning`),
 /// keyed on the play's turn stamp.
 pub(crate) fn play_bounce(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    apply_to_player(state, PowerKind::Stretch, var(state, 10, 13));
+    // v0.114.0 `Bounce.cs`: StretchPower 8 (+3).
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 8, 11)
+    } else {
+        var(state, 10, 13)
+    };
+    apply_to_player(state, PowerKind::Stretch, n);
     crate::cards::colorless::helpers::stamp_return_if_played(state);
     EffectResult::Resolved
 }
@@ -76,7 +87,13 @@ pub(crate) fn play_bounce(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 /// (the combat's [`CombatState::total_floor`] snapshot).
 pub(crate) fn play_the_tower(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("TheTower: AnyEnemy-targeted");
-    let dmg = var(state, 2, 3).saturating_mul(i32::from(state.total_floor));
+    // v0.114.0 `TheTower.cs`: `ExtraDamageVar(1)` (+1).
+    let per = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 1, 2)
+    } else {
+        var(state, 2, 3)
+    };
+    let dmg = per.saturating_mul(i32::from(state.total_floor));
     let _ = deal_damage_player_to_enemy(state, t, dmg);
     EffectResult::Resolved
 }

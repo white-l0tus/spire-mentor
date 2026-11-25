@@ -36,6 +36,15 @@ pub(crate) fn play_rapid_shot(state: &mut CombatState, t: Option<CreatureUid>) -
     EffectResult::Resolved
 }
 
+/// `TwinShot.cs` (v0.114.0): one shot of 2 hits of 7 (+3).
+pub(crate) fn play_twin_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+    let t = target(t, "TwinShot");
+    let dmg = current_damage(state);
+    let hits = card_effects::resolving_card_attack_hits_u32(state, 2);
+    let _ = fool::shoot_arrow_at_target(state, t, dmg, hits);
+    EffectResult::Resolved
+}
+
 /// `RepeatShot.cs`: X-cost; when X > 0, one shot of X hits.
 pub(crate) fn play_repeat_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RepeatShot");
@@ -80,6 +89,12 @@ pub(crate) fn play_melodic_shot(state: &mut CombatState, t: Option<CreatureUid>)
 /// (`CalculationBase` 0), the count kept in the card's `Generic` var.
 pub(crate) fn play_the_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "TheShot");
+    // v0.114.0 `TheShot.cs`: a flat `DamageVar` 20 (+5).
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let dmg = current_damage(state);
+        let _ = fool::shoot_arrow_at_target(state, t, dmg, 1);
+        return EffectResult::Resolved;
+    }
     let count = card_effects::resolving_card_inst(state)
         .map_or(0, |c| c.combat_var(sts2_core::cards::VarKey::Generic));
     let dmg = var(state, 10, 13).saturating_mul(count);
@@ -255,11 +270,29 @@ fn discard_to_draw_top(state: &mut CombatState, uid: CardUid) {
     }
 }
 
+/// `CardSelectCmd.FromCombatPile(Discard, prefs(1))` (no filter), the pick to
+/// the top of the draw pile: v0.113.0 Recall's tail, v0.114.0 WahKi's.
+pub(super) fn discard_pick_to_draw_top(state: &mut CombatState) {
+    let all = discard_where(state, |_| true);
+    select_from_discard(
+        state,
+        &all,
+        sts2_core::ChoiceKind::PutBack,
+        discard_to_draw_top,
+    );
+}
+
 /// `ArrowStab.cs`: attack; then, with an arrow ready and room in hand, a
 /// Shoot card from the discard pile to hand.
 pub(crate) fn play_arrow_stab(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "ArrowStab");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    // v0.114.0 `ArrowStab.cs`: then AimPower 6 (+2) instead of the pick.
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let n = var(state, 6, 8);
+        super::helpers::apply_to_player(state, PowerKind::Aim, n);
+        return EffectResult::Resolved;
+    }
     if fool::player_has_any_arrows(state) && state.player.hand.len() < sts2_core::cards::HAND_LIMIT
     {
         let shoot = discard_where(state, |c| c.has_tag(CardTag::Shoot));
@@ -277,6 +310,11 @@ pub(crate) fn play_arrow_stab(state: &mut CombatState, t: Option<CreatureUid>) -
 /// every arrow, then any discard card to the top of the draw pile.
 pub(crate) fn play_recall(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Recall");
+    // v0.114.0 `Recall.cs`: only the dislodge.
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let _ = dislodge_until_free(state, t);
+        return EffectResult::Resolved;
+    }
     if dislodge_until_free(state, t) {
         let all = discard_where(state, |_| true);
         select_from_discard(
@@ -305,7 +343,13 @@ pub(crate) fn play_cho_firm(state: &mut CombatState, _t: Option<CreatureUid>) ->
 
 /// `Quiver.cs`: `ArrowCmd.GainArrowSlot` 1 (+1) times.
 pub(crate) fn play_quiver(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    for _ in 0..var(state, 1, 2) {
+    // v0.114.0 `Quiver.cs`: `Repeat` 1 (the upgrade adds Innate instead).
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        1
+    } else {
+        var(state, 1, 2)
+    };
+    for _ in 0..n {
         fool::gain_arrow_slot(state);
     }
     EffectResult::Resolved
@@ -315,6 +359,9 @@ pub(crate) fn play_quiver(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 /// (`AllCards` order: Hand, Draw, Discard, Play), then a TheShot (upgraded
 /// with Florescence) carrying that count to hand.
 pub(crate) fn play_florescence(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        return play_florescence_v0114(state);
+    }
     let p = &state.player;
     let shoot: SmallVec<[CardUid; 16]> = p
         .hand
@@ -339,6 +386,51 @@ pub(crate) fn play_florescence(state: &mut CombatState, _t: Option<CreatureUid>)
     EffectResult::Resolved
 }
 
+/// `Florescence.cs` (v0.114.0): `CardSelectCmd.FromHand(prefs(1))`, then
+/// `CardCmd.Transform(pick, TheShot)` (upgraded with Florescence). An empty
+/// hand or an ending combat picks nothing; one card is taken without a
+/// prompt (`cards.Count <= MinSelect`).
+fn play_florescence_v0114(state: &mut CombatState) -> EffectResult {
+    if sts2_core::combat_loop::combat_is_ending(state) {
+        return EffectResult::Resolved;
+    }
+    let upgraded = super::helpers::upgraded(state);
+    match state.player.hand.as_slice() {
+        [] => {}
+        &[uid] => {
+            let mut shot = super::helpers::fool_card(sts2_core::cards::CardId::TheShot);
+            if upgraded {
+                let _ = shot.upgrade_for(state.game_version);
+            }
+            let _ = card_effects::transform_card_in_place(state, uid, shot);
+        }
+        _ => {
+            let options: Vec<sts2_core::ChoiceOption> = state
+                .player
+                .hand
+                .iter()
+                .map(|&uid| {
+                    let c = &state.cards[uid.0.get() as usize - 1];
+                    sts2_core::ChoiceOption {
+                        card_id: c.card_id,
+                        upgraded: c.upgraded,
+                        card_uid: Some(uid),
+                        source_pile: Some(PileKind::Hand),
+                    }
+                })
+                .collect();
+            state.request_card_choice(
+                sts2_core::ChoiceKind::TransformInHandToTheShot,
+                options,
+                1,
+                1,
+                false,
+            );
+        }
+    }
+    EffectResult::Resolved
+}
+
 /// `WhistlingArrows.cs` play body: `GainBlock` (3, +1). Its
 /// `AfterArrowShot` discard -> hand hook is the core lane's (`fool.rs`).
 pub(crate) fn play_whistling_arrows(
@@ -359,6 +451,12 @@ pub(crate) fn play_blot_out_the_sky(
 ) -> EffectResult {
     let Some(own) = state.player.character else {
         return EffectResult::Resolved;
+    };
+    // v0.114.0 `BlotOutTheSky.cs`: always `FoolCardPool`, whoever plays it.
+    let own = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        sts2_core::potions::CharacterId::Fool
+    } else {
+        own
     };
     let mut pool: SmallVec<[sts2_core::cards::CardId; 16]> =
         crate::cards::colorless::helpers::fight_pool(state, own)
@@ -386,6 +484,18 @@ pub(crate) fn play_blot_out_the_sky(
 /// A replay keeps the first play's reading.
 pub(crate) fn play_trick_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "TrickShot");
+    // v0.114.0 `TrickShot.cs`: no return-to-hand; `Draw(Cards 2 (+1))` when
+    // an arrow was shot.
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let dmg = current_damage(state);
+        if fool::shoot_arrow_at_target(state, t, dmg, 1) {
+            let n = var(state, 2, 3);
+            let was_suspended = state.pending_draw_resume.is_some();
+            let _ = sts2_core::cards::draw_via_state(state, n);
+            crate::cards::draw_then::after_draw(state, was_suspended, sts2_core::DrawThen::None);
+        }
+        return EffectResult::Resolved;
+    }
     if fool::player_has_any_arrows(state) {
         if let Some(uid) = card_effects::resolving_card_uid(state) {
             state.cards[uid.0.get() as usize - 1]

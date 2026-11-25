@@ -2685,9 +2685,30 @@ fn apply_dealhploss(
                 damage_entry_recorded,
                 was_fully_blocked,
             );
+            let hp_before = state.player.current_hp;
             state.player.current_hp -= modified;
             if state.player.current_hp < 0 {
                 state.player.current_hp = 0;
+            }
+            // Game-style event log (C# `DamageReceivedEntry`): C# records one
+            // for this `CreatureCmd.Damage` too (Disintegration, Constrict,
+            // Poison self-hits), so the history counts read by observers
+            // (HP lost this combat / last round) include it (LS02571 step 423).
+            if crate::event_log::armed(state) {
+                let dealer_who = (!matches!(dealer, CreatureRef::Nobody))
+                    .then(|| crate::event_log::LogCreature::of_dealer(state, dealer));
+                let hp_after = state.player.current_hp;
+                crate::event_log::record(
+                    state,
+                    crate::event_log::EventLogEntry::DamageReceived {
+                        dealer: dealer_who,
+                        receiver: crate::event_log::LogCreature::Player(state.player.character),
+                        unblocked: modified,
+                        blocked: absorbed,
+                        hp_before,
+                        hp_after,
+                    },
+                );
             }
             // Bead `sts2-rs-01ygn` (coverage-sweep `card:TEAR_ASUNDER`):
             // count this HP-loss event in the per-combat log. C# records a
@@ -3027,7 +3048,7 @@ pub struct HpLostCtx {
 /// whenever the card is in scope at the call site (i.e. always for
 /// `after_card_played` / `after_card_exhausted` — the card uid is on
 /// the play / exhaust pile at fire time).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct CardCtx {
     /// Stable identity of the card the hook fired for. `None` for
     /// legacy callers that have not been migrated to populate the ctx;
@@ -3871,7 +3892,17 @@ fn power_modify_damage_additive(
                 if crate::card_effects::originating_card_id(state)
                     == Some(crate::cards::CardId::HeavyShot)
                 {
-                    power.amount.saturating_mul(2)
+                    // v0.114.0 `HeavyShot.cs`: `AimMultiplier` 3 (+1).
+                    let mult = if state.game_version >= crate::GameVersion::V0_114_0 {
+                        if crate::card_effects::resolving_card_upgraded(state) {
+                            4
+                        } else {
+                            3
+                        }
+                    } else {
+                        2
+                    };
+                    power.amount.saturating_mul(mult)
                 } else {
                     power.amount
                 }
@@ -4770,10 +4801,9 @@ fn modify_damage_cap_with_owner(
     ctx: &DamageCtx,
 ) -> i32 {
     match listener {
-        ListenerRef::Power(uid) => state
-            .powers
-            .get_by_id(uid.0)
-            .map_or(i32::MAX, |power| power_modify_damage_cap(power, owner, ctx)),
+        ListenerRef::Power(uid) => state.powers.get_by_id(uid.0).map_or(i32::MAX, |power| {
+            power_modify_damage_cap(power, owner, ctx, state.game_version)
+        }),
         ListenerRef::Relic(_) => i32::MAX,
     }
 }
@@ -4784,6 +4814,7 @@ fn power_modify_damage_cap(
     power: &crate::Power,
     owner: Option<CreatureRef>,
     ctx: &DamageCtx,
+    version: crate::GameVersion,
 ) -> i32 {
     match power.kind {
         PowerKind::Intangible => {
@@ -4815,7 +4846,13 @@ fn power_modify_damage_cap(
         // Exoskeleton carries HardToKill(9) from AfterAddedToRoom.
         // (Guard-style arm: a non-matching HardToKill falls through
         // to `_ => i32::MAX`, identical to the prior `else`.)
-        PowerKind::HardToKill if owner == Some(ctx.target) => power.amount,
+        // v0.114.0 moved it to `ModifyHpLostBeforeOstyLate` (a post-block
+        // HP-loss cap, [`power_modify_hp_lost_cap`]).
+        PowerKind::HardToKill
+            if owner == Some(ctx.target) && version < crate::GameVersion::V0_114_0 =>
+        {
+            power.amount
+        }
         _ => i32::MAX,
     }
 }
@@ -5118,12 +5155,24 @@ fn power_modify_block_multiplicative(
             // DIFFERENT CardPlay: every tag but the gaining card's live one
             // (see `TurnEvents::unmovable_card_block_plays`).
             let current_play = ctx.card_source.map_or(0, |c| c.0.get());
-            let num = state
+            let others = state
                 .combat_log
                 .unmovable_card_block_plays
                 .iter()
-                .filter(|&&t| t != current_play)
-                .count() as i32;
+                .filter(|&&t| t != current_play);
+            // v0.114.0 `UnmovablePower.cs:36`: `DistinctBy(e => e.CardPlay)`,
+            // one per earlier play rather than one per block gain.
+            let num = if state.game_version >= crate::GameVersion::V0_114_0 {
+                let mut seen: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+                for &t in others {
+                    if !seen.contains(&t) {
+                        seen.push(t);
+                    }
+                }
+                seen.len() as i32
+            } else {
+                others.count() as i32
+            };
             if num >= power.amount {
                 return DamageMul::ONE;
             }
@@ -5580,7 +5629,7 @@ fn modify_hp_lost_cap_with_owner(
 ) -> i32 {
     match listener {
         ListenerRef::Power(uid) => state.powers.get_by_id(uid.0).map_or(i32::MAX, |power| {
-            power_modify_hp_lost_cap(power, owner, ctx)
+            power_modify_hp_lost_cap(power, owner, ctx, state.game_version)
         }),
         ListenerRef::Relic(_) => i32::MAX,
     }
@@ -5592,6 +5641,7 @@ fn power_modify_hp_lost_cap(
     power: &crate::Power,
     owner: Option<CreatureRef>,
     ctx: &HpLostCtx,
+    version: crate::GameVersion,
 ) -> i32 {
     match power.kind {
         // Slippery / Intangible: cap post-block HP loss at 1 for the owner
@@ -5625,6 +5675,13 @@ fn power_modify_hp_lost_cap(
         // (mirror_live2, SkulkingColony rd1/rd2).
         PowerKind::HardenedShell if owner == Some(ctx.target) => {
             power.amount.saturating_sub(power.counter)
+        }
+        // v0.114.0 `HardToKillPower.ModifyHpLostBeforeOstyLate`:
+        // `Math.Min(amount, Amount)` for the owner (a 0 stays 0).
+        PowerKind::HardToKill
+            if owner == Some(ctx.target) && version >= crate::GameVersion::V0_114_0 =>
+        {
+            power.amount
         }
         _ => i32::MAX,
     }
@@ -5981,7 +6038,7 @@ pub fn modify_card_play_count(
         PowerKind::KiVerse => {
             // v0.113.0 `KiVersePower.ModifyCardPlayCount`: the owner's
             // Wah/Cho/Ki cards play once more while it lasts.
-            if power.amount <= 0 || !ctx.card_tags.has_melody() {
+            if power.amount <= 0 || !ki_verse_counts(state, ctx.card_tags) {
                 return 0;
             }
             if owner_of_listener(state, listener) != Some(ctx.owner) {
@@ -6095,7 +6152,7 @@ pub fn after_modifying_card_play_count(
         PowerKind::KiVerse => {
             // v0.113.0 `KiVersePower.AfterModifyingCardPlayCount`:
             // `PowerCmd.Decrement(this)` after each melody play it boosted.
-            if power.amount <= 0 || !ctx.card_tags.has_melody() {
+            if power.amount <= 0 || !ki_verse_counts(state, ctx.card_tags) {
                 return None;
             }
             let mut effects = SmallVec::new();
@@ -7067,7 +7124,10 @@ pub fn after_turn_end(
         // `TunePower.AfterSideTurnEnd`: a Ki played this (player) turn grants
         // FreeCard(Amount).
         PowerKind::Tune => {
+            // v0.114.0 dropped this hook (TunePower upgrades on the first Ki
+            // play instead; FreeCardPower is gone).
             if ctx.side == Side::Enemy
+                || state.game_version >= crate::GameVersion::V0_114_0
                 || !crate::fool::played_this_turn(state, crate::cards::CardTag::Ki)
             {
                 return None;
@@ -12120,7 +12180,14 @@ fn dispatch_after_damage_given_body(
                             // `AfterDamageGiven` fires (CreatureCmd.cs:285,412),
                             // so its PaperCuts no longer triggers (Ironclad
                             // v0.111.0 full seed 2674: one max-HP loss too many).
-                            PowerKind::PaperCuts if dealer.current_hp > 0 => {
+                            // v0.114.0 keeps an attacker's powers (and the
+                            // creature in the listener list) until its
+                            // `AttackCommand` ends (`Creature.IsAttacking`), so
+                            // there the dead dealer's PaperCuts still fires.
+                            PowerKind::PaperCuts
+                                if dealer.current_hp > 0
+                                    || state.game_version >= crate::GameVersion::V0_114_0 =>
+                            {
                                 pending_papercuts.push(power.amount);
                             }
                             PowerKind::PainfulStabs => pending_painful_stabs.push(power.amount),
@@ -12677,7 +12744,12 @@ fn damage_power_stage(
             mul = mul.compose(power_modify_damage_multiplicative(state, power, owner, ctx));
         }
         if run_cap && MODIFY_DAMAGE_CAP_KINDS.contains(power.kind) {
-            cap = cap.min(power_modify_damage_cap(power, owner, ctx));
+            cap = cap.min(power_modify_damage_cap(
+                power,
+                owner,
+                ctx,
+                state.game_version,
+            ));
         }
     });
     #[cfg(debug_assertions)]
@@ -12746,7 +12818,12 @@ fn hp_lost_power_stage(
                 mul = mul.compose(power_modify_hp_lost_multiplicative(power, owner, ctx));
             }
             if MODIFY_HP_LOST_CAP_ARMS.contains(power.kind) {
-                cap = cap.min(power_modify_hp_lost_cap(power, owner, ctx));
+                cap = cap.min(power_modify_hp_lost_cap(
+                    power,
+                    owner,
+                    ctx,
+                    state.game_version,
+                ));
             }
         },
     );
@@ -14214,6 +14291,7 @@ fn modify_hp_lost_inner(
 const MODIFY_HP_LOST_KINDS: crate::PowerKindSet = crate::PowerKindSet::from_kinds(&[
     PowerKind::Buffer,
     PowerKind::HardenedShell,
+    PowerKind::HardToKill,
     PowerKind::Intangible,
     PowerKind::Slippery,
 ]);
@@ -14223,6 +14301,7 @@ const MODIFY_HP_LOST_KINDS: crate::PowerKindSet = crate::PowerKindSet::from_kind
 /// multiplicative arm only for these.
 const MODIFY_HP_LOST_MULTIPLICATIVE_ARMS: crate::PowerKindSet = MODIFY_HP_LOST_KINDS.without(&[
     PowerKind::HardenedShell,
+    PowerKind::HardToKill,
     PowerKind::Intangible,
     PowerKind::Slippery,
 ]);
@@ -15668,6 +15747,9 @@ fn dispatch_before_card_played_powers_body(
     } else {
         SmallVec::new()
     };
+    let played_is_attack = card_uid
+        .and_then(|cuid| crate::card_by_uid(&state.cards, cuid))
+        .map(|card| card.card_type == crate::cards::CardType::Attack);
     for p in &mut state.powers {
         if foreign.contains(&p.id) {
             continue;
@@ -15725,7 +15807,11 @@ fn dispatch_before_card_played_powers_body(
             // is not, so a replay that runs after the last enemy died never
             // conjures (Defect random-loadout v0.107.1 seed 1025). A bare
             // armed flag: the conjure count reads the live `Amount`.
-            PowerKind::Calamity => p.counter = 1,
+            // Counts the attack plays begun and not yet finished: C# keys
+            // `amountsForPlayedCards` by card, so an attack auto-played inside
+            // another attack's play (Arrow Stab playing a Shoot card) conjures
+            // for both.
+            PowerKind::Calamity if played_is_attack != Some(false) => p.counter += 1,
             _ => {}
         }
     }
@@ -16782,6 +16868,8 @@ const AFTER_CARD_PLAYED_PLAYER_REACT_KINDS: crate::PowerKindSet =
         PowerKind::Tender,
         PowerKind::Monologue,
         PowerKind::BlackHole,
+        // A latch whose Stretch power is gone is cleared in the lanes.
+        PowerKind::Stretch,
     ]);
 
 /// Per-pass sub-masks of [`AFTER_CARD_PLAYED_PLAYER_REACT_KINDS`] (perf
@@ -16816,9 +16904,14 @@ const AFTER_CARD_PLAYED_ORDERED_ENEMY_HIT_KINDS: crate::PowerKindSet =
         PowerKind::Lullaby,
         PowerKind::Motif,
         PowerKind::LostLute,
+        // v0.114.0 `TunePower.AfterCardPlayed` (a no-op arm before).
+        PowerKind::Tune,
         // Tender's Strength drain is read by a later power's auto-played
         // attack (Lost Lute), so it walks in application order too.
         PowerKind::Tender,
+        // Stretch releases its latch in application order: a Lost Lute
+        // after it auto-plays a block card that takes the Stretch.
+        PowerKind::Stretch,
     ]);
 
 /// C# `SkittishPower.AfterAttack`
@@ -17010,16 +17103,51 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
     let is_soul = ctx.card_id == Some(crate::cards::CardId::Soul);
     let is_attack = ctx.card_type == Some(crate::cards::CardType::Attack);
     let is_power = ctx.card_type == Some(crate::cards::CardType::Power);
+    // Earlier listeners may finish nested auto-plays before Song Path or Violent Chord.
+    let play_seq = crate::fool::fool(state).map_or(0, |f| f.last_finished_seq);
     let ordered_walk_uids = state.player_power_uids();
-    for uid in ordered_walk_uids.iter().copied() {
+    // Set once a Lost Lute auto-play surfaced a select: the Fool and Calamity
+    // listeners after it wait for the answer (`fool::run_deferred_walks`).
+    let mut fool_walk_deferred = false;
+    for (walk_i, uid) in ordered_walk_uids.iter().copied().enumerate() {
         let kind = match state.powers.get_by_id(uid.0) {
             Some(power) => power.kind,
             None => continue,
         };
         match kind {
             k if crate::fool::AFTER_CARD_PLAYED_KINDS.contains(&k) => {
+                if fool_walk_deferred {
+                    continue;
+                }
                 let amount = state.powers.get_by_id(uid.0).map_or(0, |p| p.amount);
-                crate::fool::after_card_played_power(state, k, amount, ctx.card_tags);
+                let before = state.pending_choice.is_some();
+                crate::fool::after_card_played_power_for(state, k, amount, ctx.card_tags, play_seq);
+                if crate::fool::walk_suspended(state, k, before) {
+                    let rest: smallvec::SmallVec<[std::num::NonZeroU32; 4]> = ordered_walk_uids
+                        [walk_i + 1..]
+                        .iter()
+                        .filter(|u| {
+                            state
+                                .powers
+                                .get_by_id(u.0)
+                                .is_some_and(|p| crate::fool::walk_defers(p.kind))
+                        })
+                        .map(|u| u.0)
+                        .collect();
+                    // Pushed even with nothing left in the walk: an
+                    // auto-played card's relic tail joins this frame
+                    // (`combat_loop::after_card_played_buses_from`).
+                    fool_walk_deferred = !rest.is_empty();
+                    crate::fool::fool_mut(state)
+                        .deferred_walks
+                        .push(crate::fool::DeferredWalk {
+                            uids: rest,
+                            tags: ctx.card_tags,
+                            seq: play_seq,
+                            is_attack,
+                            card: ctx.card_uid,
+                        });
+                }
             }
             // Tender (HunterKiller TENDERIZING_GOOP debuff): C#
             // `TenderPower.AfterCardPlayed` (TenderPower.cs:42-51) — when the
@@ -17241,25 +17369,51 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // adds a Wither) — so the Calamity card lands in hand first
             // (Necrobinder-3005-a0-act2#b3, GH #1054). Bead `sts2-rs-q6bix`.
             PowerKind::Calamity => {
-                // Armed at `BeforeCardPlayed` (see
-                // `dispatch_before_card_played_powers`); disarm on every play.
-                let (armed, amount) = match state.powers.get_mut_by_id(uid.0) {
-                    Some(p) => (std::mem::replace(&mut p.counter, 0) > 0, p.amount),
-                    None => continue,
-                };
-                if armed && is_attack && amount > 0 {
-                    if let Some(character) = state.player.character {
-                        let uids = crate::card_effects::sample_character_cards_with_replacement(
-                            state,
-                            character,
-                            amount as usize,
-                            Some(crate::cards::CardType::Attack),
-                        );
-                        crate::card_effects::route_generated_into_hand(state, &uids);
-                    }
+                if fool_walk_deferred {
+                    continue;
                 }
+                calamity_after_card_played(state, uid.0, is_attack);
+            }
+            // `StretchPower.AfterCardPlayed`: the latched card finished, so
+            // the Stretch it took (`amountWhenCardStarted`) is spent here,
+            // before the listeners after it (StretchPower.cs).
+            PowerKind::Stretch => {
+                if fool_walk_deferred {
+                    continue;
+                }
+                crate::fool::release_stretch(state, ctx.card_uid);
             }
             _ => {}
+        }
+    }
+}
+
+/// `CalamityPower.AfterCardPlayed`: armed at `BeforeCardPlayed` (see
+/// `dispatch_before_card_played_powers`); disarm on every play. One armed
+/// attack play finishes here (C# removes this card's `amountsForPlayedCards`
+/// entry) and conjures `Amount` random Attacks into the hand.
+pub(crate) fn calamity_after_card_played(
+    state: &mut CombatState,
+    uid: std::num::NonZeroU32,
+    is_attack: bool,
+) {
+    let (armed, amount) = match state.powers.get_mut_by_id(uid) {
+        Some(p) if is_attack && p.counter > 0 => {
+            p.counter -= 1;
+            (true, p.amount)
+        }
+        Some(p) => (false, p.amount),
+        None => return,
+    };
+    if armed && is_attack && amount > 0 {
+        if let Some(character) = state.player.character {
+            let uids = crate::card_effects::sample_character_cards_with_replacement(
+                state,
+                character,
+                amount as usize,
+                Some(crate::cards::CardType::Attack),
+            );
+            crate::card_effects::route_generated_into_hand(state, &uids);
         }
     }
 }
@@ -17308,7 +17462,9 @@ fn after_card_played_player_powers_residual(
     if ctx.card_tags.contains(crate::cards::CardTag::Shiv) {
         state.player.shivs_played_this_turn = state.player.shivs_played_this_turn.saturating_add(1);
     }
-    if state.player.fool.is_some() {
+    // A live Stretch releases in the ordered walk, at its place among the
+    // powers; this only clears a latch whose power is gone.
+    if state.player.fool.is_some() && state.player_power_amount(PowerKind::Stretch) == 0 {
         crate::fool::release_stretch(state, ctx.card_uid);
     }
     if vigor_latched_here && state.player.vigor_latch_card.is_some() {
@@ -17794,7 +17950,9 @@ fn dispatch_after_card_played_player_powers_body(
     // The latched card finished without spending Vigor (PactsEnd issued no
     // command, or the Vigor is gone): release the latch and its start amount
     // so the next attack latches afresh.
-    if state.player.fool.is_some() {
+    // A live Stretch releases in the ordered walk, at its place among the
+    // powers; this only clears a latch whose power is gone.
+    if state.player.fool.is_some() && state.player_power_amount(PowerKind::Stretch) == 0 {
         crate::fool::release_stretch(state, ctx.card_uid);
     }
     if vigor_latched_here && state.player.vigor_latch_card.is_some() {
@@ -17914,6 +18072,17 @@ const AFTER_CARD_PLAYED_OTHER_CREATURE_KINDS: crate::PowerKindSet =
         PowerKind::Strangle,
         PowerKind::CurlUp,
     ]);
+
+/// `KiVersePower`'s card filter: a Wah / Cho / Ki card through v0.113, a Wah
+/// or Cho card from v0.114.0 (`KiVersePower.cs:25`, Ki dropped).
+fn ki_verse_counts(state: &CombatState, tags: crate::cards::CardTags) -> bool {
+    use crate::cards::CardTag;
+    if state.game_version >= crate::GameVersion::V0_114_0 {
+        tags.contains(CardTag::Wah) || tags.contains(CardTag::Cho)
+    } else {
+        tags.has_melody()
+    }
+}
 
 /// Inline front of [`dispatch_after_card_played_other_creatures_body`]: tests the body's own opening
 /// `present_kinds` gate here, so the common nothing-live play skips the
@@ -20852,6 +21021,44 @@ mod tests {
             state.player.potions.is_empty(),
             "the revive SPENDS the Fairy"
         );
+    }
+
+    /// C# records a `DamageReceivedEntry` for a self-inflicted
+    /// `CreatureCmd.Damage` (Disintegration, Constrict, Poison) like any other
+    /// hit. The reflective shortcut wrote the HP loss without a log row, so
+    /// history counts read from the log missed it (LS02571 step 423).
+    #[test]
+    fn reflective_player_damage_records_a_damage_received_row() {
+        let mut state = CombatState::default();
+        state.player.max_hp = 80;
+        state.player.current_hp = 50;
+        state.player.block = 2;
+        state.init_player_creature();
+        state.combat_log.event_log.set_recording(true);
+        apply_dealhploss(
+            &mut state,
+            CreatureRef::Player,
+            CreatureRef::Player,
+            6,
+            ValueProps::UNPOWERED,
+        );
+        let row = state
+            .combat_log
+            .event_log
+            .rows()
+            .iter()
+            .find_map(|r| match r.entry {
+                crate::event_log::EventLogEntry::DamageReceived {
+                    unblocked,
+                    blocked,
+                    hp_before,
+                    hp_after,
+                    ..
+                } => Some((unblocked, blocked, hp_before, hp_after)),
+                _ => None,
+            })
+            .expect("the self-hit is logged");
+        assert_eq!(row, (4, 2, 50, 46));
     }
 
     /// Control for the test above: with no Fairy in the belt the same hit
@@ -33811,7 +34018,7 @@ mod power_kind_mask_drift {
             (
                 "AFTER_CARD_PLAYED_ORDERED_ENEMY_HIT_KINDS",
                 super::AFTER_CARD_PLAYED_ORDERED_ENEMY_HIT_KINDS,
-                "for uid in ordered_walk_uids",
+                "for (walk_i, uid) in ordered_walk_uids",
             ),
         ] {
             for kind in kind_mentions(block_after(body, needle)) {
@@ -36677,7 +36884,12 @@ mod owner_scoped_power_folds {
             mul = mul.compose(super::power_modify_damage_multiplicative(
                 state, power, owner, ctx,
             ));
-            cap = cap.min(super::power_modify_damage_cap(power, owner, ctx));
+            cap = cap.min(super::power_modify_damage_cap(
+                power,
+                owner,
+                ctx,
+                state.game_version,
+            ));
         });
         (additive, mul, cap)
     }

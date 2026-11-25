@@ -130,6 +130,19 @@ pub fn calculated_value(
     })
 }
 
+/// The card's `{Calculated*}` value with no damage / block hooks folded in —
+/// C# `CalculatedVar.Calculate(target)` (`CalculationBase + CalculationExtra x
+/// multiplier`). `None` for a card without one.
+#[must_use]
+pub fn calculated_raw(
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+) -> Option<i32> {
+    let (f, _) = preview_of(card.card_id, state.game_version)?;
+    Some(f(state, card, target))
+}
+
 /// [`calculated_value`] for a card whose `{Calculated*}` placeholder is a
 /// `CalculatedBlockVar` (Demonic Shield, Mirage, Sacrifice, Stack, Expect a
 /// Fight on v0.111.0), `None` for every other card. The block those cards
@@ -274,6 +287,31 @@ pub(crate) fn preview_of(
         CardId::HelixDrill => (
             crate::cards::defect::helix_drill::preview_helix_drill,
             ValueKind::Hits,
+        ),
+        // The Fool's calculated cards (`cards::fool::preview`).
+        CardId::RhythmStrike | CardId::MelodicShot => (
+            crate::cards::fool::preview::preview_one_plus_melodies,
+            ValueKind::Hits,
+        ),
+        CardId::SteadyCadence => (
+            crate::cards::fool::preview::preview_steady_cadence,
+            ValueKind::Count,
+        ),
+        CardId::HarmonicShield => (
+            crate::cards::fool::preview::preview_harmonic_shield,
+            ValueKind::Block,
+        ),
+        CardId::TheTower => (
+            crate::cards::fool::preview::preview_the_tower,
+            ValueKind::Damage,
+        ),
+        CardId::WahSymphony => (
+            crate::cards::fool::preview::preview_wah_symphony,
+            ValueKind::Damage,
+        ),
+        CardId::Anguish => (
+            crate::cards::fool::preview::preview_anguish,
+            ValueKind::Damage,
         ),
         CardId::MyShinies => (
             crate::cards::colorless::my_shinies::preview_my_shinies,

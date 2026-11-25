@@ -1615,6 +1615,7 @@ pub fn event_row_to_value(row: &EventLogRow, character: Option<CharacterId>) -> 
             set(&mut d, "potion", potion.python_name());
             set(&mut d, "target", target);
         }
+        E::ArrowShot => set(&mut d, "kind", "arrow_shot"),
         E::EnergySpent { amount } => {
             set(&mut d, "kind", "energy_spent");
             set(&mut d, "amount", amount);

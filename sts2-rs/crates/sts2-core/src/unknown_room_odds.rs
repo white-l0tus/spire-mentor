@@ -246,6 +246,15 @@ impl RunState {
     ///
     /// Bead `sts2-rs-khzyk` (P9.2.f bounded slice).
     pub fn resolve_unknown_room(&mut self, blacklist: BTreeSet<RoomType>) -> RoomType {
+        let room_types = self.unknown_room_types(blacklist);
+        self.unknown_map_point_odds
+            .roll(&mut self.rng.unknown_map_point, &room_types)
+    }
+
+    /// The candidate set [`Self::resolve_unknown_room`] rolls over: the
+    /// default types minus `blacklist`, narrowed by the
+    /// `ModifyUnknownMapPointRoomTypes` listeners. Draws no RNG.
+    pub fn unknown_room_types(&mut self, blacklist: BTreeSet<RoomType>) -> BTreeSet<RoomType> {
         // Default candidate set: monster + treasure + shop + event,
         // minus blacklist. Elite is intentionally absent — its base
         // odds are -1 (never positive without a modifier-boost) and
@@ -276,9 +285,7 @@ impl RunState {
             room_types.remove(&RoomType::Elite);
         }
 
-        // Roll.
-        self.unknown_map_point_odds
-            .roll(&mut self.rng.unknown_map_point, &room_types)
+        room_types
     }
 }
 

@@ -158,6 +158,7 @@ fn make_combat(seed: u64, monsters: &[(MonsterKind, MonsterSpawnArgs)]) -> Comba
         autoplay_inline_resolve: false,
         vakuu_selector: false,
         interactive_turn_start_picks: false,
+        defer_side_turn_start_on_pick: false,
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,

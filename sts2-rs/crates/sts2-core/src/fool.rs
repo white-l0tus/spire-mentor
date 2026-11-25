@@ -28,7 +28,7 @@
 //! entries that `HappenedThisTurn` (same `RoundNumber` and `CurrentSide`).
 //! [`note_play_started`] / [`note_play_finished`] mirror those two history
 //! records at the engine's play chokepoints; the per-turn tallies reset
-//! lazily whenever the `(round, side)` stamp moves.
+//! lazily whenever the `(player turn number, side)` stamp moves.
 
 use smallvec::SmallVec;
 
@@ -65,10 +65,10 @@ impl ArrowSlot {
 }
 
 /// Per-turn melody tallies, valid while `stamp` equals the live
-/// `(round, side)`.
+/// `(player turn number, side)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MelodyTurn {
-    /// `(round, side == Player)` the tallies belong to; `None` = empty.
+    /// `(player turn number, side == Player)` the tallies belong to; `None` = empty.
     pub stamp: Option<(u16, bool)>,
     /// Finished plays this turn per note, index [`note_index`].
     pub finished: [u8; 3],
@@ -109,17 +109,28 @@ pub struct FoolState {
     /// `StretchPower` latch: `(card, amountWhenCardStarted, gaveBonusBlock)`
     /// for the block card whose play it boosts.
     pub stretch_latch: Option<(CardUid, i32, bool)>,
+    /// `StretchPower.Data.amountWhenCardStarted` as it stands after the
+    /// latched play ends: C# never clears it, so the power keeps showing the
+    /// amount the last block card started with. Observation only.
+    pub stretch_last_start: i32,
     /// `EncorePower` plays counted since it was applied
     /// (`numberOfCardsPlayedSinceApplied + cardsBeingPlayed.Count`).
     pub encore_plays: u32,
     /// Sequence number of the play that finished last: the `cardPlay` the
     /// `AfterCardPlayed` listeners see.
     pub last_finished_seq: u32,
-    /// `LullabyPower.ProccdThisTurn`, as the round it fired in.
+    /// `LullabyPower.ProccdThisTurn`, as the player turn it fired in.
     pub lullaby_round: Option<u16>,
     /// The card whose current play has begun an arrow attack command (see
     /// [`attack_skipped`]); cleared at every play start.
     pub attacked_card: Option<CardUid>,
+    /// `AfterCardPlayed` powers still owed to plays whose Lost Lute auto-play
+    /// surfaced a select, innermost last: the powers after the Lost Lute in
+    /// walk order ([`walk_defers`]), the card's tags, its play sequence and
+    /// whether it is an Attack. C# awaits the auto-play inside
+    /// `LostLutePower.AfterCardPlayed`, so the listeners after it (Motif's
+    /// draw, Calamity's card) run once the select is answered.
+    pub deferred_walks: SmallVec<[DeferredWalk; 1]>,
 }
 
 /// Index of a melody note in the per-note arrays.
@@ -243,6 +254,9 @@ pub fn try_shoot_arrow(state: &mut CombatState, from_card: bool) -> Option<usize
     let slot = next_arrow(state);
     if let Some(i) = slot {
         fool_mut(state).arrows[i].status = ArrowStatus::Away;
+        if crate::event_log::armed(state) {
+            crate::event_log::record(state, crate::event_log::EventLogEntry::ArrowShot);
+        }
     }
     after_arrow_shot(state, slot, from_card);
     slot
@@ -408,6 +422,10 @@ pub fn shoot_arrow_at_target_with(
         return false;
     };
     action(state);
+    // `ArrowCmd.ImpaleTarget` awaits `attackCommand.Execute` first, whose
+    // `Hook.AfterAttack` grants Skittish's block before `AfterArrowImpaled`
+    // (Explosive Arrows) hits (lockstep seed LS00608, Phantasmal Gardener).
+    crate::hooks::grant_latched_skittish(state);
     impale(state, target, slot);
     true
 }
@@ -628,7 +646,12 @@ fn after_arrow_shot(state: &mut CombatState, slot: Option<usize>, from_card: boo
     let Some(slot) = slot else {
         return;
     };
-    if from_card && player_power_amount(state, PowerKind::Quietus) > 0 {
+    // v0.114.0 removed `QuietusPower.AfterArrowShot`: arrows are no longer
+    // destroyed.
+    if from_card
+        && state.game_version < crate::GameVersion::V0_114_0
+        && player_power_amount(state, PowerKind::Quietus) > 0
+    {
         fool_mut(state).arrows[slot].destroy_after_impaled = true;
     }
     let whistling: SmallVec<[CardUid; 2]> = state
@@ -701,7 +724,7 @@ fn after_arrow_dislodged(state: &mut CombatState) {
 // ───────────────────────────── melody ─────────────────────────────
 
 fn turn_stamp(state: &CombatState) -> (u16, bool) {
-    (state.round, state.side == Side::Player)
+    (state.turn_number(), state.side == Side::Player)
 }
 
 fn melody_now(state: &CombatState) -> Option<&MelodyTurn> {
@@ -815,13 +838,22 @@ fn note_play_finished_body(state: &mut CombatState, card: CardUid) {
     }
 }
 
-/// `MelodyCmd.PlayedThisTurn(player, tag)` (finished plays).
+/// `MelodyCmd.PlayedThisTurn(player, tag)`: finished plays through v0.113,
+/// STARTED plays from v0.114.0 (`MelodyCmd.cs:40` reads
+/// `History.CardPlaysStarted`), so a card in flight counts.
 #[must_use]
 pub fn played_this_turn(state: &CombatState, tag: CardTag) -> bool {
     let Some(i) = note_index(tag) else {
         return false;
     };
-    melody_now(state).is_some_and(|m| m.finished[i] > 0)
+    let started = state.game_version >= crate::GameVersion::V0_114_0;
+    melody_now(state).is_some_and(|m| {
+        if started {
+            m.started[i] > 0
+        } else {
+            m.finished[i] > 0
+        }
+    })
 }
 
 /// Finished plays this turn carrying `tag` (`History.CardPlaysFinished`
@@ -1060,6 +1092,12 @@ pub fn ennui_before_hand_draw(state: &mut CombatState, sadness: i32) {
 /// (`CombatCardSelection.NextItem`), the first `upgraded` (its `Upgraded`
 /// var, the power's `counter`) of them upgraded.
 pub fn mythic_form_before_hand_draw(state: &mut CombatState, amount: i32, upgraded: i32) {
+    // v0.114.0 `MythicFormPower`: no `Upgraded` var; the tarots never upgrade.
+    let upgraded = if state.game_version >= crate::GameVersion::V0_114_0 {
+        0
+    } else {
+        upgraded
+    };
     for i in 0..amount.max(0) {
         let idx = state
             .run_rng
@@ -1073,11 +1111,14 @@ pub fn mythic_form_before_hand_draw(state: &mut CombatState, amount: i32, upgrad
 /// finished (the `cardPlay` of `AfterCardPlayed`).
 #[must_use]
 pub fn finished_play_was_first(state: &CombatState, tag: CardTag) -> bool {
-    let (Some(i), Some(f)) = (note_index(tag), fool(state)) else {
+    play_was_first(state, tag, fool(state).map_or(0, |f| f.last_finished_seq))
+}
+
+fn play_was_first(state: &CombatState, tag: CardTag, seq: u32) -> bool {
+    let Some(i) = note_index(tag) else {
         return false;
     };
-    f.last_finished_seq != 0
-        && melody_now(state).is_some_and(|m| m.first_started_seq[i] == f.last_finished_seq)
+    seq != 0 && melody_now(state).is_some_and(|m| m.first_started_seq[i] == seq)
 }
 
 /// LostLute / Motif: how many of the card's melody notes have exactly one
@@ -1090,13 +1131,113 @@ fn first_note_count(state: &CombatState, tags: crate::cards::CardTags) -> i32 {
 }
 
 /// The Fool power kinds [`after_card_played_power`] has an arm for.
-pub const AFTER_CARD_PLAYED_KINDS: [PowerKind; 5] = [
+pub const AFTER_CARD_PLAYED_KINDS: [PowerKind; 6] = [
     PowerKind::SongPath,
     PowerKind::ViolentChord,
     PowerKind::Lullaby,
     PowerKind::Motif,
     PowerKind::LostLute,
+    // v0.114.0 only (`TunePower.AfterCardPlayed`); a no-op arm before.
+    PowerKind::Tune,
 ];
+
+/// A parked `AfterCardPlayed` walk (see [`FoolState::deferred_walks`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeferredWalk {
+    /// The power listeners after the Lost Lute, in walk order.
+    pub uids: SmallVec<[std::num::NonZeroU32; 4]>,
+    /// The played card's tags.
+    pub tags: CardTags,
+    /// The play's sequence number: the innermost (largest) play resumes first.
+    pub seq: u32,
+    /// Whether the played card is an Attack (Calamity).
+    pub is_attack: bool,
+    /// The played card (Stretch's latch).
+    pub card: Option<CardUid>,
+}
+
+/// The listeners a surfaced Lost Lute auto-play holds back: the Fool powers,
+/// Calamity and Stretch. Other kinds in the walk are not deferred yet.
+#[must_use]
+pub fn walk_defers(kind: PowerKind) -> bool {
+    AFTER_CARD_PLAYED_KINDS.contains(&kind)
+        || matches!(kind, PowerKind::Calamity | PowerKind::Stretch)
+}
+
+/// Whether `kind`'s `AfterCardPlayed` just surfaced an auto-played card's
+/// select (`surfaced_before`: a choice was already open). Only Lost Lute
+/// auto-plays.
+#[must_use]
+pub fn walk_suspended(state: &CombatState, kind: PowerKind, surfaced_before: bool) -> bool {
+    // Either a collected card's select (`pending_autoplay_resume`) or a
+    // reshuffle select while collecting (`pending_collect_resume`, Stratagem).
+    kind == PowerKind::LostLute
+        && !surfaced_before
+        && state.pending_choice.is_some()
+        && (state.pending_autoplay_resume.is_some() || state.pending_collect_resume.is_some())
+}
+
+/// Run the Fool `AfterCardPlayed` walks a surfaced Lost Lute auto-play
+/// deferred, innermost first. Returns `true` when one surfaced again (the
+/// rest stays owed).
+pub fn run_deferred_walks(state: &mut CombatState) -> bool {
+    loop {
+        // Innermost play first: a nested auto-play's walk can park before
+        // the play that auto-played it, so the order is by play sequence.
+        let Some(frame) = state.player.fool.as_mut().and_then(|f| {
+            let i = (0..f.deferred_walks.len()).max_by_key(|&i| f.deferred_walks[i].seq)?;
+            Some(f.deferred_walks.remove(i))
+        }) else {
+            return false;
+        };
+        if run_walk_frame(state, frame) {
+            return true;
+        }
+    }
+}
+
+/// Run the parked walk of the play with sequence `seq`, if any: an
+/// auto-played card's tail resuming (`TailResume::AfterPlayedWalk`). Returns
+/// `true` when it surfaced again.
+pub fn run_deferred_walk_of(state: &mut CombatState, seq: u32) -> bool {
+    let frame = state.player.fool.as_mut().and_then(|f| {
+        let i = f.deferred_walks.iter().position(|w| w.seq == seq)?;
+        Some(f.deferred_walks.remove(i))
+    });
+    frame.is_some_and(|frame| run_walk_frame(state, frame))
+}
+
+fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
+    let DeferredWalk {
+        uids,
+        tags,
+        seq,
+        is_attack,
+        card,
+    } = frame;
+    for (i, &uid) in uids.iter().enumerate() {
+        let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
+            continue;
+        };
+        let before = state.pending_choice.is_some();
+        match kind {
+            PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, is_attack),
+            PowerKind::Stretch => release_stretch(state, card),
+            _ => after_card_played_power_for(state, kind, amount, tags, seq),
+        }
+        if walk_suspended(state, kind, before) {
+            fool_mut(state).deferred_walks.push(DeferredWalk {
+                uids: uids[i + 1..].iter().copied().collect(),
+                tags,
+                seq,
+                is_attack,
+                card,
+            });
+            return true;
+        }
+    }
+    false
+}
 
 /// One Fool power's `AfterCardPlayed`, for the owner's play of a card with
 /// `tags`, in the player-power walk order.
@@ -1106,20 +1247,31 @@ pub fn after_card_played_power(
     amount: i32,
     tags: crate::cards::CardTags,
 ) {
+    let seq = fool(state).map_or(0, |f| f.last_finished_seq);
+    after_card_played_power_for(state, kind, amount, tags, seq);
+}
+
+pub(crate) fn after_card_played_power_for(
+    state: &mut CombatState,
+    kind: PowerKind,
+    amount: i32,
+    tags: crate::cards::CardTags,
+    seq: u32,
+) {
     if amount <= 0 || !enabled(state) {
         return;
     }
     match kind {
         // `SongPathPower`: the turn's first Cho play → Amount block.
         PowerKind::SongPath if tags.contains(CardTag::Cho) => {
-            if finished_play_was_first(state, CardTag::Cho) {
+            if play_was_first(state, CardTag::Cho, seq) {
                 crate::card_effects::gain_block_player_unpowered(state, amount);
             }
         }
         // `ViolentChordPower`: the turn's first Wah play → Amount unpowered
         // damage to every hittable enemy (one multi-target command).
         PowerKind::ViolentChord if tags.contains(CardTag::Wah) => {
-            if finished_play_was_first(state, CardTag::Wah) {
+            if play_was_first(state, CardTag::Wah, seq) {
                 let targets: SmallVec<[CreatureUid; 4]> = state
                     .enemy_uids
                     .iter()
@@ -1148,7 +1300,7 @@ pub fn after_card_played_power(
         // `LullabyPower`: once per turn, after all three notes were played →
         // Amount unpowered block.
         PowerKind::Lullaby => {
-            let round = state.round;
+            let round = state.turn_number();
             if !state.is_over
                 && fool(state).is_some_and(|f| f.lullaby_round != Some(round))
                 && melodies_this_turn(state) == 3
@@ -1163,6 +1315,36 @@ pub fn after_card_played_power(
             let n = first_note_count(state, tags);
             if n > 0 {
                 state.draw_into_hand_card_effect(n * amount);
+            }
+        }
+        // v0.114.0 `TunePower.AfterCardPlayed`: the turn's first Ki play →
+        // `Hand.Where(IsUpgradable).TakeRandom(Amount, CombatCardSelection)`
+        // (an `UnstableShuffle` of every upgradable hand card), each upgraded.
+        PowerKind::Tune
+            if state.game_version >= crate::GameVersion::V0_114_0 && tags.contains(CardTag::Ki) =>
+        {
+            if play_was_first(state, CardTag::Ki, seq) {
+                let mut pool: SmallVec<[CardUid; 10]> = state
+                    .player
+                    .hand
+                    .iter()
+                    .copied()
+                    .filter(|u| {
+                        state
+                            .cards
+                            .get(u.0.get() as usize - 1)
+                            .is_some_and(crate::cards::Card::is_upgradable)
+                    })
+                    .collect();
+                let version = state.game_version;
+                state
+                    .run_rng
+                    .combat_card_selection
+                    .shuffle_for(version, pool.as_mut_slice());
+                pool.truncate(usize::try_from(amount).unwrap_or(0));
+                for uid in pool {
+                    let _ = crate::card_effects::upgrade_card_uid(state, uid);
+                }
             }
         }
         // `LostLutePower`: auto-play Amount from the draw pile per such note.
@@ -1180,7 +1362,7 @@ pub fn after_card_played_power(
 /// played this turn, it counts as having fired.
 pub fn lullaby_after_applied(state: &mut CombatState) {
     if enabled(state) && melodies_this_turn(state) == 3 {
-        let round = state.round;
+        let round = state.turn_number();
         fool_mut(state).lullaby_round = Some(round);
     }
 }
@@ -1234,7 +1416,9 @@ fn latch_stretch_at_play_start_body(state: &mut CombatState, card: CardUid) {
         return;
     }
     if stretch_counts_block(state, card) {
-        fool_mut(state).stretch_latch = Some((card, amount, false));
+        let f = fool_mut(state);
+        f.stretch_latch = Some((card, amount, false));
+        f.stretch_last_start = amount;
     }
 }
 
@@ -1255,7 +1439,15 @@ pub fn stretch_block_bonus(
         return 0;
     }
     match fool(state).and_then(|f| f.stretch_latch) {
-        Some((latched, _, _)) if latched == card => amount,
+        // v0.114.0 `StretchPower.ModifyBlockAdditive` returns
+        // `amountWhenCardStarted` (the latch), not the live `Amount`.
+        Some((latched, started, _)) if latched == card => {
+            if state.game_version >= crate::GameVersion::V0_114_0 {
+                started
+            } else {
+                amount
+            }
+        }
         _ => 0,
     }
 }
@@ -1317,6 +1509,11 @@ pub fn release_stretch(state: &mut CombatState, card: Option<CardUid>) {
             f.stretch_latch = None;
             if gave {
                 reduce_player_power(state, PowerKind::Stretch, start);
+                // Spent to 0 the power is removed; a later Stretch is a new
+                // instance whose `amountWhenCardStarted` starts at 0.
+                if state.player_power_amount(PowerKind::Stretch) <= 0 {
+                    fool_mut(state).stretch_last_start = 0;
+                }
             }
         }
         _ => {}

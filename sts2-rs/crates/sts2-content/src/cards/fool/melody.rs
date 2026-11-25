@@ -34,7 +34,13 @@ pub(crate) fn play_harmonic_shield(
     state: &mut CombatState,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
-    let b = var(state, 5, 7) * fool::melodies_this_turn(state);
+    // v0.114.0 `HarmonicShield.cs`: `CalculationBase(4) + 4 x` (both +2).
+    let b = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        let per = var(state, 4, 6);
+        per + per * fool::melodies_this_turn(state)
+    } else {
+        var(state, 5, 7) * fool::melodies_this_turn(state)
+    };
     let _ = card_effects::gain_block_player(state, b);
     EffectResult::Resolved
 }
@@ -75,7 +81,12 @@ pub(crate) fn play_steady_cadence(state: &mut CombatState, t: Option<CreatureUid
 /// `KiRest.cs`: `EnergyNextTurn` 5 (+1); `RetainHand` 1 once Wah or Cho was
 /// played this turn.
 pub(crate) fn play_ki_rest(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    let e = var(state, 5, 6);
+    // v0.114.0 `KiRest.cs`: `EnergyVar(4)` (+1).
+    let e = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 4, 5)
+    } else {
+        var(state, 5, 6)
+    };
     apply_to_player(state, PowerKind::EnergyNextTurn, e);
     if fool::played_this_turn(state, CardTag::Wah) || fool::played_this_turn(state, CardTag::Cho) {
         apply_to_player(state, PowerKind::RetainHand, 1);
@@ -90,11 +101,15 @@ pub(crate) fn play_wah_blast(state: &mut CombatState, _t: Option<CreatureUid>) -
         fool::played_this_turn(state, CardTag::Cho) || fool::played_this_turn(state, CardTag::Ki);
     let hits =
         sts2_core::card_effects::resolving_card_attack_hits(state, if twice { 2 } else { 1 });
+    // `DamageCmd.Attack(Damage.BaseValue).WithHitCount(n)` reads the damage
+    // once: a mid-attack upgrade (Dampen lifting when its caster dies to an
+    // earlier hit) does not change the later hits.
+    let damage = current_damage(state);
     for _ in 0..hits {
         if sts2_core::combat_loop::combat_is_ending(state) {
             break;
         }
-        damage_all_enemies(state, current_damage(state));
+        damage_all_enemies(state, damage);
     }
     EffectResult::Resolved
 }
@@ -110,7 +125,15 @@ pub(crate) fn play_wah_symphony(state: &mut CombatState, _t: Option<CreatureUid>
         .chain(p.discard.iter())
         .chain(p.exhaust.iter())
         .chain(p.play.iter())
-        .filter(|u| state.cards[u.0.get() as usize - 1].tags.has_melody())
+        .filter(|u| {
+            let tags = state.cards[u.0.get() as usize - 1].tags;
+            // v0.114.0 `WahSymphony.cs`: only Cho or Ki cards count.
+            if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+                tags.contains(CardTag::Cho) || tags.contains(CardTag::Ki)
+            } else {
+                tags.has_melody()
+            }
+        })
         .count();
     let n = i32::try_from(notes).unwrap_or(i32::MAX);
     let dmg = 6 + var(state, 4, 6).saturating_mul(n);
@@ -194,9 +217,10 @@ pub(crate) fn play_ki_chant(state: &mut CombatState, _t: Option<CreatureUid>) ->
                 state.player.draw.insert(i, uid);
             }
         }
-        for &uid in already.iter().rev() {
-            sts2_core::cards::pin_top(&mut state.player, uid);
-        }
+        // Not pinned: C# re-adds them with `CardPileCmd.Add(lazy Where().Reverse(),
+        // Top)`, which the reference host's known-top tracker
+        // (`Observation.DrawTop`, materialized collections only) does not
+        // record, so they observe as unknown draw cards (lockstep LS02513).
     }
     // The shuffle opened a Stratagem pick: C# awaits it inside
     // `CardPileCmd.Shuffle`, then goes on. The kept cards are already back

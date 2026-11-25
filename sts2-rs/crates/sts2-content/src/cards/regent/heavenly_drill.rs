@@ -35,8 +35,12 @@ pub(crate) fn play_heavenly_drill(
         x = x.saturating_mul(2);
     }
     let x = sts2_core::card_effects::resolving_card_attack_hits(state, x);
+    // `DamageCmd.Attack(Damage.BaseValue).WithHitCount(n)` reads the damage
+    // once: a mid-attack upgrade (Dampen lifting when its caster dies to an
+    // earlier hit) does not change the later hits.
+    let damage = current_damage(state);
     for _ in 0..x {
-        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+        let _ = deal_damage_player_to_enemy(state, t, damage);
         if !state
             .creatures
             .iter()

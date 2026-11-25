@@ -399,6 +399,11 @@ pub(crate) fn strip_powers_on_adaptable_death(state: &mut CombatState, dead: Cre
     if !has_revive_power {
         return;
     }
+    // v0.114.0 dropped `PainfulStabsPower.ShouldPowerBeRemovedAfterOwnerDeath`,
+    // but the TestSubject still holds the power across its revives there
+    // (lockstep LS02421: C# still adds the Wounds), and the engine keeps the
+    // MULTI_CLAW extra-hit count (C# `ExtraMultiClawCount`, a monster field)
+    // on its counter, so it survives on every build.
     let survives = |kind: PowerKind| {
         matches!(
             kind,

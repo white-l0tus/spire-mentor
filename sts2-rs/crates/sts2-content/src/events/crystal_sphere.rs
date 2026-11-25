@@ -357,6 +357,19 @@ impl CrystalSphereMinigame {
         self.hidden[x as usize][y as usize]
     }
 
+    /// The item piece exposed at a revealed cell, as displayed to the player.
+    #[must_use]
+    pub fn visible_item(&self, x: i32, y: i32) -> Option<&CrystalSphereItem> {
+        let index = *self
+            .item_at
+            .get(usize::try_from(x).ok()?)?
+            .get(usize::try_from(y).ok()?)?;
+        if self.is_hidden(x, y) {
+            return None;
+        }
+        self.items.get(usize::from(index?))
+    }
+
     /// What the screen shows, for the digger: the fog, each cleared cell
     /// that shows an item piece (x-major) with the item's class, the
     /// divinations left, and `total`, the divinations the minigame started
@@ -436,6 +449,10 @@ pub(super) fn add_curse_to_deck(state: &mut RunState, curse: CardId) {
 /// `OneOffSynchronizer.OfferCrystalSphereRewards` turns `_revealed` into the
 /// reward set.
 pub(super) fn play_headless_and_offer(state: &mut RunState, rng: &mut Rng, divinations: u32) {
+    if state.interactive_crystal_sphere {
+        state.pending_crystal_sphere = Some(Box::new((rng.clone(), divinations)));
+        return;
+    }
     let mut game = CrystalSphereMinigame::new(rng, divinations);
     game.set_tool(CrystalSphereTool::Big);
     if state.crystal_sphere_digger {
@@ -457,7 +474,7 @@ pub(super) fn play_headless_and_offer(state: &mut RunState, rng: &mut Rng, divin
 }
 
 /// One played click, with `RevealItem`'s side effect.
-fn click(state: &mut RunState, game: &mut CrystalSphereMinigame, x: i32, y: i32) {
+pub fn click(state: &mut RunState, game: &mut CrystalSphereMinigame, x: i32, y: i32) {
     for kind in game.cell_clicked(x, y) {
         // `CrystalSphereCurse.RevealItem`: `AddCurseToDeck<Doubt>` on
         // reveal, not as a reward.
@@ -514,7 +531,7 @@ fn rewards_set_order(keys: &[u8]) -> Vec<usize> {
 ///    `List.Sort` ([`rewards_set_order`]) and the headless auto-taker
 ///    selects in that order: gold, potions, relic, then each card reward as
 ///    a decision.
-fn offer_rewards(state: &mut RunState, rng: &mut Rng, revealed: &[CrystalSphereItemKind]) {
+pub fn offer_rewards(state: &mut RunState, rng: &mut Rng, revealed: &[CrystalSphereItemKind]) {
     use CrystalSphereItemKind as K;
     let character = state.character_id;
     let mut rewards: Vec<(SphereReward, Option<CardRarity>)> = Vec::new();
@@ -560,25 +577,46 @@ fn offer_rewards(state: &mut RunState, rng: &mut Rng, revealed: &[CrystalSphereI
         .iter()
         .map(|(reward, _)| reward.rewards_set_index())
         .collect();
+    let card_rarity_of: Vec<Option<CardRarity>> = rewards.iter().map(|(_, r)| *r).collect();
     let mut slots: Vec<Option<SphereReward>> = rewards
         .into_iter()
         .map(|(reward, _)| Some(reward))
         .collect();
+    // The card rewards' Rng override: Driftwood's re-roll draws on from here.
+    state.crystal_sphere_reward_rng = Some(rng.clone());
     for i in rewards_set_order(&keys) {
         let Some(reward) = slots[i].take() else {
             continue;
         };
         match reward {
             SphereReward::Gold(amount) => state.gain_gold(amount),
+            SphereReward::Potion(Some(kind)) if state.interactive_crystal_sphere => {
+                state.pending_rewards.push(sts2_core::Reward::Potion(
+                    sts2_core::runstate::PotionReward::with_kind(kind),
+                ));
+            }
+            SphereReward::Relic(Some(id)) if state.interactive_crystal_sphere => {
+                state.offer_relic_rewards(id, 1);
+            }
             SphereReward::Potion(Some(kind)) => {
                 let _ = state.claim_potion_reward(kind);
             }
             SphereReward::Relic(Some(id)) => state.obtain_relic(id),
             // An empty slate would read as an unrolled sentinel to the drain;
             // the owner's pool always has cards of each rarity.
-            SphereReward::Cards(cards) if !cards.is_empty() => state.pending_rewards.push(
-                sts2_core::Reward::Card(sts2_core::CardReward::from_cards(&cards)),
-            ),
+            SphereReward::Cards(cards) if !cards.is_empty() => {
+                let mut reward = sts2_core::CardReward::from_cards(&cards);
+                reward.reroll_uniform = card_rarity_of[i].map(|rarity| {
+                    (
+                        character,
+                        rarity as u8,
+                        CARD_REWARD_OPTIONS as u8,
+                        sts2_core::runstate::REROLL_ALLOWS_POOL_MODIFICATIONS
+                            | sts2_core::runstate::REROLL_CRYSTAL_SPHERE_RNG,
+                    )
+                });
+                state.pending_rewards.push(sts2_core::Reward::Card(reward));
+            }
             SphereReward::Cards(_) | SphereReward::Potion(None) | SphereReward::Relic(None) => {}
         }
     }
@@ -587,6 +625,28 @@ fn offer_rewards(state: &mut RunState, rng: &mut Rng, revealed: &[CrystalSphereI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_sphere_waits_for_input_and_leaves_potion_unclaimed() {
+        let mut state = RunState::new();
+        state.interactive_crystal_sphere = true;
+        let mut stream = rng(42);
+        play_headless_and_offer(&mut state, &mut stream, 3);
+        let (mut resumed, turns) = *state.pending_crystal_sphere.take().unwrap();
+        assert_eq!(turns, 3);
+        let board = CrystalSphereMinigame::new(&mut resumed, turns);
+        assert!((0..GRID_SIZE).all(|x| (0..GRID_SIZE).all(|y| board.visible_item(x, y).is_none())));
+        let belt = state.potions.clone();
+        offer_rewards(
+            &mut state,
+            &mut resumed,
+            &[CrystalSphereItemKind::Potion(PotionRarity::Common)],
+        );
+        assert_eq!(state.potions, belt);
+        assert!(
+            matches!(state.pending_rewards.last(), Some(sts2_core::Reward::Potion(p)) if p.potion_kind.is_some())
+        );
+    }
 
     /// .NET `List.Sort` on 3 items is a swap network (unstable): two
     /// equal-index rewards ahead of a lower one come out swapped. Larger
@@ -740,6 +800,48 @@ mod tests {
             assert!(game.is_finished());
             assert!(!game.revealed().contains(&CrystalSphereItemKind::Relic));
         }
+    }
+
+    /// Driftwood's re-roll of a Crystal Sphere card reward keeps its
+    /// `CardCreationOptions`: the owner's pool, the item's rarity and the
+    /// event Rng override, drawn on from where the rewards left it
+    /// (`CrystalSphereCardReward.ToReward`, `CardReward.Reroll`). Lockstep
+    /// seed LS01393: Rust re-rolled a base-odds reward on the rewards stream.
+    #[test]
+    fn card_reward_rerolls_on_the_event_rng_at_its_rarity() {
+        use CrystalSphereItemKind as K;
+        let mut rs = RunState::new();
+        let mut event = rng(42);
+        offer_rewards(&mut rs, &mut event, &[K::CardReward(CardRarity::Uncommon)]);
+        let spec = rs
+            .pending_rewards
+            .iter()
+            .find_map(|r| match r {
+                sts2_core::Reward::Card(c) => c.reroll_uniform,
+                _ => None,
+            })
+            .expect("a card reward with its re-roll options");
+        assert_eq!(rs.crystal_sphere_reward_rng.as_ref(), Some(&event));
+        let rewards_before = rs.rng.rewards.clone();
+        let mut twin = rs.clone();
+        let mut twin_rng = event.clone();
+        let want = crate::cards::spec_index::roll_uniform_rarity_reward_cards(
+            &mut twin,
+            rs.character_id,
+            CardRarity::Uncommon,
+            CARD_REWARD_OPTIONS,
+            true,
+            Some(&mut twin_rng),
+        );
+        let want: Vec<_> = twin
+            .offer_card_slate(want, true)
+            .iter()
+            .map(|c| c.card_id)
+            .collect();
+        let rerolled = crate::events::shared::reroll_uniform_card_reward(&mut rs, spec);
+        assert_eq!(rerolled.options, want);
+        assert_eq!(rs.crystal_sphere_reward_rng, Some(twin_rng), "drawn on");
+        assert_eq!(rs.rng.rewards, rewards_before, "not the rewards stream");
     }
 
     /// Rewards: `ToReward` rolls each potion in reveal order, `Populate`

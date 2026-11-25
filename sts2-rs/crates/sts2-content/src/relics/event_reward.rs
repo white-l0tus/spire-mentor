@@ -1485,7 +1485,8 @@ fn listener_lost_wisp(state: &mut CombatState, ctx: &CardEventCtx) -> EffectResu
 /// `Relic.counter` and applies energy when the new value is a
 /// non-zero multiple of 5 — observably identical to Python.
 fn listener_fake_happy_flower(state: &mut CombatState, side: Side) -> EffectResult {
-    if side != Side::Player {
+    // v0.114.0: `sts2_core::relic_effects::happy_flower::happy_flowers_turn_start_early_v0114`.
+    if side != Side::Player || state.game_version >= sts2_core::GameVersion::V0_114_0 {
         return EffectResult::NotImplemented;
     }
     // Find FakeHappyFlower in `state.relics` and post-increment its

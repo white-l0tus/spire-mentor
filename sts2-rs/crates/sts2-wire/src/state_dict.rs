@@ -2745,6 +2745,7 @@ pub fn card_id_from_python_name(s: &str) -> Option<CardId> {
             .iter()
             .chain(CardId::V0111_ONLY.iter())
             .chain(CardId::V0113_ONLY.iter())
+            .chain(CardId::V0114_ONLY.iter())
             .copied()
     };
     if let Some(c) = ids().find(|k| k.to_python_name() == s) {
@@ -2848,6 +2849,7 @@ pub fn registry_names_for(kind: &str) -> Result<Vec<String>, String> {
                 .iter()
                 .chain(&CardId::V0111_ONLY)
                 .chain(&CardId::V0113_ONLY)
+                .chain(&CardId::V0114_ONLY)
             {
                 set.insert(k.to_python_name());
             }

@@ -335,6 +335,24 @@ fn slippery_bridge_current_card(state: &mut RunState) -> Option<usize> {
     usize::try_from(state.event_state.scratch[0]).ok()
 }
 
+/// The card `GenerateInitialOptions` has already rolled in C#
+/// (`GetNewRandomCard`, `SlipperyBridge.cs:91-99`): the engine rolls it on
+/// the first option instead, from the event's own stream, so peeking with a
+/// copy of that stream gives the same card without consuming it. Observers
+/// read it (the Overcome option's card, the next-roll pool).
+#[must_use]
+pub fn slippery_bridge_peek_card(state: &RunState) -> Option<usize> {
+    if let Some(&v) = state.event_state.scratch.first() {
+        return usize::try_from(v).ok();
+    }
+    let mut rng = state
+        .event_state
+        .rng
+        .clone()
+        .unwrap_or_else(|| state.rng.named(SLIPPERY_BRIDGE_STREAM));
+    slippery_bridge_card_to_lose(state, &mut rng)
+}
+
 fn slippery_bridge_overcome(state: &mut RunState) -> EventOutcome {
     // C# `SlipperyBridge.Overcome`: `CardPileCmd.RemoveFromDeck(RandomCardToLose)`
     // — the specific card the event RNG rolled (NOT a player pick), so remove
@@ -425,18 +443,24 @@ fn slippery_bridge_hold_on(state: &mut RunState) -> EventOutcome {
 /// than prose because card titles live in the display layer's loc tables — the
 /// same contract the Rust backend uses for every other card name it emits.
 fn slippery_bridge_card_preview(state: &RunState) -> Option<String> {
-    let idx = if state.event_state.scratch.is_empty() {
+    let card = state.master_deck.get(slippery_bridge_hover_index(state)?)?;
+    Some(format!("{}.title", card.card_id.to_python_name()))
+}
+
+/// Master-deck index of the card the OVERCOME option would remove (its hover
+/// object, `HoverTipFactory.FromCard(RandomCardToLose)`), read-only.
+#[must_use]
+pub fn slippery_bridge_hover_index(state: &RunState) -> Option<usize> {
+    if state.event_state.scratch.is_empty() {
         let mut rng = state
             .event_state
             .rng
             .clone()
             .unwrap_or_else(|| state.rng.named(SLIPPERY_BRIDGE_STREAM));
-        slippery_bridge_card_to_lose(state, &mut rng)?
+        slippery_bridge_card_to_lose(state, &mut rng)
     } else {
-        usize::try_from(state.event_state.scratch[0]).ok()?
-    };
-    let card = state.master_deck.get(idx)?;
-    Some(format!("{}.title", card.card_id.to_python_name()))
+        usize::try_from(state.event_state.scratch[0]).ok()
+    }
 }
 
 const SLIPPERY_BRIDGE_OPTIONS: &[EventOptionSpec] = &[
@@ -638,7 +662,7 @@ const STONE_OF_ALL_TIME_STREAM: &str = "STONE_OF_ALL_TIME";
 /// present time or at resolve time — the same recompute contract
 /// `slippery_bridge_card_to_lose` documents. `None` on an empty belt, which
 /// `stone_of_all_time_allowed` already forbids (C# shows `LIFT_LOCKED` there).
-fn stone_lift_potion(state: &RunState) -> Option<usize> {
+pub fn stone_lift_potion(state: &RunState) -> Option<usize> {
     if state.potions.is_empty() {
         return None;
     }
@@ -1025,7 +1049,39 @@ fn the_future_of_potions_trade(state: &mut RunState, slot: usize) -> EventOutcom
     let rarity = future_of_potions_card_rarity(kind);
     let card_type = future_of_potions_card_types(state)[slot];
     state.remove_potion_from_belt(slot);
+    let Some(mut reward) = future_of_potions_reward(state, rarity, card_type) else {
+        return EventOutcome::finished("The machine had nothing to give.");
+    };
+    let count = reward.options.len();
+    // A reroll (`RewardsCmd.OfferCustom` keeps the reward's options) rolls
+    // the same rarity / type / upgraded slate again (lockstep LS02475).
+    let type_code = match card_type {
+        CardType::Attack => 1,
+        CardType::Skill => 2,
+        _ => 3,
+    };
+    reward.reroll_uniform = Some((
+        state.character_id,
+        rarity as u8,
+        u8::try_from(count).unwrap_or(3),
+        type_code << sts2_core::runstate::REROLL_TYPED_UPGRADED_SHIFT,
+    ));
+    state
+        .pending_rewards
+        .push(sts2_core::runstate::Reward::Card(reward));
+    EventOutcome::finished(format!(
+        "Fed the machine a potion for {count} upgraded cards to choose from."
+    ))
+}
 
+/// The Future of Potions' card reward: three distinct `rarity` cards of
+/// `card_type` on the rewards stream, through the card-reward hooks, every
+/// one upgraded. `None` when the pool is empty.
+pub(crate) fn future_of_potions_reward(
+    state: &mut RunState,
+    rarity: CardRarity,
+    card_type: CardType,
+) -> Option<sts2_core::runstate::CardReward> {
     // C# uniform odds: three DISTINCT picks from the filtered pool, on the
     // rewards stream (`CardReward` rolls there). `NoRarityModification` means
     // no rarity roll precedes each pick, so it is one draw per card.
@@ -1040,9 +1096,8 @@ fn the_future_of_potions_trade(state: &mut RunState, slot: usize) -> EventOutcom
         options.push(pool.remove(idx));
     }
     if options.is_empty() {
-        return EventOutcome::finished("The machine had nothing to give.");
+        return None;
     }
-    let count = options.len();
     let version = state.game_version;
     let cards: Vec<sts2_core::cards::Card> = options
         .into_iter()
@@ -1054,14 +1109,7 @@ fn the_future_of_potions_trade(state: &mut RunState, slot: usize) -> EventOutcom
             card.upgrade_for(version);
         }
     }
-    state
-        .pending_rewards
-        .push(sts2_core::runstate::Reward::Card(
-            sts2_core::runstate::CardReward::from_cards(&cards),
-        ));
-    EventOutcome::finished(format!(
-        "Fed the machine a potion for {count} upgraded cards to choose from."
-    ))
+    Some(sts2_core::runstate::CardReward::from_cards(&cards))
 }
 
 /// `{Potion}` / `{Rarity}` / `{Type}` for one slot.
@@ -1392,6 +1440,19 @@ pub const WONGO_MYSTERY_COMBAT_COUNT: i32 = 5;
 ///
 /// Read-only, for the option that names it. [`wongo_take_featured`] commits
 /// the same pull.
+/// Read-only hover objects: the relic Wongo features (`FeaturedItem.HoverTips`)
+/// and the owned relic on the Relic Trader's `idx`-th row (`GetRelicHoverTips`
+/// lists the owned relic's tips first).
+#[must_use]
+pub fn wongo_featured_hover(state: &RunState) -> Option<RelicId> {
+    wongo_featured_relic(state)
+}
+
+#[must_use]
+pub fn relic_trader_owned_hover(state: &RunState, idx: usize) -> Option<RelicId> {
+    relic_trader_owned(state).get(idx).copied()
+}
+
 fn wongo_featured_relic(state: &RunState) -> Option<RelicId> {
     state.peek_relic_from_grab_bag_where(
         sts2_core::runstate::RelicRarity::Rare,
@@ -2183,6 +2244,20 @@ mod tests {
                 .expect("from the run's own pool");
             assert_eq!(spec.rarity, CardRarity::Common, "{id:?} rarity matched");
             assert_eq!(spec.card_type, card_type, "{id:?} type matched");
+        }
+        // A reroll rolls the same rarity / type / upgraded slate (C# reuses
+        // the reward's `CardCreationOptions`; lockstep LS02475).
+        let spec = select.reroll_uniform.expect("a typed reroll spec");
+        let again = crate::events::shared::reroll_uniform_card_reward(&mut rs, spec);
+        assert!(!again.options.is_empty());
+        assert!(again.upgraded.iter().all(|&u| u), "still upgraded");
+        for &id in &again.options {
+            let s = crate::cards::spec_index::spec_for_card_id(id).expect("spec");
+            assert_eq!(
+                (s.rarity, s.card_type),
+                (CardRarity::Common, card_type),
+                "{id:?}"
+            );
         }
     }
 

@@ -150,7 +150,11 @@ fn the_obscura_sail_effect(state: &mut CombatState, _owner: CreatureUid) {
         .iter()
         .filter(|c| c.current_hp > 0)
         .map(|c| CreatureUid(c.id))
-        .filter(|&uid| state.creature_kind(uid) == CreatureKind::Monster)
+        // Enemy side only: a player-side monster ally (Pael's Legion) is
+        // not on `GetCreaturesOnSide(Enemy)`.
+        .filter(|&uid| {
+            state.creature_kind(uid) == CreatureKind::Monster && state.enemy_uids.contains(&uid)
+        })
         .collect();
     for uid in targets {
         apply_power_to_creature(state, uid, PowerKind::Strength, 3);
@@ -1240,10 +1244,7 @@ pub fn create_thieving_hopper_ai() -> MonsterAi {
     // (`hooks.rs`) drives the hopper here via `force_current_state` and
     // re-queues the saved telegraph via `force_next_state`, so this state's
     // static `follow_up` is only a fallback (never normally consumed).
-    s.insert(
-        "STUNNED_MOVE",
-        mv("STUNNED_MOVE", smallvec![Intent::Stun], "ESCAPE_MOVE"),
-    );
+    s.insert("STUNNED_MOVE", stun_mv("STUNNED_MOVE", "ESCAPE_MOVE"));
     MonsterAi::new(s, "THIEVERY_MOVE")
 }
 
@@ -2103,14 +2104,17 @@ pub fn create_slumbering_beetle_ai() -> MonsterAi {
     // the wire shows a Stun icon the moment the beetle wakes (9 v28wr intent
     // events were the mirror still telegraphing Sleep). The stun turn still
     // deals 0 and applies no Strength. Bead `sts2-rs-7i736`.
+    // `MustPerformOnceBeforeTransitioning` as every C# stun state: a wake at the
+    // enemy turn end is not rolled past before the stunned turn runs.
     s.insert(
         "WAKE_UP_MOVE",
-        mv_eff(
-            "WAKE_UP_MOVE",
-            smallvec![Intent::Stun],
-            "ROLL_OUT_MOVE",
-            slumbering_beetle_wake_effect,
-        ),
+        MonsterState::Move(MoveState {
+            id: "WAKE_UP_MOVE",
+            effect: slumbering_beetle_wake_effect,
+            intents: smallvec![Intent::Stun],
+            follow_up: Some("ROLL_OUT_MOVE"),
+            must_perform_once: true,
+        }),
     );
     s.insert(
         "ROLL_OUT_MOVE",
@@ -6607,6 +6611,22 @@ mod tests {
             0,
             "dead (hp==0) enemy must NOT gain Strength (hp > 0 gate)"
         );
+    }
+
+    /// SAIL buffs the enemy side only (`GetCreaturesOnSide(Enemy)`): a
+    /// player-side monster ally gets no Strength.
+    #[test]
+    fn obscura_sail_skips_player_side_monsters() {
+        let mut state = CombatState::default();
+        let obscura = state.spawn_enemy(MonsterKind::TheObscura);
+        let ally = state.spawn_enemy(MonsterKind::Parafright);
+        state.enemy_uids.retain(|u| *u != ally);
+        the_obscura_sail_effect(&mut state, obscura);
+        assert_eq!(
+            creature_power_amount(&state, obscura, PowerKind::Strength),
+            3
+        );
+        assert_eq!(creature_power_amount(&state, ally, PowerKind::Strength), 0);
     }
 
     /// `spiny_toad_explosion_effect` (act2_hive:308): the owner lookup

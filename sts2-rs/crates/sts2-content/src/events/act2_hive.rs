@@ -1598,6 +1598,14 @@ const RANWID_STREAM: &str = "RANWID_THE_ELDER";
 ///
 /// Read-only and recomputed: nothing else draws from the stream, so the same
 /// pair comes out whether asked while presenting the options or resolving one.
+/// The belt slot and relic Ranwid asks for, read-only (the objects his POTION
+/// and RELIC options show on hover, `RanwidTheElder.cs` `potion.HoverTips`,
+/// `relic.HoverTips`).
+#[must_use]
+pub fn ranwid_hover(state: &RunState) -> (Option<usize>, Option<RelicId>) {
+    ranwid_asks_for(state)
+}
+
 fn ranwid_asks_for(state: &RunState) -> (Option<usize>, Option<RelicId>) {
     let (potion, relic, _) = ranwid_asks_for_with_rng(state);
     (potion, relic)

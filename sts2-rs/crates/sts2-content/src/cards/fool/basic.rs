@@ -45,7 +45,12 @@ pub(crate) fn play_all_attack(state: &mut CombatState, _t: Option<CreatureUid>) 
 
 /// `TheEmperor.cs`: `GainEnergy(Energy)`, 7 (+2).
 pub(crate) fn play_the_emperor(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    let e = var(state, 7, 9);
+    // v0.114.0 `TheEmperor.cs`: `EnergyVar(3)` (+1).
+    let e = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 3, 4)
+    } else {
+        var(state, 7, 9)
+    };
     state.gain_energy(e);
     EffectResult::Resolved
 }
@@ -69,7 +74,12 @@ pub(crate) fn play_strength(state: &mut CombatState, _t: Option<CreatureUid>) ->
 /// `Death.cs`: `Apply<DoomPower>(target, 75 (+24))`.
 pub(crate) fn play_death(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Death");
-    let n = var(state, 75, 99);
+    // v0.114.0 `Death.cs`: DoomPower 66 (+15).
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        var(state, 66, 81)
+    } else {
+        var(state, 75, 99)
+    };
     apply_to_enemy(state, t, PowerKind::Doom, n);
     EffectResult::Resolved
 }
@@ -144,6 +154,12 @@ pub(crate) fn play_wah_ki(state: &mut CombatState, t: Option<CreatureUid>) -> Ef
     for _ in 0..card_effects::resolving_card_attack_hits(state, 2) {
         let _ = deal_damage_player_to_enemy(state, t, dmg);
     }
+    // v0.114.0 `WahKi.cs`: then `CardSelectCmd.FromCombatPile(Discard, 1)`,
+    // the pick to the top of the draw pile (the old Recall tail).
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        super::arrows::discard_pick_to_draw_top(state);
+        return EffectResult::Resolved;
+    }
     apply_to_player(state, PowerKind::EnergyNextTurn, 1);
     apply_to_player(state, PowerKind::DrawCardsNextTurn, 1);
     EffectResult::Resolved
@@ -156,6 +172,15 @@ pub(crate) fn play_timber(state: &mut CombatState, t: Option<CreatureUid>) -> Ef
     let killed = card_effects::deal_damage_player_to_enemy_full(state, t, current_damage(state))
         .was_target_killed;
     if killed {
+        // v0.113.0 `Timber.cs`: the on-kill hit is a second `AttackCommand`, so
+        // the first one's `AfterAttack` spends Vigor / Gigantification first.
+        // v0.114.0 runs both hits inside one `AttackContext` (one
+        // BeforeAttack / AfterAttack), which the whole-play latch already is.
+        if state.game_version < sts2_core::GameVersion::V0_114_0 {
+            if let Some(me) = card_effects::resolving_card_uid(state) {
+                sts2_core::hooks::end_player_attack_command(state, me);
+            }
+        }
         let n = var(state, 30, 35);
         damage_all_enemies(state, n);
     }
@@ -169,7 +194,13 @@ pub(crate) fn play_sorrowful_strike(
 ) -> EffectResult {
     let t = target(t, "SorrowfulStrike");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
-    generate_into_hand(state, CardId::Sadness, 2);
+    // v0.114.0 `SorrowfulStrike.cs`: `CardsVar(1)`.
+    let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        1
+    } else {
+        2
+    };
+    generate_into_hand(state, CardId::Sadness, n);
     EffectResult::Resolved
 }
 
@@ -185,7 +216,13 @@ pub(crate) fn play_vitriol(state: &mut CombatState, t: Option<CreatureUid>) -> E
     let t = target(t, "Vitriol");
     let n = var(state, 2, 3);
     apply_to_enemy(state, t, PowerKind::Weak, n);
-    generate_into_hand(state, CardId::Sadness, 1);
+    // v0.114.0 `Vitriol.cs`: `CardsVar(2)` Sadness.
+    let sad = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
+        2
+    } else {
+        1
+    };
+    generate_into_hand(state, CardId::Sadness, sad);
     EffectResult::Resolved
 }
 

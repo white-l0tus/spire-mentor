@@ -92,11 +92,16 @@ fn thievery_steal(state: &mut CombatState, owner: sts2_core::CreatureUid) {
     // default `ShouldPowerBeRemovedAfterOwnerDeath() => true`), so the
     // move's `foreach (… GetPowerInstances<ThieveryPower>()) Steal()` loops
     // over nothing. Surprise's death spawn has already read the total.
-    if state
-        .creatures
-        .iter()
-        .find(|c| c.id == owner.0)
-        .is_none_or(|c| c.current_hp <= 0)
+    // v0.114.0 keeps a creature's powers until its move is over
+    // (`CreatureCmd.Kill` skips `RemoveAllPowersAfterDeath` while
+    // `IsPerformingMove`; `MonsterModel.PerformMove` strips them after), so
+    // the dead merc still steals (lockstep LS02446, 20 gold).
+    if state.game_version < sts2_core::GameVersion::V0_114_0
+        && state
+            .creatures
+            .iter()
+            .find(|c| c.id == owner.0)
+            .is_none_or(|c| c.current_hp <= 0)
     {
         return;
     }
@@ -2654,7 +2659,9 @@ pub fn create_lagavulin_matriarch_ai() -> MonsterAi {
     // transition.
     s.insert(
         "WAKE_UP_MOVE",
-        mv("WAKE_UP_MOVE", smallvec![Intent::Stun], "SLASH"),
+        // `MustPerformOnceBeforeTransitioning` (Creature.StunInternal): a wake at
+        // the enemy turn end (Powdered Demise) is not rolled past before it runs.
+        stun_mv("WAKE_UP_MOVE", "SLASH"),
     );
     s.insert(
         "SLEEP_CHECK",

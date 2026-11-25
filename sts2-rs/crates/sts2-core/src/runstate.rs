@@ -371,6 +371,12 @@ pub struct CardReward {
     /// e.g. Dream Catcher's rest-heal card. `None` rolls as a non-combat
     /// (`CardCreationSource.Other`) base-odds reward.
     pub for_room: Option<RoomType>,
+    /// A uniform-odds reward from one pool and rarity
+    /// (`CardRarityOddsType.Uniform`: Colorful Philosophers, Crystal Sphere):
+    /// `(pool, rarity ordinal, count, flags)`, flags
+    /// [`REROLL_ALLOWS_POOL_MODIFICATIONS`] and [`REROLL_CRYSTAL_SPHERE_RNG`].
+    /// Driftwood's `CardReward.Reroll` re-rolls with these same options.
+    pub reroll_uniform: Option<(crate::potions::CharacterId, u8, u8, u8)>,
 }
 
 impl CardReward {
@@ -382,6 +388,7 @@ impl CardReward {
             upgraded: Vec::new(),
             enchantments: Vec::new(),
             for_room: None,
+            reroll_uniform: None,
         }
     }
 
@@ -392,6 +399,7 @@ impl CardReward {
     pub fn for_room(room: RoomType) -> Self {
         Self {
             for_room: Some(room),
+            reroll_uniform: None,
             ..Self::empty()
         }
     }
@@ -414,6 +422,7 @@ impl CardReward {
             upgraded: cards.iter().map(|c| c.upgraded).collect(),
             enchantments: cards.iter().map(|c| c.enchantments).collect(),
             for_room: None,
+            reroll_uniform: None,
         }
     }
 }
@@ -533,6 +542,10 @@ pub struct PendingCardGrant {
     /// where `GrantDeckCard { idx: options.len() }` confirms the picks made so
     /// far and closes the grant. Decremented with every pick.
     pub min_pick: usize,
+    /// Cards picked so far, in pick order. C# `SelectCardsToAddToDeckFromGrid`
+    /// (`EventModel.cs`) adds the selection to the deck only once the grid
+    /// closes, so picks wait here until then.
+    pub picked: Vec<Card>,
 }
 
 /// `CardRewardGenerationOptions` POD — mirrors
@@ -876,6 +889,22 @@ pub struct PendingDeckTransform {
     /// runs `CardCmd.Upgrade(cardModel)` on the freshly created card ahead
     /// of `CardCmd.Transform` (`Astrolabe.cs:33-38`).
     pub upgrade: bool,
+}
+
+impl PendingDeckTransform {
+    /// Whether `self` is another pick of the same `CardSelectCmd` as `other`:
+    /// the same pick rules, rolling consecutive reads of the same event stream
+    /// (Trial's NondescriptInnocent queues its two picks with reads #2 and #3
+    /// of one `FromDeckForTransformation(2)`, `Trial.cs:190-199`).
+    #[must_use]
+    pub fn same_select(&self, other: &Self) -> bool {
+        self.basic_only == other.basic_only
+            && self.fixed_target == other.fixed_target
+            && self.post_hp_loss == other.post_hp_loss
+            && self.upgrade == other.upgrade
+            && self.event_stream_roll.map(|(name, _)| name)
+                == other.event_stream_roll.map(|(name, _)| name)
+    }
 }
 
 /// One queued interactive deck-enchant pick (see
@@ -1261,6 +1290,17 @@ pub struct PinnedActBoss {
     /// Encounter display name from the pool (e.g. "Ceremonial Beast").
     pub display_name: &'static str,
 }
+
+/// [`CardReward::reroll_uniform`] flag: card-pool modifiers apply.
+pub const REROLL_ALLOWS_POOL_MODIFICATIONS: u8 = 1;
+/// [`CardReward::reroll_uniform`] flag: roll on
+/// [`RunState::crystal_sphere_reward_rng`].
+pub const REROLL_CRYSTAL_SPHERE_RNG: u8 = 2;
+/// [`CardReward::reroll_uniform`] flag bits 2..=3: the reward's single card
+/// type, as `1 + CardType` for Attack / Skill / Power (0: any type), and every
+/// card upgraded — The Future of Potions' `CardCreationOptions`, which a
+/// reroll reuses.
+pub const REROLL_TYPED_UPGRADED_SHIFT: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunState {
@@ -1984,6 +2024,10 @@ pub struct RunState {
     /// `false` is the parity mode: the headless C# runner has no screen to
     /// click, so it plays the sweep, and the parity suite pins that.
     pub crystal_sphere_digger: bool,
+    /// Pause a paid Crystal Sphere event for a host that exposes each cell choice.
+    pub interactive_crystal_sphere: bool,
+    /// Event stream after rolling the fee, and the number of paid divinations.
+    pub pending_crystal_sphere: Option<Box<(crate::dotnet_rng::Rng, u32)>>,
 
     /// When `true`, an event option whose only effect is to end the run is
     /// not offered (GH #1605). The one such option is Trial's Double Down
@@ -2012,6 +2056,23 @@ pub struct RunState {
     /// declared, the workbench's human play); every other trained policy has
     /// no row for them.
     pub ooc_potion_actions: bool,
+    /// Offer Driftwood's reroll on an open card reward
+    /// ([`crate::run_manager::RunAction::RerollCardReward`]): a per-host flag
+    /// like [`Self::ooc_potion_actions`], off unless the host's policy can
+    /// score the action.
+    pub card_reward_reroll_actions: bool,
+    /// Combats copy it to `CombatState::defer_side_turn_start_on_pick`: the
+    /// AlphaDefect host's turn-start order around a setup pick. Off by default.
+    pub host_defers_side_turn_start: bool,
+    /// The host's deck selects return the picked cards in the order they
+    /// were picked (the AlphaDefect host's `CardSelectDecision` resolves
+    /// `_selected` as clicked), not in offer order. Off by default.
+    pub host_selections_in_pick_order: bool,
+    /// Crystal Sphere's event Rng after its rewards were rolled: its card
+    /// rewards carry it as their `CardCreationOptions` Rng override, so
+    /// Driftwood's re-roll draws on from here (`CrystalSphereCardReward.
+    /// ToReward` → `WithRngOverride(rng)`, shared by the set's rewards).
+    pub crystal_sphere_reward_rng: Option<crate::dotnet_rng::Rng>,
 
     /// When `true`, the interactive deck selects behave as the game's select
     /// screens (GH #1619, #1621):
@@ -2593,8 +2654,14 @@ impl Default for RunState {
             potions_overflow_dropped: 0,
             direct_event_relic_grant: false,
             crystal_sphere_digger: false,
+            interactive_crystal_sphere: false,
+            pending_crystal_sphere: None,
             withhold_abandon_run_options: false,
             ooc_potion_actions: false,
+            card_reward_reroll_actions: false,
+            host_defers_side_turn_start: false,
+            host_selections_in_pick_order: false,
+            crystal_sphere_reward_rng: None,
             deck_select_screens: false,
             deck_select_picked: Vec::new(),
             cook_select_open: false,
@@ -4133,12 +4200,21 @@ impl RunState {
         // The hook runs once per listener with no dedupe, so EACH egg card in
         // the deck adds its own Hatch option (two eggs: Heal, Smith, Hatch,
         // Hatch; Ironclad-8178 act2#b1 step 878).
-        for _ in self
-            .master_deck
-            .iter()
-            .filter(|c| c.card_id == crate::cards::CardId::ByrdonisEgg)
-        {
-            options.push(RestSiteOption::Hatch);
+        // v0.114.0 moved the Clone option from Pael's Growth onto the `Clone`
+        // enchantment (`Clone.TryModifyRestSiteOptions`): the first deck card
+        // carrying it appends a `CloneRestSiteOption` in that card's listener
+        // slot, the rest find one already there.
+        let clone_from_cards = self.game_version >= crate::GameVersion::V0_114_0;
+        for c in &self.master_deck {
+            if c.card_id == crate::cards::CardId::ByrdonisEgg {
+                options.push(RestSiteOption::Hatch);
+            }
+            if clone_from_cards
+                && c.has_enchantment(crate::cards::EnchantmentId::Clone)
+                && !options.contains(&RestSiteOption::Clone)
+            {
+                options.push(RestSiteOption::Clone);
+            }
         }
         let _ = crate::run_effects::dispatch_modify_rest_site_options(self, &mut options);
         // MiniatureTent's second pick: C# removes only the chosen option
@@ -6608,6 +6684,45 @@ impl RunState {
             self.add_card_to_deck_with_hooks(replacement, crate::relic_effects::AddSource::Other);
         }
         transformed
+    }
+
+    /// The order C# `CardCmd.Transform(transformations)` appends replacements
+    /// in, as positions into `picks` (deck indices in the select's result
+    /// order). Each original's pile index is read just before it leaves the
+    /// deck, after the earlier picks have left (`CardCmd.cs:279-315`), and the
+    /// list is then sorted on that index (`PileIndexSort`; `List.Sort` on this
+    /// few elements is an insertion sort, so ties keep their order). Picking
+    /// Strikes at deck 3, 1, 0, 2 gives indices 3, 1, 0, 0.
+    #[must_use]
+    pub fn transform_append_order(picks: &[usize]) -> Vec<usize> {
+        let keys: Vec<usize> = picks
+            .iter()
+            .enumerate()
+            .map(|(k, &p)| p - picks[..k].iter().filter(|&&q| q < p).count())
+            .collect();
+        let mut order: Vec<usize> = (0..picks.len()).collect();
+        order.sort_by_key(|&k| keys[k]);
+        order
+    }
+
+    /// [`Self::transform_specific_cards`] for one `CardCmd.Transform` over
+    /// `picks` in the select's result order: the originals leave the deck and
+    /// the replacements are appended in [`Self::transform_append_order`].
+    pub fn transform_specific_cards_in_select_order(&mut self, picks: Vec<(usize, Card)>) -> usize {
+        let deck_idx: Vec<usize> = picks.iter().map(|(i, _)| *i).collect();
+        let order = Self::transform_append_order(&deck_idx);
+        let mut sorted_desc = deck_idx.clone();
+        sorted_desc.sort_unstable_by(|a, b| b.cmp(a));
+        sorted_desc.dedup();
+        for &i in &sorted_desc {
+            if i < self.master_deck.len() {
+                self.master_deck.remove(i);
+            }
+        }
+        for k in &order {
+            self.add_card_to_deck_with_hooks(picks[*k].1, crate::relic_effects::AddSource::Other);
+        }
+        order.len()
     }
 
     /// Max number of `WingedBoots` "ignore-paths" map moves. Mirrors
@@ -10185,6 +10300,20 @@ mod tests {
             rs.rng.niche.next_unsigned_long(),
             niche.next_unsigned_long()
         );
+    }
+
+    /// C# `CardCmd.Transform` appends in the order of each original's pile
+    /// index read after the earlier picks left (lockstep seed LS00503, Claws:
+    /// picks at deck 3, 1, 0, 2, 5, 4 append 0, 2, 4, 1, 5, 3).
+    #[test]
+    fn transform_append_order_follows_the_index_read_at_removal() {
+        let picks = [3, 1, 0, 2, 5, 4];
+        let order: Vec<usize> = RunState::transform_append_order(&picks)
+            .into_iter()
+            .map(|k| picks[k])
+            .collect();
+        assert_eq!(order, vec![0, 2, 4, 1, 5, 3]);
+        assert_eq!(RunState::transform_append_order(&[0, 1, 2]), vec![0, 1, 2]);
     }
 
     // ── transform_specific_cards — bead ab8uo (P9.3.a) ──

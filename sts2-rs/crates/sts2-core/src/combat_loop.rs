@@ -1230,7 +1230,7 @@ fn fire_side_turn_start_on_setup_pause(state: &mut CombatState, already_fired: b
     if already_fired {
         return true;
     }
-    if state.coop.seat_run.is_some() {
+    if state.coop.seat_run.is_some() || state.defer_side_turn_start_on_pick {
         return false;
     }
     if !state.is_over {
@@ -1734,6 +1734,9 @@ pub(crate) fn finish_player_turn_setup(state: &mut CombatState, side_fired: bool
     // `sts2-rs-181`): a `StratagemPower.AfterShuffle` grid-select during Mayhem's
     // auto-play suspends and resumes via `apply(Action::ResolveChoice)` (with
     // `after_side_turn_start` already fired, so it is not re-fired).
+    // v0.114.0 Happy Flower: its `AfterPlayerTurnStartEarly` grant precedes
+    // every `AfterPlayerTurnStart` listener.
+    crate::relic_effects::happy_flower::happy_flowers_turn_start_early_v0114(state);
     run_after_player_turn_start_cluster(state, pre_autoplay_power_uids, 0, None, side_fired, None)
 }
 
@@ -1923,7 +1926,7 @@ fn run_after_player_turn_start_cluster(
     snapshot: smallvec::SmallVec<[crate::PowerUid; 8]>,
     start_idx: usize,
     resume_autoplay: Option<crate::PendingAutoplay>,
-    mut side_turn_start_fired: bool,
+    side_turn_start_fired: bool,
     mayhem_resume: Option<crate::PendingAutoplay>,
 ) -> StepResult {
     let ctx = hooks::TurnSideCtx::default();
@@ -2023,67 +2026,9 @@ fn run_after_player_turn_start_cluster(
                     }
                 }
             }
-            crate::PowerKind::Entropy => {
-                // C# selects via `CardSelectCmd.FromHand`, which returns
-                // nothing once the combat `IsOverOrEnding`
-                // (`CardSelectCmd.cs:822-827`, v0.107.1 `:697-702`): an
-                // earlier turn-start power (Inferno, CrimsonMantle >
-                // Juggernaut) that killed the last enemy leaves Entropy
-                // with no pick and no `CombatCardSelection` draw (act23
-                // Ironclad-2095). The walk's `is_over` break only trips
-                // later, at `check_combat_end`.
-                let amount = state.powers.get_by_id(uid.0).map_or(0, |p| p.amount);
-                if amount > 0 && !combat_is_ending(state) {
-                    let targets: smallvec::SmallVec<[crate::CardUid; 8]> = state
-                        .player
-                        .hand
-                        .iter()
-                        .take(amount as usize)
-                        .copied()
-                        .collect();
-                    // With interactive turn-start picks (agent mode: the host's
-                    // `STS2_INTERACTIVE_TURN_START_PICKS`, and the game), a hand
-                    // larger than `Amount` is a real screen: the host's
-                    // `SignalledSelection` (and the game, always) raises
-                    // `SignalPlayerChoiceBegun`, which pauses `SetupPlayerTurn`.
-                    // `StartTurn` then runs `AfterSideTurnStart` (Furnace's
-                    // Forge) and Plasma before the pick transforms anything
-                    // (v0.111.0 `CombatManager.cs:779-785`). The options were
-                    // listed before the pause (`CardSelectCmd.cs:839`), hence
-                    // `targets` above. A forge onto a held Sovereign Blade must
-                    // land before Entropy transforms it, or Furnace mints a
-                    // fresh blade (GH #1642, Regent AP1000). `FromHand`'s
-                    // `Count <= MinSelect` fast path opens no screen. Parity mode
-                    // stays as is: the host's `EntropyAfterPlayerTurnStartPrefix`
-                    // auto-takes synchronously, with no pause.
-                    if state.interactive_turn_start_picks
-                        && state.player.hand.len() > amount as usize
-                    {
-                        side_turn_start_fired =
-                            fire_side_turn_start_on_setup_pause(state, side_turn_start_fired);
-                        if combat_is_ending(state) {
-                            return setup_pause_or_combat_end(state);
-                        }
-                    }
-                    for t in targets {
-                        let _ = crate::card_effects::transform_card_to_random(state, t);
-                    }
-                }
-            }
-            crate::PowerKind::Tyranny => {
-                // C# `TyrannyPower.AfterPlayerTurnStart` (TyrannyPower.cs:32-42):
-                // `CardSelectCmd.FromHand(prefs(ExhaustSelectionPrompt, Amount))`
-                // → `CardCmd.Exhaust` each pick — exhaust EXACTLY `Amount` hand
-                // cards (the 2-arg `CardSelectorPrefs(prompt, Amount)` sets
-                // `min == max == Amount`, so it is a forced exact-count pick).
-                // `FromHand`'s `cards.Count <= MinSelect` fast path
-                // (`CardSelectCmd.cs`) auto-takes the WHOLE hand without opening a
-                // screen when the hand has `<= Amount` cards; a larger hand opens
-                // [`ChoiceKind::ExhaustFromHand`] and suspends the cluster (like
-                // Mayhem's Stratagem suspend) so the player pick drains before the
-                // walk continues. Options are hand-order (C# `FromHand` passes the
-                // hand `Cards` with no OrderBy). Bead `sts2-rs-jxz`.
-                // `FromHand` is empty once the combat is ending, as for Entropy.
+            crate::PowerKind::Entropy | crate::PowerKind::Tyranny => {
+                // Both powers select exactly Amount cards from the hand. The legacy
+                // noninteractive host resolves Entropy by taking the first cards.
                 let amount = state.powers.get_by_id(uid.0).map_or(0, |p| p.amount);
                 if amount > 0
                     && !state.player.hand.is_empty()
@@ -2091,7 +2036,16 @@ fn run_after_player_turn_start_cluster(
                     && !combat_is_ending(state)
                 {
                     let take = amount as usize;
-                    if state.player.hand.len() <= take {
+                    let entropy = kind == crate::PowerKind::Entropy;
+                    if entropy
+                        && (!state.interactive_turn_start_picks || state.player.hand.len() <= take)
+                    {
+                        let selected: smallvec::SmallVec<[crate::CardUid; 10]> =
+                            state.player.hand.iter().take(take).copied().collect();
+                        for uid in selected {
+                            let _ = crate::card_effects::transform_card_to_random(state, uid);
+                        }
+                    } else if state.player.hand.len() <= take {
                         // Auto-take fast path: exhaust the entire hand in hand
                         // order (no screen). Snapshot uids first — `exhaust_card_uid`
                         // mutates `player.hand`. Each `CardCmd.Exhaust` is awaited
@@ -2138,19 +2092,17 @@ fn run_after_player_turn_start_cluster(
                             .collect();
                         let sel = u8::try_from(take).unwrap_or(u8::MAX);
                         state.request_card_choice(
-                            crate::ChoiceKind::ExhaustFromHand,
+                            if entropy {
+                                crate::ChoiceKind::EntropyTransformInHand
+                            } else {
+                                crate::ChoiceKind::ExhaustFromHand
+                            },
                             options,
                             sel,
                             sel,
                             false,
                         );
-                        // Suspend the cluster: Tyranny (snapshot[i]) has done its
-                        // work, so stash a no-op autoplay at `idx = i` — the resume
-                        // runs `auto_play_collect_suspending(default)` (a clean
-                        // no-op: remaining 0, nothing collected) and advances to
-                        // `i + 1`. `after_side_turn_start` has NOT fired yet (it is
-                        // step 9, after this loop), so `side_turn_start_fired`
-                        // stays false and it fires at its normal spot on resume.
+                        // Resume the remaining power listeners after the choice.
                         let side_turn_start_fired =
                             fire_side_turn_start_on_setup_pause(state, side_turn_start_fired);
                         state.pending_cluster_resume = Some(crate::PendingClusterResume {
@@ -8858,11 +8810,40 @@ pub fn dispatch_after_card_played_buses(
     state: &mut CombatState,
     played_ctx: &crate::relic_effects::CardEventCtx,
     hook_ctx: &CardCtx,
-) {
+) -> bool {
     // Only the auto-play paths come here (a hand play's iterations take the
     // tallied entry), so this walk's `CardPlay.IsAutoPlay` is set.
     let prev = std::mem::replace(&mut state.combat_log.after_played_is_auto_play, true);
-    dispatch_after_card_played_buses_tallied(state, played_ctx, hook_ctx, false);
+    let deferred = after_card_played_buses_from(state, played_ctx, hook_ctx, false, None, false)
+        == Some(DEFERRED_AFTER_PLAYED_TAIL);
+    state.combat_log.after_played_is_auto_play = prev;
+    deferred
+}
+
+/// [`after_card_played_buses_from`]'s answer when an auto-played card's
+/// Lost Lute auto-play surfaced a select: the rest of its tail parks
+/// ([`TailResume::AfterPlayedWalk`]).
+const DEFERRED_AFTER_PLAYED_TAIL: usize = usize::MAX;
+
+/// Run an auto-played card's `AfterCardPlayed` tail a surfaced Lost Lute
+/// auto-play held back ([`TailResume::AfterPlayedWalk`]): the relics, the
+/// cards, the other creatures, the enchantment markers and
+/// `AfterCardPlayedLate`.
+fn run_deferred_after_played_tail(
+    state: &mut CombatState,
+    played_ctx: &crate::relic_effects::CardEventCtx,
+    hook_ctx: &CardCtx,
+    skip_dispatch: bool,
+) {
+    let prev = std::mem::replace(&mut state.combat_log.after_played_is_auto_play, true);
+    if relic_channel_live(state, PlannedChannel::AfterCardPlayed) {
+        let _ = crate::relic_effects::dispatch_after_card_played(state, played_ctx);
+    }
+    after_card_played_after_relics(state, hook_ctx);
+    if let (Some(uid), false) = (hook_ctx.card_uid, skip_dispatch) {
+        crate::enchantment_hooks::dispatch_after_card_played(state, uid);
+    }
+    crate::card_effects::fire_late_effects(state, hook_ctx);
     state.combat_log.after_played_is_auto_play = prev;
 }
 
@@ -8932,6 +8913,10 @@ fn after_card_played_buses_from(
     } else {
         std::mem::take(&mut state.combat_log.black_hole_stars_spent_on_play)
     };
+    let draw_was_parked = state.pending_draw_resume.is_some();
+    let autoplay_was_parked = state.pending_autoplay_resume.is_some();
+    let collect_was_parked = state.pending_collect_resume.is_some();
+    let walk_seq = crate::fool::fool(state).map_or(0, |f| f.last_finished_seq);
     hooks::dispatch_after_card_played_ordered_enemy_hits(state, hook_ctx);
     // Nothing owns the spend without a Black Hole; drop it — unless a later
     // iteration of the hand play still owns it.
@@ -8944,6 +8929,29 @@ fn after_card_played_buses_from(
     }
     if void_form_tally {
         bump_void_form_play_tally(state);
+    }
+    // A power such as Motif can suspend its draw on a Stratagem choice.
+    // Resume at the first relic so Ornamental Fan and the rest of the play wait.
+    if park_on_draw
+        && ((!draw_was_parked && state.pending_draw_resume.is_some())
+            || (!autoplay_was_parked && state.pending_autoplay_resume.is_some())
+            || (!collect_was_parked && state.pending_collect_resume.is_some()))
+        && replay_choice_should_surface(state)
+        && choice_prompts_player(state)
+    {
+        return Some(0);
+    }
+    // An auto-played card whose Lost Lute auto-play surfaced a select: its
+    // relics, cards, other creatures, enchantments and `AfterCardPlayedLate`
+    // wait with the parked walk (C# awaits each listener, Hook.cs:422-437).
+    if !park_on_draw
+        && walk_seq != 0
+        && state.combat_log.after_played_is_auto_play
+        && state.pending_choice.is_some()
+        && crate::fool::fool(state)
+            .is_some_and(|f| f.deferred_walks.iter().any(|w| w.seq == walk_seq))
+    {
+        return Some(DEFERRED_AFTER_PLAYED_TAIL);
     }
     if relic_channel_live(state, PlannedChannel::AfterCardPlayed) {
         if park_on_draw {
@@ -9114,9 +9122,9 @@ pub(crate) fn history_course_replays(
             card_type,
             crate::cards::CardType::Attack | crate::cards::CardType::Skill
         ),
-        crate::GameVersion::V0_111_0 | crate::GameVersion::V0_113_0 => {
-            card_type == crate::cards::CardType::Attack
-        }
+        crate::GameVersion::V0_111_0
+        | crate::GameVersion::V0_113_0
+        | crate::GameVersion::V0_114_0 => card_type == crate::cards::CardType::Attack,
     }
 }
 
@@ -9173,22 +9181,8 @@ pub struct CardPlayFinish {
     /// echoed once iff `first_in_series_before < echo_form_amount_at_play_start`.
     echo_form_amount_at_play_start: i32,
     first_in_series_before: u32,
-    /// Rebound stacks captured at play-start, before the card's OnPlay
-    /// (GH #637). C# resolves the result pile at the TOP of `OnPlayWrapper`
-    /// (`CardModel.cs:1891`), so a card that APPLIES Rebound during its own
-    /// `OnPlay` — the Rebound card itself does exactly that — cannot redirect
-    /// its own play. Same shape, and the same reason, as
-    /// `echo_form_amount_at_play_start` above.
-    rebound_amount_at_play_start: i32,
-    /// NostalgiaPower stacks captured at play-start, for the same reason: C#
-    /// fixes the result location before `OnPlay` (v0.111.0 CardModel.cs:1881),
-    /// so a Havoc whose own `OnPlay` auto-plays the Nostalgia card goes to
-    /// Discard (Ironclad 2185 act 3, GH #1054).
-    nostalgia_amount_at_play_start: i32,
-    /// Attack/Skill plays tallied this turn before this play started — the
-    /// NostalgiaPower count C# reads when it resolves the result pile at the
-    /// top of `OnPlayWrapper` (CardModel.cs:1891), before any replay.
-    attacks_skills_at_play_start: i64,
+    /// Whether the pre-OnPlay result modifier claimed draw-top for this play.
+    draw_top_claimed: bool,
     /// Co-op: the clone a teammate's Imitation Learning plays of this Power
     /// card, taken at its first `BeforeCardPlayed` (GH #992,
     /// `coop::imitation_learning_template`). `None` almost always.
@@ -9233,6 +9227,12 @@ pub(crate) enum TailResume {
     /// a reshuffle select. C# awaits `CardCmd.Exhaust` inside `OnPlayWrapper`
     /// (CardModel.cs:1980-1989), so only the post-move cleanup is left.
     AfterResultPile,
+    /// Auto-plays only: inside the play's `AfterCardPlayed`, after a Lost Lute
+    /// auto-play surfaced a select (`fool::walk_suspended`). On resume the
+    /// parked power walk of the play with this sequence number runs, then the
+    /// relics, cards, other creatures, enchantment markers and
+    /// `AfterCardPlayedLate`, then the replays and the result-pile move.
+    AfterPlayedWalk(u32),
 }
 
 /// The cost a replay iteration's power `BeforeCardPlayed` listeners read. C#
@@ -9390,9 +9390,7 @@ fn play_card_resolved(state: &mut CombatState, hand_index: u8, target: Option<u8
         feral_returns_to_hand: false,
         echo_form_amount_at_play_start: 0,
         first_in_series_before: 0,
-        rebound_amount_at_play_start: 0,
-        nostalgia_amount_at_play_start: 0,
-        attacks_skills_at_play_start: 0,
+        draw_top_claimed: false,
         imitation_clone: None,
         card_target: None,
         resume_at: TailResume::Start,
@@ -9532,20 +9530,6 @@ fn play_card_resolved(state: &mut CombatState, hand_index: u8, target: Option<u8
     // Read through the max (GH #368.1) — the plain field alone reads 0 on any
     // state rebuilt from a wire, which made EchoForm echo every card.
     let first_in_series_before = echo_form_first_in_series_this_turn(state);
-    // GH #637: same play-start read, for the same reason. `ReboundPower` is
-    // granted by the Rebound CARD, so reading the stack after `OnPlay` would
-    // let the card redirect itself to draw-top and spend the stack it just
-    // created. C# resolves the pile before `OnPlay`, so the Rebound card goes
-    // to Discard and the stack survives for the NEXT card.
-    let rebound_amount_at_play_start = state.player_power_amount(crate::PowerKind::Rebound).max(0);
-    let nostalgia_amount_at_play_start = state.player_power_amount(crate::PowerKind::Nostalgia);
-    // NostalgiaPower's count, read at the same play-start point: the replay
-    // loops below tally every iteration, which C# never counts toward this
-    // card's own result pile.
-    let attacks_skills_at_play_start = i64::from(
-        state.player.cards_played_this_turn[cards::CardType::Attack.index()]
-            .saturating_add(state.player.cards_played_this_turn[cards::CardType::Skill.index()]),
-    );
     state.player.cards_first_in_series_this_turn = state
         .player
         .cards_first_in_series_this_turn
@@ -9828,6 +9812,14 @@ fn play_card_resolved(state: &mut CombatState, hand_index: u8, target: Option<u8
         state.game_version >= crate::GameVersion::V0_111_0 && card.combat_var(VarKey::IsDupe) != 0,
     );
 
+    let draw_top_claimed = claim_draw_top(
+        state,
+        card_uid,
+        feral_returns_to_hand,
+        corruption_active_pre_dispatch && card.card_type == cards::CardType::Skill,
+        false,
+    );
+
     // Bead `sts2-rs-ph5mx`: snapshot the powered-hit counter before the card's
     // effect runs so the Vigor/Gigantification consume (which fires in
     // `after_card_played`) can gate on whether a powered attack ACTUALLY
@@ -9896,9 +9888,7 @@ fn play_card_resolved(state: &mut CombatState, hand_index: u8, target: Option<u8
     fin.feral_returns_to_hand = feral_returns_to_hand;
     fin.echo_form_amount_at_play_start = echo_form_amount_at_play_start;
     fin.first_in_series_before = first_in_series_before;
-    fin.rebound_amount_at_play_start = rebound_amount_at_play_start;
-    fin.nostalgia_amount_at_play_start = nostalgia_amount_at_play_start;
-    fin.attacks_skills_at_play_start = attacks_skills_at_play_start;
+    fin.draw_top_claimed = draw_top_claimed;
     fin.imitation_clone = imitation_clone;
     fin.card_target = state.coop.card_target;
 
@@ -9991,6 +9981,67 @@ pub fn card_is_hexed(card: &crate::cards::Card) -> bool {
 /// why the two cannot be collapsed into one call.
 fn rebound_redirects_to_draw_top(stacks_at_play_start: i32) -> bool {
     stacks_at_play_start > 0
+}
+
+/// Decide and spend the modifier before nested auto-plays can see the same stack.
+fn claim_draw_top(
+    state: &mut CombatState,
+    uid: crate::CardUid,
+    feral: bool,
+    exhaust: bool,
+    auto: bool,
+) -> bool {
+    let rebound = state.player_power_amount(crate::PowerKind::Rebound);
+    let nostalgia = state.player_power_amount(crate::PowerKind::Nostalgia);
+    if rebound <= 0 && nostalgia <= 0 {
+        return false;
+    }
+    let c = &state.cards[uid.0.get() as usize - 1];
+    if feral
+        || exhaust
+        || c.card_type == cards::CardType::Power
+        || c.combat_var(VarKey::IsDupe) != 0
+        || crate::card_effects::card_exhausts_inst(c)
+        || c.card_id == cards::CardId::ShiningStrike
+        || discard_result_goes_to_hand(c)
+        || state.coop.result_player.iter().any(|(u, _)| *u == uid)
+    {
+        return false;
+    }
+    let attack_or_skill = |card: &cards::Card| {
+        matches!(
+            card.card_type,
+            cards::CardType::Attack | cards::CardType::Skill
+        )
+    };
+    let mut started = 1
+        + i64::from(state.player.cards_played_this_turn[cards::CardType::Attack.index()])
+        + i64::from(state.player.cards_played_this_turn[cards::CardType::Skill.index()]);
+    if auto && nostalgia > 0 {
+        // Batch siblings on Play have not started their own play yet.
+        started += state
+            .player
+            .play
+            .iter()
+            .filter(|&&other| {
+                other != uid
+                    && state
+                        .cards
+                        .get(other.0.get() as usize - 1)
+                        .is_some_and(|card| {
+                            attack_or_skill(card)
+                                && card.combat_var(VarKey::PendingBatchAutoPlay) == 0
+                        })
+            })
+            .count() as i64;
+    }
+    if let Some(which) =
+        resolve_draw_top_redirect(state, attack_or_skill(c), started, rebound, nostalgia)
+    {
+        fire_draw_top_redirect(state, which);
+        return true;
+    }
+    false
 }
 
 /// Which power sends this play's Discard-bound result to the TOP of the draw
@@ -10883,8 +10934,8 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
                 i + 1
             };
         }
-        TailResume::AfterPlayedDraw(_) => {
-            unreachable!("only an auto-play tail parks after its AfterCardPlayed draw")
+        TailResume::AfterPlayedDraw(_) | TailResume::AfterPlayedWalk(_) => {
+            unreachable!("only an auto-play tail parks after its AfterCardPlayed draw or walk")
         }
         TailResume::AfterResultPile => {
             unreachable!("only an auto-play's tail parks after its result-pile move")
@@ -11295,19 +11346,6 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
         // Read the stack off the mirror+legacy union (`player_power_amount`).
         // Corruption's Skill→Exhaust redirect (first branch) takes
         // precedence, matching C#'s `pileType != Discard` early-out.
-        let is_attack_or_skill = matches!(
-            card.card_type,
-            cards::CardType::Attack | cards::CardType::Skill
-        );
-        // C# `ShiningStrike.OnPlay` (ShiningStrike.cs): a non-exhausting copy
-        // returns to the TOP of the draw pile (`CardPileCmd.Add(this,
-        // PileType.Draw, Top)`). Deferred from the card handler to this
-        // single move-out-of-Play step so the card stays on the Play pile
-        // across replays (OneTwoPunch / EchoForm) — `current_damage` reads
-        // `play.last()` on every replay dispatch, and an inline reinsert
-        // emptied the Play pile mid-resolve and crashed the next replay.
-        // EXHAUST copies take the first branch above (Play→Exhaust) and never
-        // reach here, matching C#'s `!Keywords.Contains(Exhaust)` guard.
         let is_shining_strike = card.card_id == cards::CardId::ShiningStrike;
         // C# `ParticleWall.GetResultPileTypeForCardPlay` (ParticleWall.cs:31-39):
         // a Discard-bound result routes to Hand instead. Deferred from the
@@ -11335,18 +11373,7 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
             // (overflow -> Discard at HAND_LIMIT), the accepted position from
             // bead `sts2-rs-653b`.
             state.move_card_to_hand(card_uid);
-        } else if let Some(which) = resolve_draw_top_redirect(
-            state,
-            is_attack_or_skill,
-            fin.attacks_skills_at_play_start.saturating_add(1),
-            fin.rebound_amount_at_play_start,
-            fin.nostalgia_amount_at_play_start,
-        ) {
-            // Nostalgia or Rebound sends a Discard-bound result to draw-top,
-            // whichever the owner picked up first (GH #650), and only that one
-            // gets its after-hook — `NostalgiaPower.cs:56`'s flash, or
-            // Rebound's flash-and-decrement.
-            fire_draw_top_redirect(state, which);
+        } else if fin.draw_top_claimed {
             if let Some(pos) = state.player.play.iter().position(|&u| u == card_uid) {
                 state.player.play.remove(pos);
                 state.player.draw.insert(0, card_uid);
@@ -12776,25 +12803,6 @@ fn resolve_auto_played_card_inner(
             c.set_combat_var(crate::cards::VarKey::PendingBatchAutoPlay, 0);
         }
     }
-    // GH #637: Rebound stacks BEFORE this auto-play's `OnPlay`, for the result
-    // pile decided in `finish_auto_played_card` below. C# resolves the pile at
-    // the top of `OnPlayWrapper` for auto-plays too (`IsAutoPlay = true` goes
-    // through the same wrapper), so an auto-played Rebound card must NOT
-    // redirect itself — Stampede auto-playing Rebound off the draw top is a
-    // reachable path for exactly that.
-    let rebound_at_auto_play_start = state.player_power_amount(crate::PowerKind::Rebound).max(0);
-    // NostalgiaPower's stacks at the same point: an auto-play whose own
-    // `OnPlay` creates or stacks Nostalgia must not redirect itself.
-    let nostalgia_at_auto_play_start = state.player_power_amount(crate::PowerKind::Nostalgia);
-    // Same play-start read for NostalgiaPower: C# counts the Attack/Skill
-    // plays STARTED before this one when it resolves the result pile
-    // (CardModel.cs:1891, ahead of the replay loop), so this card's own
-    // Replay / OneTwoPunch iterations — and any play nested inside its
-    // `OnPlay` — must not count (Ironclad fuzz seed 5917).
-    let attacks_skills_at_auto_play_start = i64::from(
-        state.player.cards_played_this_turn[cards::CardType::Attack.index()]
-            .saturating_add(state.player.cards_played_this_turn[cards::CardType::Skill.index()]),
-    );
     // The on-play handlers read the card being played via `play.last()`
     // (`card_effects::current_card_{block,damage,upgraded,energy_spent}` and
     // the per-card equivalents). `auto_play_n_from_draw_top` pre-collects ALL
@@ -13151,6 +13159,15 @@ fn resolve_auto_played_card_inner(
             && state.cards[top_idx].combat_var(VarKey::IsDupe) != 0,
     );
 
+    let draw_top_claimed = claim_draw_top(
+        state,
+        top_uid,
+        auto_feral_returns_to_hand,
+        force_exhaust
+            || (corruption_active_pre_dispatch && top_card_type == cards::CardType::Skill),
+        true,
+    );
+
     // Bead `sts2-rs-afterimage-nested`: C# `AfterimagePower` (and Strangle /
     // SerpentForm / Oblivion / Storm / Subroutine / Monologue) key their
     // before-play snapshot per CardModel (`amountsForPlayedCards[card]`), so a
@@ -13329,9 +13346,7 @@ fn resolve_auto_played_card_inner(
             auto_card_is_ethereal,
             extra_plays: auto_extra_plays,
             saved_play_snapshots,
-            rebound_at_auto_play_start,
-            nostalgia_at_auto_play_start,
-            attacks_skills_at_auto_play_start,
+            draw_top_claimed,
             imitation_clone,
             card_target: state.coop.card_target,
             resume_at: TailResume::Start,
@@ -13353,9 +13368,7 @@ fn resolve_auto_played_card_inner(
         auto_card_is_ethereal,
         extra_plays: auto_extra_plays,
         saved_play_snapshots,
-        rebound_at_auto_play_start,
-        nostalgia_at_auto_play_start,
-        attacks_skills_at_auto_play_start,
+        draw_top_claimed,
         imitation_clone,
         card_target: state.coop.card_target,
         resume_at: TailResume::Start,
@@ -13398,17 +13411,7 @@ pub struct AutoPlayFinish {
     pub(crate) extra_plays: i32,
     pub(crate) saved_play_snapshots:
         smallvec::SmallVec<[(std::num::NonZeroU32, crate::PowerKind, i32, bool); 8]>,
-    /// Rebound stacks captured at auto-play start, before the card's `OnPlay`
-    /// (GH #637) — the auto-play twin of `CardPlayFinish::
-    /// rebound_amount_at_play_start`. See `rebound_redirects_to_draw_top`.
-    pub(crate) rebound_at_auto_play_start: i32,
-    /// NostalgiaPower stacks captured at auto-play start — the twin of
-    /// `CardPlayFinish::nostalgia_amount_at_play_start`.
-    pub(crate) nostalgia_at_auto_play_start: i32,
-    /// Attack/Skill plays tallied this turn when the auto-play started, before
-    /// its `OnPlay` and replays — the NostalgiaPower count C# reads at the top
-    /// of `OnPlayWrapper` (CardModel.cs:1891).
-    pub(crate) attacks_skills_at_auto_play_start: i64,
+    pub(crate) draw_top_claimed: bool,
     /// Co-op: the Imitation Learning clone of this Power card, taken at its
     /// first `BeforeCardPlayed` (GH #992) — the twin of
     /// `CardPlayFinish::imitation_clone`.
@@ -13445,9 +13448,7 @@ impl Clone for AutoPlayFinish {
             auto_card_is_ethereal: self.auto_card_is_ethereal,
             extra_plays: self.extra_plays,
             saved_play_snapshots: self.saved_play_snapshots.clone(),
-            rebound_at_auto_play_start: self.rebound_at_auto_play_start,
-            nostalgia_at_auto_play_start: self.nostalgia_at_auto_play_start,
-            attacks_skills_at_auto_play_start: self.attacks_skills_at_auto_play_start,
+            draw_top_claimed: self.draw_top_claimed,
             imitation_clone: self.imitation_clone.clone(),
             card_target: self.card_target,
             resume_at: self.resume_at,
@@ -13468,9 +13469,7 @@ impl PartialEq for AutoPlayFinish {
             && self.auto_card_is_ethereal == other.auto_card_is_ethereal
             && self.extra_plays == other.extra_plays
             && self.saved_play_snapshots == other.saved_play_snapshots
-            && self.rebound_at_auto_play_start == other.rebound_at_auto_play_start
-            && self.nostalgia_at_auto_play_start == other.nostalgia_at_auto_play_start
-            && self.attacks_skills_at_auto_play_start == other.attacks_skills_at_auto_play_start
+            && self.draw_top_claimed == other.draw_top_claimed
             && self.imitation_clone == other.imitation_clone
             && self.card_target == other.card_target
             && self.resume_at == other.resume_at
@@ -13637,9 +13636,7 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
         auto_card_is_ethereal,
         extra_plays,
         saved_play_snapshots,
-        rebound_at_auto_play_start,
-        nostalgia_at_auto_play_start,
-        attacks_skills_at_auto_play_start,
+        draw_top_claimed,
         imitation_clone,
         card_target,
         resume_at,
@@ -13698,9 +13695,7 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
                 auto_card_is_ethereal,
                 extra_plays,
                 saved_play_snapshots,
-                rebound_at_auto_play_start,
-                nostalgia_at_auto_play_start,
-                attacks_skills_at_auto_play_start,
+                draw_top_claimed,
                 imitation_clone: None,
                 card_target,
                 resume_at: $resume,
@@ -13799,10 +13794,12 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
             // a listener creates backfills this play from the tally (GH #1054).
             auto_play_tally_finished(state, top_card_type, top_idx);
             let draw_was_parked = state.pending_draw_resume.is_some();
-            dispatch_after_card_played_buses(state, &played_ctx, &hook_played_ctx);
+            let walk_seq = crate::fool::fool(state).map_or(0, |f| f.last_finished_seq);
+            let tail_deferred =
+                dispatch_after_card_played_buses(state, &played_ctx, &hook_played_ctx);
             // The enchantment first-play markers (Sown / Swift / Glam / Vigorous) and
             // Goopy's growth, as after a hand play.
-            if !skip_dispatch {
+            if !skip_dispatch && !tail_deferred {
                 crate::enchantment_hooks::dispatch_after_card_played(state, top_uid);
             }
 
@@ -13815,7 +13812,23 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
             // Co-op: Imitation Learning plays its clone of an auto-played Power card
             // here too, after the first play (GH #992; see `finish_card_play`).
             crate::coop::imitation_learning_copies(state, imitation_clone);
+            if tail_deferred {
+                // C# awaits the Lost Lute auto-play inside `AfterCardPlayed`:
+                // the rest of this play, its result-pile move included, waits
+                // for the select.
+                park_auto_tail!(TailResume::AfterPlayedWalk(walk_seq));
+            }
             crate::card_effects::fire_late_effects(state, &hook_played_ctx);
+            if after_played_draw_suspended(state, draw_was_parked) {
+                park_auto_tail!(TailResume::AfterPlayedDraw(0));
+            }
+        }
+        TailResume::AfterPlayedWalk(seq) => {
+            if crate::fool::run_deferred_walk_of(state, seq) {
+                park_auto_tail!(TailResume::AfterPlayedWalk(seq));
+            }
+            let draw_was_parked = state.pending_draw_resume.is_some();
+            run_deferred_after_played_tail(state, &played_ctx, &hook_played_ctx, skip_dispatch);
             if after_played_draw_suspended(state, draw_was_parked) {
                 park_auto_tail!(TailResume::AfterPlayedDraw(0));
             }
@@ -13952,9 +13965,7 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
                     auto_card_is_ethereal,
                     extra_plays,
                     saved_play_snapshots,
-                    rebound_at_auto_play_start,
-                    nostalgia_at_auto_play_start,
-                    attacks_skills_at_auto_play_start,
+                    draw_top_claimed,
                     imitation_clone: None,
                     card_target,
                     resume_at: TailResume::AfterReplayOnPlay(i),
@@ -14124,107 +14135,20 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
             // overflows to Discard at the hand limit (Regent loadout v0.107.1
             // 1012, v0.111.0 1020).
             state.move_card_to_hand(top_uid);
-        } else {
-            // Natural routing: discard — UNLESS NostalgiaPower redirects the
-            // owner's first `Amount` Attacks/Skills played this turn to the TOP
-            // of the draw pile. C# `NostalgiaPower.ModifyCardPlayResultPileType
-            // AndPosition` fires for EVERY play whose natural result pile is
-            // Discard, including auto-plays (`OnPlayWrapper` runs with
-            // `IsAutoPlay = true` through the same result-pile modifiers). The
-            // hand-play path applies this at the `play_card` routing block
-            // (~4419) and `flush_played_cards_after_choice` (~4573); the
-            // auto-play resolver dropped it, so a STAMPEDE-auto-played Attack
-            // under Nostalgia went to Discard here while C# sent it to draw-top
-            // — at the next turn-start AggressionPower then saw one EXTRA Attack
-            // in discard (4-vs-3 `combat_card_selection` shuffle) and the
-            // redirected card never re-entered the draw, cascading the whole
-            // turn's draw/hand (PILE_COUNT|end_turn cluster a4096, rep seed
-            // 1393: STAMPEDE auto-plays ASHEN_STRIKE → C# draw-top → re-drawn
-            // turn 5; RS discard). Bead `sts2-rs-1sew4`. The Corruption
-            // (Skill→Exhaust) branch above already took precedence, mirroring
-            // C#'s `pileType != Discard` early-out. The guard counts the
-            // current play inclusively, exactly like the hand-play path.
-            let is_attack_or_skill = matches!(
-                top_card_type,
-                cards::CardType::Attack | cards::CardType::Skill
-            );
-            // The plays STARTED before this one (play-start snapshot) plus
-            // this play itself — NOT the live tally, which also holds this
-            // card's own replays (a Replay-3 Ultimate Strike tallied 4 and
-            // lost its redirect, seed 5917).
-            let tallied_this_turn = attacks_skills_at_auto_play_start.saturating_add(1);
-            // C# `NostalgiaPower` reads `History.CardPlaysStarted` — every
-            // Attack/Skill play STARTED this turn — whereas Rust bumps
-            // `cards_played_this_turn` only when a play FINISHES (at ~5138 /
-            // the `play_card` after-played site). The two agree for a
-            // turn-end auto-play (StampedePower: no enclosing card play, Play
-            // holds only `top_uid`), but DIVERGE when this auto-play is nested
-            // inside another card's OnPlay — e.g. CATASTROPHE (a Skill) plays
-            // a card off the draw pile mid-OnPlay. C#'s `num` then already
-            // counts the enclosing Catastrophe (started, not finished), so for
-            // Nostalgia=1 `num >= Amount` ⇒ the nested play is NOT redirected;
-            // Rust hasn't tallied Catastrophe yet and would wrongly redirect.
-            // The enclosing started-but-unfinished plays are the OTHER
-            // Attack/Skill cards still on the Play pile — EXCEPT a two-phase
-            // batch auto-play (`auto_play_n_from_draw_top`, DistilledChaos /
-            // Cascade) PRE-LOADS the whole top-N onto Play in phase 1 and plays
-            // them in phase 2, so a not-yet-played batch sibling sits on Play
-            // but has NOT started (no C# `CardPlayStarted` recorded). Those
-            // siblings carry the `PendingBatchAutoPlay` marker (set in phase 1,
-            // cleared when a card's own play starts), so skip them here.
-            // Counting them over-stated C#'s started total and suppressed a
-            // Nostalgia redirect that should fire (Ironclad seed 5513: under
-            // Nostalgia=1 a DistilledChaos batch [Spite, Aggression, BeatDown]
-            // should route the first-played Spite to the DRAW top — Rust instead
-            // discarded it, exposing it to a BeatDown auto-played LATER in the
-            // same batch, which re-attacked it for +6 enemy damage and left it
-            // in discard). A genuine nested enclosing play (Catastrophe) never
-            // carries the marker, so it still counts. Bead `sts2-rs-1sew4`.
-            let enclosing_attacks_skills = state
-                .player
-                .play
-                .iter()
-                .filter(|&&u| u != top_uid)
-                .filter(|&&u| {
-                    let idx = u.0.get() as usize - 1;
-                    state.cards.get(idx).is_some_and(|c| {
-                        matches!(
-                            c.card_type,
-                            cards::CardType::Attack | cards::CardType::Skill
-                        ) && c.combat_var(crate::cards::VarKey::PendingBatchAutoPlay) == 0
-                    })
-                })
-                .count();
-            let started_this_turn =
-                tallied_this_turn.saturating_add(enclosing_attacks_skills as i64);
-            // Same fold as the hand-play routing block (GH #650). C#
-            // `OnPlayWrapper` runs the same result-pile modifiers with
-            // `IsAutoPlay = true` and neither power's arm reads `isAutoPlay`
-            // — bead `sts2-rs-1sew4` records the parity bug from this site
-            // missing the redirect entirely, which is the triplication this
-            // shared helper removes.
-            if let Some(which) = resolve_draw_top_redirect(
-                state,
-                is_attack_or_skill,
-                started_this_turn,
-                rebound_at_auto_play_start,
-                nostalgia_at_auto_play_start,
-            ) {
-                fire_draw_top_redirect(state, which);
-                if let Some(pos) = state.player.play.iter().position(|&u| u == top_uid) {
-                    state.player.play.remove(pos);
-                    state.player.draw.insert(0, top_uid);
-                    // Definite-position insert — pin it. Bead `sts2-rs-09x5n`.
-                    cards::pin_top(&mut state.player, top_uid);
-                }
-            } else {
-                let _ = cards::move_card(
-                    &mut state.player,
-                    top_uid,
-                    PileKind::Play,
-                    PileKind::Discard,
-                );
+        } else if draw_top_claimed {
+            if let Some(pos) = state.player.play.iter().position(|&u| u == top_uid) {
+                state.player.play.remove(pos);
+                state.player.draw.insert(0, top_uid);
+                // Definite-position insert — pin it. Bead `sts2-rs-09x5n`.
+                cards::pin_top(&mut state.player, top_uid);
             }
+        } else {
+            let _ = cards::move_card(
+                &mut state.player,
+                top_uid,
+                PileKind::Play,
+                PileKind::Discard,
+            );
         }
     }
     // Also on a resume at `AfterResultPile`: the tail parked right after the

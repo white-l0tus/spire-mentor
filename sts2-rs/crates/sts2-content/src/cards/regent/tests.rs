@@ -3049,6 +3049,38 @@ fn after_side_turn_start_fires_during_the_foregone_conclusion_pause() {
     );
 }
 
+/// `CombatState::defer_side_turn_start_on_pick` (the AlphaDefect host's
+/// order): its selector does not pause `StartTurn`, so DemonForm's
+/// `AfterSideTurnStart` waits for the Foregone Conclusion pick and the rest
+/// of setup, then fires once (lockstep seeds LS00177, LS00311).
+#[test]
+fn deferred_side_turn_start_waits_for_the_foregone_conclusion_pick() {
+    use sts2_core::{apply, Action, StepResult};
+    install_pool();
+    crate::cards::dispatch::install_default_registry();
+    let (mut state, _e) = fresh_state_with_enemy(200);
+    let _ = state.init_player_creature();
+    state.defer_side_turn_start_on_pick = true;
+    state.phase = sts2_core::CombatPhase::PlayerTurnStart;
+    state.round = 2;
+    apply_power_to_player(&mut state, PowerKind::ForegoneConclusion, 1);
+    apply_power_to_player(&mut state, PowerKind::DemonForm, 2);
+    let drawn: Vec<_> = (0..8)
+        .map(|_| push_play_card(&mut state, CardId::Venerate, 0, 0))
+        .collect();
+    state.player.play.clear();
+    state.player.draw.extend(drawn.iter().copied());
+    assert_eq!(
+        sts2_core::combat_loop::start_player_turn(&mut state),
+        StepResult::PendingChoice
+    );
+    assert_eq!(player_has_power(&state, PowerKind::Strength), None);
+    let mut sel: SmallVec<[u8; 4]> = SmallVec::new();
+    sel.push(0);
+    let _ = apply(&mut state, Action::ResolveChoice { selection: sel });
+    assert_eq!(player_has_power(&state, PowerKind::Strength), Some(2));
+}
+
 /// C# `CardSelectCmd.FromCombatPile` (v0.111.0 `CardSelectCmd.cs:~484-487`)
 /// returns `pile.Cards` in raw pile order when `num <= prefs.MinSelect`; the
 /// `orderby c.Rarity, c.Id` only runs in the Selector branches after it. So

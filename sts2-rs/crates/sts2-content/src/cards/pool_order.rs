@@ -45,6 +45,9 @@ pub fn generate_all_cards(pool: Pool, version: GameVersion) -> &'static [CardId]
         (Pool::Character(CharacterId::Regent), false) => g::REGENT_V0107,
         (Pool::Character(CharacterId::Regent), true) => g::REGENT_V0111,
         // The Fool exists only from v0.113.0 (`FoolCardPool.cs`).
+        (Pool::Character(CharacterId::Fool), _) if version >= GameVersion::V0_114_0 => {
+            &super::fool::FOOL_POOL_V0114
+        }
         (Pool::Character(CharacterId::Fool), _) => super::fool_pool::generate_all_cards(),
         (Pool::Colorless, false) => g::COLORLESS_V0107,
         (Pool::Colorless, true) if version >= GameVersion::V0_113_0 => &COLORLESS_V0113,
@@ -70,7 +73,7 @@ static COLORLESS_V0113: std::sync::LazyLock<Vec<CardId>> = std::sync::LazyLock::
 /// event cards DingyDagger, GodByrd, MightyShield, MightyWeapon (Event) and
 /// Dread's token Amnesia (Token). The Token pool's tarot cards have no
 /// `CardId` yet.
-const V0113_COLORLESS_POOL_ADDITIONS: [CardId; 6] = [
+const V0113_COLORLESS_POOL_ADDITIONS: [CardId; 30] = [
     CardId::MyShinies,
     CardId::DingyDagger,
     CardId::GodByrd,
@@ -78,6 +81,32 @@ const V0113_COLORLESS_POOL_ADDITIONS: [CardId; 6] = [
     CardId::MightyWeapon,
     // Dread's token (`TokenCardPool.cs:22`, GH #1346).
     CardId::Amnesia,
+    // The Fool's tarot tokens (`TokenCardPool.cs`, v0.113.1): colorless, so
+    // Heirloom Hammer can copy one (lockstep seed LS01541, The Moon).
+    CardId::Death,
+    CardId::Joy,
+    CardId::Judgement,
+    CardId::Justice,
+    CardId::StrengthCard,
+    CardId::Temperance,
+    CardId::TheChariot,
+    CardId::TheDevil,
+    CardId::TheFool,
+    CardId::TheLovers,
+    CardId::TheEmperor,
+    CardId::TheEmpress,
+    CardId::TheHangedMan,
+    CardId::TheHermit,
+    CardId::TheHierophant,
+    CardId::TheHighPriestess,
+    CardId::TheMagician,
+    CardId::TheMoon,
+    CardId::TheShot,
+    CardId::TheStar,
+    CardId::TheSun,
+    CardId::TheTower,
+    CardId::TheWorld,
+    CardId::WheelOfFortune,
 ];
 
 /// Whether `id` is in a C# card pool whose `IsColorless` is true: the
@@ -211,6 +240,25 @@ mod tests {
     /// The single-player derivation IS the hand-validated pool, card for
     /// card and in order, for every character and build — so the co-op one,
     /// the same derivation with the multiplayer-only cards kept, is C#'s.
+    /// The Fool's tarot tokens sit in v0.113.1's `TokenCardPool`, a
+    /// colorless pool: Heirloom Hammer's `VisualCardPool.IsColorless` filter
+    /// takes them (lockstep seed LS01541: C# copied The Moon, Rust did not).
+    #[test]
+    fn fool_tarot_tokens_are_colorless() {
+        for id in [
+            CardId::TheMoon,
+            CardId::TheSun,
+            CardId::StrengthCard,
+            CardId::Death,
+        ] {
+            assert!(in_colorless_pool(id), "{id:?}");
+            assert!(
+                crate::cards::colorless::is_visual_pool_colorless(id),
+                "{id:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_single_player_derivation_is_the_validated_pool() {
         use crate::cards::colorless::helpers::combat_generatable_pool_in;

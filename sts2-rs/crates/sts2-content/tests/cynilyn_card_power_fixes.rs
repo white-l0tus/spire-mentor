@@ -1415,3 +1415,49 @@ fn scourge_reads_its_upgrade_after_the_doom() {
         assert_eq!(state.player.hand.len(), 2, "{v:?}: drew the upgraded 2");
     }
 }
+
+/// C# `CalamityPower` keys `amountsForPlayedCards` by card, so an attack
+/// played inside another attack's play (Arrow Stab auto-playing a Shoot card)
+/// conjures once for each when both finish. A single armed flag conjured once
+/// (lockstep seed LS00360, v0.113.1: an Epic Retrieval missing in Rust).
+#[test]
+fn calamity_conjures_for_each_nested_attack_play() {
+    for v in BOTH {
+        let mut state = fresh(v, CharacterId::Ironclad);
+        let _ = add_enemy(&mut state, 2, 500);
+        let p = state.player.creature_uid.expect("player");
+        sts2_core::card_effects::apply_power_to_creature(&mut state, p, PowerKind::Calamity, 1);
+        let outer = push_hand(&mut state, CardId::StrikeIronclad, false);
+        let inner = push_hand(&mut state, CardId::StrikeIronclad, false);
+        let (outer, inner) = (
+            state.player.hand[outer as usize],
+            state.player.hand[inner as usize],
+        );
+        let ctx = |uid| sts2_core::hooks::CardCtx {
+            card_id: Some(CardId::StrikeIronclad),
+            card_uid: Some(uid),
+            card_tags: sts2_core::cards::CardTags::NONE,
+            card_type: Some(sts2_core::cards::CardType::Attack),
+        };
+        let hand0 = state.player.hand.len();
+        sts2_core::hooks::dispatch_before_card_played_powers_for_card(
+            &mut state,
+            1,
+            false,
+            Some(outer),
+        );
+        sts2_core::hooks::dispatch_before_card_played_powers_for_card(
+            &mut state,
+            1,
+            false,
+            Some(inner),
+        );
+        sts2_core::hooks::dispatch_after_card_played(&mut state, &ctx(inner));
+        sts2_core::hooks::dispatch_after_card_played(&mut state, &ctx(outer));
+        assert_eq!(
+            state.player.hand.len() - hand0,
+            2,
+            "{v:?}: one conjured attack per play"
+        );
+    }
+}

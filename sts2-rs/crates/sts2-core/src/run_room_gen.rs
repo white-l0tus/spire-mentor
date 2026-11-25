@@ -511,6 +511,28 @@ fn acts_for(act1: ActVariant) -> [&'static ActGenData; 3] {
     [first, &ACT2_DATA, &ACT3_DATA]
 }
 
+/// Public encounter pools in game order, with their exclusion tags.
+pub fn public_encounter_pool(
+    act1: ActVariant,
+    act_index: usize,
+    version: crate::GameVersion,
+) -> impl Iterator<Item = (&'static str, usize, &'static [u8])> {
+    acts_for(act1)
+        .get(act_index)
+        .copied()
+        .into_iter()
+        .flat_map(|a| a.encounters.iter())
+        .filter_map(move |e| {
+            let group = match e.room {
+                RoomKind::Monster if e.weak => 0,
+                RoomKind::Monster => 1,
+                RoomKind::Elite => 2,
+                RoomKind::Boss => return None,
+            };
+            Some((e.id, group, tags_for(e, version)))
+        })
+}
+
 /// Every boss-encounter id that map generation can roll, across every act
 /// model the game ships — **both** Act-1 variants included — sorted and
 /// deduplicated.
