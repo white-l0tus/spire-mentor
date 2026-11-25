@@ -42,3 +42,7 @@ length.
 - Windows: see [BUILDING-WINDOWS.md](BUILDING-WINDOWS.md). The root justfile's
   recipes run under PowerShell; the subproject justfiles need Git Bash.
 - Conventional commits: `feat(core): …`, `fix(workbench): …`.
+
+## Simulator parity fixes
+
+For each C# / Rust mismatch patch, update [the parity ledger](docs/fool-parity-fixes.md) in the same change. Record the seed, first differing decision, both observed values or actions, fix target, reproducible input and post-fix check. Retain earlier measurements and identify any later divergence separately.
