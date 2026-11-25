@@ -412,6 +412,23 @@ Remaining:
 - Test Subject 18 (LS02577 step 700).
 - Retain Hand power order (LS02643 step 664).
 
+### Third loop (2026-11-25 22:48–, ten hours)
+
+Eight seed sets: the six above plus fresh `LS02692`–`LS02715` (`c7`) and `LS02716`–`LS02739` (`c8`). The engine fixes are committed one per fix on branch `fool-parity-v0114`. Adapter fixes are committed in the adapter's own repository (`fool-cloud/alphadefect-rv1/rust-adapter`).
+
+Game-state fixes (engine). Both first showed up as state diffs on the fresh set `c7`:
+
+- **Shop card removal closes Maw Bank** (LS02713 step 122, gold: C# 126, Rust 138). C# `MerchantCardRemovalEntry` is a `MerchantEntry`, so a successful removal runs `Hook.AfterItemPurchased(goldSpent)` (`MerchantEntry.cs:116`), and Maw Bank stops paying 12 gold per room. `shop::purchase_card_removal` did not dispatch the purchase hook. Test: `listener_maw_bank_latches_on_shop_card_removal`.
+- **Wah Cho Ki attacks before gaining block on v0.114.0** (LS02700 step 518, player block: C# 22, Rust 20). v0.114.0 `WahChoKi.cs:45-48` moved the attack ahead of `GainBlock`; v0.113.x gains block first. Here the attack killed Magi Knight, Dampen's `AfterRemoved` re-upgraded the card, and C# gained the upgraded 10 + 1. Test: `v0114_fool.rs` `wah_cho_ki_attacks_before_block_on_v0114`, which pins the order against Thorns on both builds.
+
+Observation fixes (adapter):
+
+- **Explosive Arrows** (LS02643 step 625, candidate 6: C# 8 more per target). C# `Fool.cs` FoolPreview adds the power's Unpowered damage to every hittable enemy for each shot a targeted Shoot card fires (`shots = min(plays, available arrows)`). The target is skipped once that round killed it. Kills on other enemies leave candidate 10. As with Violent Chord, the recompute drops Serpent Form.
+- **Auto-plays from the draw pile** (LS02683 step 408: Lost Lute auto-playing Wah Hammer; LS02585 steps 750/841). Three differences from C#:
+  - Damage uses the printed value. A draw-pile card's preview does not run global hooks (`CardModel.UpdateDynamicVarPreview`), so Wah Hammer counts 9, not 18 with its Impaled ×2.
+  - Hits stop counting once the target is dead (C# `if (!Dead(f)) Add`). The target's death check includes the card's own damage and Intangible's 1-per-hit cap.
+  - Auto-play block includes `BlockGains` (Cho Limbs twice; Cho Firm twice with arrows).
+
 ## Reproduce
 
 **Historical C# boss replay (B01–B14).** Set P to `parity-1000`, `parity-1000-holdout` or `parity-1000-holdout-2` according to the seed lookup. Use the parity-instrumented C# headless DLL and the same game installation used to generate the combat specs. The host patch scripts are alongside `active.py`. On the configured benchmark pod the .NET executable lives at `/workspace/alphadefect/dotnet/dotnet`. The driver compares each normalized frame digest, applies its recorded action and reports the first divergence or terminal. The original pre-fix values remain in the panel files.
