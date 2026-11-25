@@ -449,3 +449,43 @@ fn wah_cho_ki_attacks_before_block_on_v0114() {
         );
     }
 }
+
+/// v0.114.0 `CreatureCmd.Damage` dry-runs the hit's block absorption before
+/// `BeforeDamageReceived` (CreatureCmd.cs:312-335): Thorns kills the 3-HP
+/// attacker, its Impaled arrow comes back, Twine gives 4 block — and the hit
+/// still lands against the 5 block it saw first (6 − 5 = 1 HP lost). v0.113.x
+/// ran the hook first, so the Twine block soaked the hit. Lockstep LS03206
+/// step 181 (C# 58 HP, Rust 59).
+#[test]
+fn twine_block_from_a_thorns_kill_does_not_soak_the_hit_on_v0114() {
+    for (version, hp_lost) in [(V113, 0), (V114, 1)] {
+        let mut s = fresh(version);
+        let foe = s.enemy_uids[0];
+        play(&mut s, CardId::FoolishShot, false, Some(0));
+        assert_eq!(fool::arrows_in(&s, foe), 1, "{version:?}: arrow stuck");
+        s.creatures[0].current_hp = 3;
+        add_player_power(&mut s, 60, PowerKind::Thorns, 3);
+        s.relics.push(sts2_core::Relic {
+            id: NonZeroU32::new(101).expect("nz"),
+            kind: sts2_core::RelicKind::Twine,
+            counter: 0,
+            is_wax: false,
+            is_melted: false,
+        });
+        s.player.block = 5;
+        s.sync_creature_block_from_player();
+        let before = s.player.current_hp;
+        let _ = sts2_core::combat_loop::apply_damage_to_player(
+            &mut s,
+            sts2_core::hooks::CreatureRef::Enemy(foe),
+            6,
+            sts2_core::hooks::ValueProps::MOVE,
+            None,
+        );
+        assert_eq!(
+            s.creatures[0].current_hp, 0,
+            "{version:?}: thorns killed it"
+        );
+        assert_eq!(before - s.player.current_hp, hp_lost, "{version:?}");
+    }
+}

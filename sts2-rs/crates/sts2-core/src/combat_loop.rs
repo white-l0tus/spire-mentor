@@ -7031,6 +7031,17 @@ pub fn apply_damage_to_player(
         );
     }
 
+    // v0.114.0 `CreatureCmd.Damage` (CreatureCmd.cs:312-335) dry-runs the
+    // whole result (`GetDamageResults`: pre-block redirect, block absorption)
+    // BEFORE `BeforeDamageReceived`, then applies it: block gained during the
+    // hook (Thorns kills the attacker, its Impaled arrows come back, Twine
+    // gives block) does not soak this hit. v0.113.x ran the hook first
+    // (CreatureCmd.cs:312-326). Lockstep LS03206 step 181.
+    let pre_absorbed = (state.game_version >= crate::GameVersion::V0_114_0
+        && !props.contains(ValueProps::UNBLOCKABLE)
+        && wuppy_redirect_target(state, props).is_none())
+    .then(|| final_damage.min(state.player.block).max(0));
+
     // Step 2: before_damage_received event hook. Bead 3to (P2-2b)
     // promoted the dispatcher to `(state: &mut CombatState, ...)` so
     // listeners can produce deferred-effect queue entries (Thorns:
@@ -7078,6 +7089,8 @@ pub fn apply_damage_to_player(
     let unblockable = props.contains(ValueProps::UNBLOCKABLE);
     let absorbed = if unblockable {
         0
+    } else if let Some(pre) = pre_absorbed {
+        pre.min(state.player.block).max(0)
     } else {
         damage_remaining.min(state.player.block).max(0)
     };
