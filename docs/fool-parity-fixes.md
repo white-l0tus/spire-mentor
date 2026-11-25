@@ -428,6 +428,7 @@ Observation fixes (adapter):
   - Damage uses the printed value. A draw-pile card's preview does not run global hooks (`CardModel.UpdateDynamicVarPreview`), so Wah Hammer counts 9, not 18 with its Impaled ×2.
   - Hits stop counting once the target is dead (C# `if (!Dead(f)) Add`). The target's death check includes the card's own damage and Intangible's 1-per-hit cap.
   - Auto-play block includes `BlockGains` (Cho Limbs twice; Cho Firm twice with arrows).
+- **One hover record per canonical model** (LS02747 step 427, LS02781 step 444; first reported as item state diffs on the fresh sets `d9`/`d10`). C# `Observation.Ref` caches records by object, so two Future of Potions options offering the same potion share one hover record. The adapter now caches event-option hover records (relic, potion, static card) per frame.
 
 ## Reproduce
 
