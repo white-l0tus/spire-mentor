@@ -457,6 +457,9 @@ Observation fixes (adapter):
 - **Lava Lamp's took-damage flag** (LS02873 step 597, relic 6): `TookDamageThisCombat` (engine counter 1) shows in combat and on the screens after it, until the next room clears it.
 - **Brilliant Scarf and Crimson Mantle** (LS02823 steps 383/437/438). Brilliant Scarf shows `CardsPlayedThisTurn` (engine counter) in combat while below `Cards` (6 in v0.114.0; the catalog table still says 5) and is Active at 5. Crimson Mantle and Inferno power 4 is the `SelfDamage` var (engine counter).
 - **Toric Toughness with the previous frame's Stretch** (LS02825 step 298: C# 6.75, Rust 6). (5 + 1 Dexterity + 3 Stretch) × 0.75 and the upgraded base 7 both floor to 6. The adapter now keeps the previous combat frame's Stretch amount and tries the bases with it first.
+- **Hardened Shell caps candidate 7** (LS02599 step 70): a 3-HP Skulking Colony with 2 HP left on its shell this turn cannot die; the targeted kill check now caps the HP lost at `shell_left`.
+- **Recall, Wrest and Uproot pull every arrow** (LS02712 step 227): C# `ArrowsOut` returns all of the target's arrows for these cards, which pays Twine and Yah.
+- **End-turn knapsack with special constraints** (LS02712 step 227 and monster 18 on Queen, Aeonglass, Mecha Knight, Torch Head and Test Subject). Port of C# `KnapForFoe`/`KnapX`: a per-foe knapsack with at most one option per card over energy, arrows, Ki Verse stacks, first-shot Aim, card count and one Bound card. Arrows may be negative: Recall-type cards return the target's arrows, and an arrowless Shoot card is then valued at its printed damage. Used when Ki Verse, Aim/Quietus with a Shoot card, or a recall card is in play. Stars and free-play stacks (not Fool) are left out.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
