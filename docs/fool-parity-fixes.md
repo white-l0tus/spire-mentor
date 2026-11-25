@@ -463,6 +463,15 @@ Observation fixes (adapter):
 - **Mad Science preview by type and generic Weak skills** (LS02706 step 768; LS02611 step 318). The preview now returns no damage for non-Attack and no block for non-Skill Mad Science (C# `PreviewCore`), so The Fool's auto-play of an Attack Mad Science adds no block. Skills with a `WeakPower` var (Haze: all hittable enemies) lower enemy attacks in candidate 10, like the hand-listed Weak cards.
 - **Toy Box Disabled and Afterimage block** (LS02853 step 694, LS02788 step 849; LS02857 step 426). Toy Box becomes Disabled once `CombatsSeen` reaches 15 (`IsUsedUp`). Afterimage's Unpowered block per play (C# `SilentPreview`, applies to every character) now counts in candidate 8.
 - **Burning Sticks status; per-combat trackers keyed by floor** (LS02890 steps 476/497; LS02934 step 323, LS02630 step 318). Burning Sticks is Active in a combat room until it copies an exhausted Skill; relic 6 is its `WasUsedThisCombat`. Only the Aim present at combat start is Song Bow's: the Surrounded rule and the relic order now treat a card's later Aim as ordinary. The per-combat trackers (initial enemies, initial Aim) are keyed by total floor; the combat RNG seed is shared by every combat in a run, and a turn-count key went stale after a one-turn fight.
+- **Fresh-seed sweep LS02980–LS03171 (192 seeds, all terminal, no state diffs; 0.3–1.2%)**: fixes from its top signatures.
+  - Brilliant Scarf shows 0 outside combat.
+  - Art of War is Active only when neither the this-turn nor the last-turn attack bit is set (C# Status stays at the end of the player turn through the enemy turn and the death frame).
+  - Meat on the Bone is Active on a death frame.
+  - `STAT:STARS` 1/8/9: stars lost this turn, and stars gained and lost this combat, accumulated per floor from per-frame values (the engine keeps only gained-this-turn).
+  - Pale Blue Dot: display `max(0, 5 − plays finished)`, `alreadyActivatedThisTurn`, CardPlay var.
+  - Juggling 8 is attacks played this turn.
+  - Red glow for Osty cards (and Sacrifice) when Osty is missing, and for Enthralled.
+  - `CARDMOD:REPLAY` on card-reward pick options with Glam/Spiral.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
