@@ -4669,6 +4669,35 @@ mod tests {
         assert_eq!(rs.gold, before, "post-latch room enters are no-ops");
     }
 
+    /// A shop card removal is a paid `MerchantEntry` purchase in C#
+    /// (`MerchantEntry.cs:116` runs `AfterItemPurchased`), so it closes the
+    /// latch too (lockstep LS02713 step 122).
+    #[test]
+    fn listener_maw_bank_latches_on_shop_card_removal() {
+        use sts2_core::runstate::Room;
+        crate::relics::dispatch::ensure_installed();
+        let mut rs = RunState::new();
+        rs.relics.push(RelicId::MawBank);
+        rs.master_deck.push(sts2_core::cards::Card::pod_defaults());
+        rs.gold = 200;
+        let mut inv = sts2_core::shop::ShopInventory {
+            removal_cost: 75,
+            ..Default::default()
+        };
+        let out = sts2_core::shop::purchase_card_removal(&mut rs, &mut inv, 0);
+        assert!(matches!(
+            out,
+            sts2_core::shop::PurchaseCardRemovalResult::Removed { .. }
+        ));
+        assert_eq!(
+            rs.relic_counters.get(&RelicId::MawBank).copied(),
+            Some(MAW_BANK_PURCHASED)
+        );
+        let before = rs.gold;
+        rs.enter_room(Room::new(RoomType::Elite));
+        assert_eq!(rs.gold, before, "no payout after the removal");
+    }
+
     /// A `gold_spent == 0` event (LordsParasol auto-purchase, free
     /// pickups) does NOT latch the relic — matches Python's
     /// `if gold_spent > 0` gate.

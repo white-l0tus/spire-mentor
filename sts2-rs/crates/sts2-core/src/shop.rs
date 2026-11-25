@@ -819,6 +819,11 @@ pub fn purchase_card_removal(
         run_state.card_shop_removals_used,
         run_state.shop_ascension(),
     );
+    // `MerchantCardRemovalEntry` is a `MerchantEntry`: a successful removal
+    // runs `Hook.AfterItemPurchased(goldSpent)` like any purchase
+    // (`MerchantEntry.cs:116`), so it closes Maw Bank's latch (LS02713 step
+    // 122: Rust paid +12 gold on the next room after a shop removal).
+    let _ = crate::run_effects::dispatch_on_item_purchased(run_state, gold_spent);
     PurchaseCardRemovalResult::Removed { card, gold_spent }
 }
 
