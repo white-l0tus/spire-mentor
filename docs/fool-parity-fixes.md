@@ -452,6 +452,7 @@ Observation fixes (adapter):
   - `arrows_dislodged` is now an exact port of C# `ArrowsOut`: per play and per hit, the counter resets to 3 and each shot adds an arrow; Shoot cards only hit on plays that have arrows; on a kill every remaining arrow comes out. 0-damage hits still count (Wah Ki at −4 Strength; Twine pays). The first relaxation counted arrowless Shoot cards (LS02739 step 88, Repeat Shot) and was corrected in the same session.
   - Poison power 12–13: C# `PoisonNext`, the HP the next enemy-turn poison takes (min(amount, 1 + Accelerant) ticks, each through the damage hooks; Slippery makes each tick 1, Buffer absorbs one, Hardened Shell caps the total) and whether that kills.
   - Card 18 (Sly) uses the versioned `card_sly_in`; Haze lost Sly in v0.111.0.
+- **Upgraded options on choose-a-card screens** (LS02806 step 60, an interface stop on the fresh set `k11`: Brain Leech's Share Knowledge offered Tune+ under Frozen Egg; C# candidate `aux (1,)`, Rust `(0,)`). The engine already upgrades the slate (`offer_card_slate` → `TryModifyCardRewardOptionsLate`; test `brain_leech_share_knowledge_frozen_egg_upgrades_powers` pins it). The adapter's `ChooseCard` candidate ignored `card_reward_upgraded_flags`.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce

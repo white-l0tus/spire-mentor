@@ -563,6 +563,35 @@ mod tests {
         }
     }
 
+    /// ShareKnowledge's `CreateForReward` still runs
+    /// `TryModifyCardRewardOptionsLate`, and Frozen Egg checks only
+    /// `NoHookUpgrades` (`FrozenEgg.cs:16-27`), so offered Powers show
+    /// upgraded (lockstep LS02806 step 60: Tune+).
+    #[test]
+    fn brain_leech_share_knowledge_frozen_egg_upgrades_powers() {
+        let mut found = false;
+        for seed in 0..64i32 {
+            let mut rs = silver_crucible_rs(
+                sts2_core::CharacterId::Fool,
+                sts2_core::GameVersion::V0_114_0,
+            );
+            rs.relics.clear();
+            rs.relics.push(RelicId::FrozenEgg);
+            rs.rng = sts2_core::run_rng_set::RunRngSet::new(seed);
+            let _ = (BRAIN_LEECH.options[0].handler)(&mut rs);
+            let select = &rs.pending_card_selects[0];
+            for (i, id) in select.options.iter().enumerate() {
+                let is_power = crate::cards::spec_index::card_pod_from_id(*id, false)
+                    .is_some_and(|c| c.card_type == sts2_core::cards::CardType::Power);
+                if is_power {
+                    found = true;
+                    assert!(select.upgraded[i], "seed {seed}: {id:?} not upgraded");
+                }
+            }
+        }
+        assert!(found, "no Power offered in 64 seeds");
+    }
+
     /// Rip's colorless 3 is a real `CardReward` (`IsCardReward`,
     /// `BrainLeech.cs:57`, both builds), so SilverCrucible upgrades every
     /// upgradable option and spends a charge; the flags ride on the
