@@ -456,6 +456,7 @@ Observation fixes (adapter):
 - **Combats won counted per combat identity** (LS02869 step 411, header 12: C# 19, Rust 18, then every later frame; 1092 frames on `k14`). A fight that starts and ends within one step (no undecided combat frame) never set the adapter's live-combat flag. The adapter now counts a won combat once per identity (combat RNG seed and counter, round, enemies).
 - **Lava Lamp's took-damage flag** (LS02873 step 597, relic 6): `TookDamageThisCombat` (engine counter 1) shows in combat and on the screens after it, until the next room clears it.
 - **Brilliant Scarf and Crimson Mantle** (LS02823 steps 383/437/438). Brilliant Scarf shows `CardsPlayedThisTurn` (engine counter) in combat while below `Cards` (6 in v0.114.0; the catalog table still says 5) and is Active at 5. Crimson Mantle and Inferno power 4 is the `SelfDamage` var (engine counter).
+- **Toric Toughness with the previous frame's Stretch** (LS02825 step 298: C# 6.75, Rust 6). (5 + 1 Dexterity + 3 Stretch) × 0.75 and the upgraded base 7 both floor to 6. The adapter now keeps the previous combat frame's Stretch amount and tries the bases with it first.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
