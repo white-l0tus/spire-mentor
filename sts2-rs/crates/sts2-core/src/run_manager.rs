@@ -2229,6 +2229,27 @@ impl RunManager {
         }
     }
 
+    /// Drink potion `potion_slot` on the reward screen after the final boss
+    /// (the run is won, [`Phase::RunOver`]). The game keeps the potion popup
+    /// there (`NPotionPopup`: `CanUseOrRemovePotions` holds), so an
+    /// `AnyTime` potion such as Fruit Juice can still be drunk before the
+    /// Architect. Returns `false` (nothing changes) outside that screen or
+    /// for a potion that is not usable out of combat.
+    pub fn use_potion_after_victory(&mut self, potion_slot: usize) -> bool {
+        if self.phase != Phase::RunOver || !self.run_state.player_won {
+            return false;
+        }
+        let Some(&kind) = self.run_state.potions.get(potion_slot) else {
+            return false;
+        };
+        if !kind.is_usable_any_time() || kind == crate::potions::PotionKind::FoulPotion {
+            return false;
+        }
+        let kind = self.run_state.remove_potion_from_belt(potion_slot);
+        self.use_potion_out_of_combat(kind);
+        true
+    }
+
     /// A Foul Potion thrown at the Fake Merchant (GH #1607): C#
     /// `FakeMerchant.FoulPotionThrown` →
     /// `EnterCombatWithoutExitingEvent<FakeMerchantEventEncounter>(rewards,
@@ -8935,6 +8956,22 @@ mod tests {
             RelicId::LuckyFysh,
             map_gold_necro_stub as crate::run_effects::OnCardAddedToDeckRunFn,
         );
+    }
+
+    #[test]
+    fn fruit_juice_can_be_drunk_after_the_final_boss() {
+        use crate::potions::PotionKind;
+        let mut rm = RunManager::new(0, CharacterId::Ironclad);
+        rm.run_state.potions = vec![PotionKind::FoulPotion, PotionKind::FruitJuice];
+        let max_hp = rm.run_state.max_hp;
+        // Not on the victory screen yet.
+        assert!(!rm.use_potion_after_victory(1));
+        rm.set_phase(Phase::RunOver);
+        rm.run_state.player_won = true;
+        assert!(!rm.use_potion_after_victory(0), "Foul Potion has no target");
+        assert!(rm.use_potion_after_victory(1));
+        assert_eq!(rm.run_state.max_hp, max_hp + 5);
+        assert_eq!(rm.run_state.potions, vec![PotionKind::FoulPotion]);
     }
 
     #[test]
