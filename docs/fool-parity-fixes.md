@@ -433,6 +433,10 @@ Observation fixes (adapter):
 - **Relic rider damage feeds `hl`** (LS02576 step 461, candidates 10–11 on skills: C# 0/38, Rust 2–14/24–36). C# `RelicRiders` adds Letter Opener's 5 to each enemy's hp lost this step, and the end-of-turn sure hits (Parrying Shield here) then finish the 9-HP Louse Progenitor. The adapter now adds the rider damage to `hl` in `cand_loss` (`relic_rider_hits`).
 - **Relic additive damage with no living enemy** (LS02592 step 909, Strike 16: C# 9, Rust 6). With the only enemy reviving, C# `Hook.ModifyDamage(target: null)` still adds Strike Dummy's +3. The adapter's `card_damage` skipped relic additives when no living enemy was available as the context target. It now falls back to the first enemy slot.
 - **Replayed block without Stretch** (LS02610 step 551, Wah Cho and Cho Firm candidate 8 under Ki Verse: C# 16/19, Rust 14/17). C# `PbNoStretch` takes the floored block with and without Stretch and subtracts the difference (Wah Cho 10 − (10 − 2) = 2; Cho Ki keeps the full value). The adapter subtracted the raw Stretch amount, which drove the replay's block to 0 under Frail.
+- **Play count in the remaining candidate pieces** (LS02600 step 308, under Duplication). Three fixes:
+  - Vital Spark and Enrage enemy Strength now count once per play (C# `AfterCardPlayed` per play).
+  - `CardGains` energy and draw are multiplied by plays, as in C# (Double Energy is `left × (2^plays − 1)`).
+  - Replays drop Aim and Quietus (C# `PdNoAim`) in both the candidate's own damage (Twin Shot 40, not 52) and the end-turn knapsack (Infested Prism monster 18).
 
 ## Reproduce
 
