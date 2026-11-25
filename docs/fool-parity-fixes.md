@@ -472,6 +472,9 @@ Observation fixes (adapter):
   - Juggling 8 is attacks played this turn.
   - Red glow for Osty cards (and Sacrifice) when Osty is missing, and for Enthralled.
   - `CARDMOD:REPLAY` on card-reward pick options with Glam/Spiral.
+- **Arrow payouts after every rider; Dense Vegetation heal** (LS02739 step 289; LS02562 step 22). Epic Retrieval and Yah energy and Twine block are now computed last in the candidate, so a kill that only a rider (Violent Chord) lands still pulls every arrow (C# `Fool.cs` uses the final `tgtDead`). Dense Vegetation's `Heal` is the rest-site heal as a decimal: MaxHp × 0.3, plus 15 with Regal Pillow (`HealRestSiteOption.GetHealAmount`).
+
+Engine gates after the engine commits of this loop: nextest 10758 passed (21 skipped), doctests 6, fmt, clippy `-D warnings`.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
