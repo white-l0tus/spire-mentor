@@ -437,6 +437,7 @@ Observation fixes (adapter):
   - Vital Spark and Enrage enemy Strength now count once per play (C# `AfterCardPlayed` per play).
   - `CardGains` energy and draw are multiplied by plays, as in C# (Double Energy is `left × (2^plays − 1)`).
   - Replays drop Aim and Quietus (C# `PdNoAim`) in both the candidate's own damage (Twin Shot 40, not 52) and the end-turn knapsack (Infested Prism monster 18).
+- **Unpowered damage vars and zero hits** (LS02620 step 685). Capture Spirit, Cacophony and God Byrd carry `DamageVar(…, Unpowered)`, so Strength does not apply (Capture Spirit 3, not 4). `CalculatedHits` may be 0: Barrage with no orbs hits nothing, as in C# version 13.
 
 ## Reproduce
 
