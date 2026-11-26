@@ -915,6 +915,11 @@ pub struct RunManager {
     /// The Blitz ware whose cancelable deck pick is open: its index in
     /// [`Self::blitz_shop`] and which pick it queued.
     blitz_pick: Option<(usize, crate::blitz::DeckPick)>,
+    /// The floor of a finished The Future of Potions / Stone of All Time /
+    /// Ranwid the Elder. C# lifts their `CanUseOrRemovePotions = false` only
+    /// in `OnEventFinished`, after the `RewardsCmd.OfferCustom` the option
+    /// awaits, so the belt stays locked on the reward screen they open.
+    potion_lock_floor: Option<i32>,
     /// The open Blitz chest during [`Phase::Treasure`] of a Blitz run.
     blitz_chest: Option<crate::blitz::Chest>,
     /// The open reward screen of a
@@ -1348,6 +1353,7 @@ impl RunManager {
             shop_inventory: None,
             blitz_shop: None,
             blitz_pick: None,
+            potion_lock_floor: None,
             blitz_chest: None,
             reward_screen: None,
             outer_reward_screens: Vec::new(),
@@ -2173,13 +2179,21 @@ impl RunManager {
         {
             return false;
         }
-        !(self.phase == Phase::Event
+        if self.phase == Phase::Event
             && matches!(
                 self.run_state.current_event,
                 Some(
                     EventId::TheFutureOfPotions | EventId::StoneOfAllTime | EventId::RanwidTheElder
                 )
-            ))
+            )
+        {
+            return false;
+        }
+        // The lock lasts until `OnEventFinished`, so it also covers the reward
+        // screen the option opens first (The Future of Potions' card reward:
+        // LS04774 step 25).
+        !(matches!(self.phase, Phase::CardReward | Phase::Rewards)
+            && self.potion_lock_floor == Some(self.run_state.total_floor))
     }
 
     /// Whether `kind` can be drunk out of combat in the current phase:
@@ -7726,6 +7740,16 @@ impl RunManager {
     }
 
     fn do_event_choice(&mut self, idx: usize) -> ActionResult {
+        if matches!(
+            self.run_state.current_event,
+            Some(
+                crate::events::EventId::TheFutureOfPotions
+                    | crate::events::EventId::StoneOfAllTime
+                    | crate::events::EventId::RanwidTheElder
+            )
+        ) {
+            self.potion_lock_floor = Some(self.run_state.total_floor);
+        }
         // Bead `sts2-rs-26qg3`: snapshot the current map coord BEFORE the
         // event resolver runs so we can re-write `current_room` with a
         // coord-bearing variant after. The event framework's
@@ -8956,6 +8980,20 @@ mod tests {
             RelicId::LuckyFysh,
             map_gold_necro_stub as crate::run_effects::OnCardAddedToDeckRunFn,
         );
+    }
+
+    #[test]
+    fn potion_lock_events_keep_the_belt_shut_on_their_reward_screen() {
+        let mut rm = RunManager::new(0, CharacterId::Ironclad);
+        rm.set_phase(Phase::CardReward);
+        assert!(rm.ooc_potion_belt_open());
+        rm.potion_lock_floor = Some(rm.run_state.total_floor);
+        assert!(
+            !rm.ooc_potion_belt_open(),
+            "The Future of Potions' reward screen"
+        );
+        rm.run_state.total_floor += 1;
+        assert!(rm.ooc_potion_belt_open(), "a later floor's rewards");
     }
 
     #[test]
