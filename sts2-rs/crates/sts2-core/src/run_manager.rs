@@ -4747,7 +4747,9 @@ impl RunManager {
                         RoomType::Monster
                     };
                     if let Some(roll) = self.callbacks.roll_hook_card_reward {
-                        let reward = roll(&mut self.run_state, odds);
+                        let mut reward = roll(&mut self.run_state, odds);
+                        // Kept for a Driftwood reroll (`RerollOptions`).
+                        reward.for_room = Some(odds);
                         added_set
                             .push((5, RewardSlot::Queued(self.run_state.pending_rewards.len())));
                         self.run_state
@@ -5459,20 +5461,19 @@ impl RunManager {
             && matches!(entry.reward, crate::runstate::ScreenReward::Card(_))
             && self.run_state.owns_active_relic(crate::RelicId::Driftwood))
         .then(|| {
-            if custom {
-                // A custom set's card reward rerolls with its own creation
-                // options (`CardReward.RerollOptions`, CardReward.cs:115-120,
-                // 329-338): Dream Catcher's rest-site reward is
-                // `ForRoom(Monster)` (LS06144 step 668).
-                match &entry.reward {
-                    crate::runstate::ScreenReward::Card(cr) => cr.for_room,
-                    _ => None,
-                }
-            } else {
-                self.run_state.current_room.map(|r| r.room_type)
+            // A relic's card reward rerolls with its own creation options
+            // (`CardReward.RerollOptions`, CardReward.cs:115-120, 329-338):
+            // Dream Catcher's rest-site reward and Prayer Wheel's extra
+            // combat reward are `ForRoom` without `IsFromCombat` (LS06144
+            // step 668, LS06608 step 283).
+            match &entry.reward {
+                crate::runstate::ScreenReward::Card(cr) if cr.for_room.is_some() => cr.for_room,
+                _ if custom => None,
+                _ => self.run_state.current_room.map(|r| r.room_type),
             }
         });
-        self.card_reward_reroll_hook = custom;
+        let hook_reward = matches!(&entry.reward, crate::runstate::ScreenReward::Card(cr) if cr.for_room.is_some());
+        self.card_reward_reroll_hook = hook_reward;
         if take {
             self.take_screen_reward(entry.reward);
         } else if self.reward_screen.is_none() {
