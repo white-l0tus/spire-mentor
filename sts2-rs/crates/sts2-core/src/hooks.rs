@@ -2894,7 +2894,17 @@ pub fn doom_kill(state: &mut CombatState, target: CreatureRef) {
             let _ = crate::damage::apply_damage_direct_kill(state, target, uid, current_hp, props);
         }
         CreatureRef::Player | CreatureRef::Ally(_) => {
-            apply_dealhploss(state, target, target, current_hp, props);
+            // The direct HP zero skips `ModifyHpLostAfterOsty` too, so Tungsten
+            // Rod's -1 must not leave a doomed player at 1 HP (LS08575: Doom 33
+            // on a 10-HP player with the Rod). Death prevention (Lizard Tail,
+            // Fairy in a Bottle) still runs on the kill.
+            let rod = target == CreatureRef::Player
+                && crate::relic_effects::helpers::player_owns_relic(
+                    state,
+                    crate::RelicKind::TungstenRod,
+                );
+            let amount = current_hp.saturating_add(i32::from(rod));
+            apply_dealhploss(state, target, target, amount, props);
         }
         // Nothing to kill.
         CreatureRef::Nobody => {}
@@ -30831,6 +30841,25 @@ mod tests {
         dispatch_before_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
         let hp = state.creatures[0].current_hp;
         assert_eq!(hp, 0, "Doom(50) on a 48-HP enemy must kill it at turn end");
+    }
+
+    /// A Doom kill on the player is a direct HP zero (`CreatureCmd.Kill`), so
+    /// Tungsten Rod's -1 HP loss does not leave the player at 1 (LS08575).
+    #[test]
+    fn doom_kill_on_the_player_ignores_tungsten_rod() {
+        let mut state = CombatState::default();
+        state.player.current_hp = 10;
+        state.player.max_hp = 80;
+        let _ = state.init_player_creature();
+        state.relics.push(crate::Relic {
+            id: NonZeroU32::new(100).unwrap(),
+            kind: crate::RelicKind::TungstenRod,
+            counter: 0,
+            is_wax: false,
+            is_melted: false,
+        });
+        doom_kill(&mut state, CreatureRef::Player);
+        assert_eq!(state.player.current_hp, 0);
     }
 
     /// **Bead `sts2-rs-70anj.3.8`**: `Doom` does NOT fire when stacks are
