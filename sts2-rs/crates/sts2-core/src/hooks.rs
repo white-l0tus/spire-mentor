@@ -18441,7 +18441,13 @@ fn dispatch_after_card_played_other_creatures_body(state: &mut CombatState, ctx:
         let latched: SmallVec<[(CreatureUid, i32, crate::PowerUid); 2]> = state
             .powers
             .iter()
-            .filter(|p| p.kind == PowerKind::CurlUp && p.counter == 1 && p.amount > 0)
+            .filter(|p| {
+                p.kind == PowerKind::CurlUp
+                    && p.amount > 0
+                    && ctx
+                        .card_uid
+                        .is_some_and(|u| i32::try_from(u.0.get()).unwrap_or(i32::MAX) == p.counter)
+            })
             .filter_map(|p| {
                 state
                     .creatures

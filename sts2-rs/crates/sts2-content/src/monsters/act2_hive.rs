@@ -1131,8 +1131,18 @@ fn curl_up_after_damage(
     let Some(pid) = pid else {
         return EffectResult::NotImplemented;
     };
+    // `Data.playedCard`: the first card that hit it this play; a hit from
+    // another card (one Lost Lute auto-plays in the AfterCardPlayed walk)
+    // does not move it (LS10839). The counter holds that card's uid.
+    let Some(card) = sts2_core::card_effects::resolving_card_uid(state) else {
+        return EffectResult::NotImplemented;
+    };
+    let raw = i32::try_from(card.0.get()).unwrap_or(i32::MAX);
     if let Some(p) = state.powers.get_mut_by_id(pid) {
-        p.counter = 1;
+        if p.counter != 0 && p.counter != raw {
+            return EffectResult::NotImplemented;
+        }
+        p.counter = raw;
     }
     EffectResult::Resolved
 }
@@ -6883,6 +6893,34 @@ mod tests {
     /// `&&`→`||` (988:77 — same via the amount clause) and `>`→`>=` (988:89 —
     /// would latch the spent amount-0 CurlUp instead).
     #[test]
+    fn curl_up_keeps_the_first_card_that_hit_it() {
+        use sts2_core::hooks::{CreatureRef, ValueProps};
+        // C# `CurlUpPower.Data.playedCard`: a hit from another card (one
+        // Lost Lute auto-played in the first card's AfterCardPlayed walk)
+        // does not take the latch (LS10839).
+        let mut state = CombatState::default();
+        let owner = spawn_monster(&mut state, MonsterKind::LouseProgenitor);
+        let id = std::num::NonZeroU32::new(90).expect("nz");
+        state.powers.push(sts2_core::Power {
+            id,
+            kind: PowerKind::CurlUp,
+            amount: 18,
+            counter: 0,
+            applier: None,
+            skip_next_tick: false,
+        });
+        if let Some(c) = state.creatures.iter_mut().find(|c| c.id == owner.0) {
+            c.powers.push(sts2_core::PowerUid(id));
+        }
+        state.resolving_card = Some(sts2_core::CardUid::new(3).expect("nz"));
+        let _ = curl_up_after_damage(&mut state, owner, CreatureRef::Player, ValueProps::MOVE, 5);
+        state.resolving_card = Some(sts2_core::CardUid::new(4).expect("nz"));
+        let _ = curl_up_after_damage(&mut state, owner, CreatureRef::Player, ValueProps::MOVE, 5);
+        let counter = state.powers.iter().find(|p| p.id == id).map(|p| p.counter);
+        assert_eq!(counter, Some(3), "still latched to the first card");
+    }
+
+    #[test]
     fn curl_up_latches_live_curlup_past_decoy_and_spent_curlup() {
         use sts2_core::hooks::{CreatureRef, ValueProps};
 
@@ -6913,6 +6951,8 @@ mod tests {
         let spent_curlup = push_power(&mut state, owner, PowerKind::CurlUp, 0);
         let live_curlup = push_power(&mut state, owner, PowerKind::CurlUp, 8);
 
+        // The hitting card (uid 1): the latch stores its uid.
+        state.resolving_card = Some(sts2_core::CardUid::new(1).expect("nz"));
         // `unblocked_damage = 0`: C# CurlUp latches even on a fully-blocked
         // powered hit (its body ignores the DamageResult).
         let res = curl_up_after_damage(&mut state, owner, CreatureRef::Player, ValueProps::MOVE, 0);
