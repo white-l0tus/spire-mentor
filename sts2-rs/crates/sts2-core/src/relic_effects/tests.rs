@@ -3318,8 +3318,17 @@ fn vambrace_does_not_double_different_card_while_window_open() {
         "nested card B's block is NOT doubled while the window is open for A \
          (10 + 5, not 10 + 10)"
     );
+    // B's undoubled gain leaves the window on A (C# runs
+    // `AfterModifyingBlockAmount` only on modifiers that changed the
+    // amount), so B's second gain stays undoubled too (LS05712: Cho Limbs
+    // auto-played by Lost Lute after Wah Cho).
+    gain_block_player(&mut state, 5);
+    assert_eq!(
+        state.player.block, 20,
+        "B's second gain is not doubled either"
+    );
 
-    // B resolves (it became the new triggering card on its block gain), then A.
+    // B resolves (the window stays keyed to A), then A closes it.
     state.player.play.pop();
     let ctx_b = CardEventCtx {
         card_id: crate::cards::CardId::Fisticuffs,
@@ -3344,7 +3353,7 @@ fn vambrace_does_not_double_different_card_while_window_open() {
     state.player.play.push(card_c);
     gain_block_player(&mut state, 5);
     assert_eq!(
-        state.player.block, 20,
+        state.player.block, 25,
         "one-shot spent — later block not doubled"
     );
 }
