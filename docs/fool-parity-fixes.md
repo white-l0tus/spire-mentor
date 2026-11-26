@@ -528,6 +528,11 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
   - A melted wax relic gets no more hooks, `AfterRoomEntered` included, so its this-combat flag stays at its value at melt time. A melted Permafrost that had fired kept 6 = 1 for the rest of the run (LS04632, 431 frames). `PERMAFROST_USED` is no longer refreshed once it melts. The freeze is Permafrost-only: first applying it to every this-combat relic regressed Vambrace, which shows 0 once melted (LS04579, LS04721; 777 frames on the re-measure `fm`).
   - Relic room-entry grants are ranked only for powers present at the fight's first frame. A card's later Strength (Vajra in the relic list) jumped ahead of Dexterity once Stretch was used up (LS04631 step 625, 131 frames).
   - Obsidian Vice joins the end-of-turn passive damage: hand size × Damage to a random hittable enemy (C# `EndTurn.cs`, `Spread`). LS04591, monster 16–17 on most frames of the run.
+- **Fresh-seed sweep LS04804–LS05091 (288 seeds; 0.2–8.3%; one interface stop, LS04869, fixed in the engine above)**. Adapter fixes:
+  - Header 12 (combats won): a win the adapter saw in progress always counts, even when its identity matches the previous win. Two Nibbit fights with the same RNG counter, round and HP total counted once (LS04884 step 129: C# 6, Rust 5; then every later frame, 1098 frames).
+  - Pael's Flesh off combat takes the finished fight's own `TurnNumber`. A fight that a turn-start effect ended is already on the next turn (LS04517 step 648: C# 15, Rust 14).
+  - Upgraded Bone Shards' Block is the table's 12. The engine applies the upgrade in its handler and keeps `base_block` 9 (LS04833 step 550).
+  - Void Form 8 = `cardsPlayedThisTurn` (counted from when it is applied, reset at turn start), 11 = plays still free (C# `Powers.cs`). LS04900 step 661. Left open: a 1-play gap at some turn starts (LS04900 step 681).
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
