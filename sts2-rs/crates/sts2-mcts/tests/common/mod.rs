@@ -212,6 +212,7 @@ pub fn build_handful(
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     }
 }
 
@@ -376,6 +377,7 @@ pub fn build_vertical_slice_hp(seed: u64, player_hp: i32, cultist_hp: i32) -> Co
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     };
     let _ = start_combat(&mut state);
     let _ = start_player_turn(&mut state);

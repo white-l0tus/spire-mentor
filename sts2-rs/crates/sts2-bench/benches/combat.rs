@@ -186,6 +186,7 @@ fn make_cultist_combat(seed: u64) -> CombatState {
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     };
 
     // Walk the setup → PlayerTurnStart → PlayerPlayPhase prologue once

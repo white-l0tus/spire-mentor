@@ -383,6 +383,7 @@ fn build_state(fixture_initial: &Value, encounter: &str, seed: u64) -> CombatSta
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     };
     apply_start_of_combat_powers(&mut state, enemy_uid, encounter);
     state

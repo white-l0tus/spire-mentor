@@ -240,6 +240,7 @@ fn cascade_logs_trigger_then_auto_plays_in_order() {
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     };
 
     // Enable recording, then play Cascade (hand index 0). Cascade is an

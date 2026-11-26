@@ -1555,6 +1555,7 @@ mod vthin1_setup_only {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         }
     }
 
@@ -1789,6 +1790,7 @@ mod vthin2_vulnerable_damage {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         };
         (state, cultist_uid)
     }
@@ -2139,6 +2141,7 @@ mod wave_a_fixtures {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         };
 
         // Power id counter — 1-based to keep `Option<PowerUid>` niche-packed.
@@ -2964,6 +2967,7 @@ mod zizk_relic_install {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         };
         // Mirror the recorder's `combat.relics = [create_relic_by_name(...)]`
         // call. The Phase-7 dispatcher attribution machinery
@@ -3186,6 +3190,7 @@ mod s16y_starter_relics {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         };
         state.relics.push(Relic {
             id: NonZeroU32::new(1).expect("non-zero"),
@@ -3445,6 +3450,7 @@ mod vmko_heavenly_drill {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         };
 
         // Enemy: ShrinkerBeetle at 100/100 HP — large enough that the
@@ -3772,6 +3778,7 @@ mod rggx_act2_tunneler {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         }
     }
 

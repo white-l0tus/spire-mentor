@@ -377,6 +377,7 @@ fn build_encounter_state(
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
+        ended_at_enemy_turn_end: false,
     };
 
     // Apply on-spawn self-buffs that were skipped because we built

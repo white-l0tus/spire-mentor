@@ -5721,6 +5721,15 @@ pub struct CombatState {
     /// [`crate::combat_loop::enemy_turn_end`]; read by the `AfterSideTurnEnd`
     /// arms (`hooks::after_turn_end`).
     pub enemy_turn_end_last_participant: Option<NonZeroU32>,
+    /// The fight ended inside the enemy side's turn end (C#
+    /// `EndEnemyTurnInternal`: Doom, end-of-turn self-damage), not during
+    /// an enemy's move. C# `EndEnemyTurn` still runs `SwitchSides` after
+    /// such a win, bumping the player's `TurnNumber`; a win during
+    /// `ExecuteEnemyTurn` returns before it (CombatManager.cs:1135-1155,
+    /// 1499-1532). Bookkeeping only, read by observers (Pael's Flesh shows
+    /// that `TurnNumber` after the fight). Set in
+    /// [`crate::combat_loop::enemy_turn_end`].
+    pub ended_at_enemy_turn_end: bool,
 }
 
 /// Hand-written so the `Copy` roster vector clones in one bulk copy
@@ -5793,6 +5802,7 @@ impl Clone for CombatState {
             pending_run_gold_loss,
             last_drawn_card,
             enemy_turn_end_last_participant,
+            ended_at_enemy_turn_end,
         } = self;
         Self {
             phase: *phase,
@@ -5857,6 +5867,7 @@ impl Clone for CombatState {
             pending_run_gold_loss: *pending_run_gold_loss,
             last_drawn_card: *last_drawn_card,
             enemy_turn_end_last_participant: *enemy_turn_end_last_participant,
+            ended_at_enemy_turn_end: *ended_at_enemy_turn_end,
         }
     }
 }
@@ -5944,6 +5955,7 @@ impl Default for CombatState {
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
+            ended_at_enemy_turn_end: false,
         }
     }
 }

@@ -7729,6 +7729,9 @@ pub fn enemy_turn_end(state: &mut CombatState) -> StepResult {
     // (CombatManager.cs:1810-1819), so an enemy that walk adds sits out
     // this turn end's `participants.Contains(Owner)` hooks.
     state.enemy_turn_end_last_participant = state.creatures.iter().map(|c| c.id).max();
+    // A win the enemy moves already decided (a Thorns kill only zeroes HP,
+    // so it is first noticed below) is not a turn-end win.
+    let enemies_alive_at_turn_end = some_enemy_is_alive_primary(state);
 
     // Step 2: fire before_turn_end(ENEMY).
     hooks::dispatch_before_turn_end(state, &TurnSideCtx { side: Side::Enemy });
@@ -7745,6 +7748,7 @@ pub fn enemy_turn_end(state: &mut CombatState) -> StepResult {
             StepResult::Advanced => {}
             end => {
                 state.enemy_turn_end_last_participant = None;
+                state.ended_at_enemy_turn_end = enemies_alive_at_turn_end;
                 return end;
             }
         }
@@ -7790,7 +7794,10 @@ pub fn enemy_turn_end(state: &mut CombatState) -> StepResult {
     if state.is_over || !state.enemy_uids.is_empty() {
         match check_combat_end(state) {
             StepResult::Advanced => {}
-            end => return end,
+            end => {
+                state.ended_at_enemy_turn_end = enemies_alive_at_turn_end;
+                return end;
+            }
         }
     }
 
@@ -21792,6 +21799,28 @@ mod tests {
             CombatPhase::PlayerTurnStart,
             "phase should advance to PlayerTurnStart for the next round",
         );
+    }
+
+    /// A win that the turn-end hooks decide (Doom on the last enemy) is
+    /// flagged as a turn-end win; C# `EndEnemyTurn` then still switches
+    /// sides. A win already decided by the enemy moves (the enemy sits at
+    /// 0 HP when the turn end starts, as after a Thorns kill) is not
+    /// (C# `ExecuteEnemyTurn` returns before `EndEnemyTurn`). LS05579.
+    #[test]
+    fn enemy_turn_end_flags_only_wins_decided_at_the_turn_end() {
+        let mut doomed = state_for_enemy_turn_end_with_cultist_vuln(1);
+        doomed.powers[0].kind = PowerKind::Doom;
+        doomed.powers[0].amount = 60;
+        doomed.powers.retain(|_| true); // refresh the kind index
+        let won = enemy_turn_end(&mut doomed);
+        assert_eq!(won, StepResult::CombatWon);
+        assert!(doomed.ended_at_enemy_turn_end);
+
+        let mut thorned = state_for_enemy_turn_end_with_cultist_vuln(1);
+        thorned.creatures[0].current_hp = 0;
+        let won = enemy_turn_end(&mut thorned);
+        assert_eq!(won, StepResult::CombatWon);
+        assert!(!thorned.ended_at_enemy_turn_end);
     }
 
     /// Cultist with Vulnerable(2) → after `enemy_turn_end` →
