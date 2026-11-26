@@ -1352,7 +1352,17 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     // liveness test (J06).
     hooks::dispatch_after_damage_received_enemy_target(state, &ctx, hp_loss);
     // v0.113.0 `ImpaledPower.AfterDamageReceived` (the player's arrows).
-    if state.player.fool.is_some() {
+    // C# `CreatureCmd.Damage` skips `AfterDamageReceived` for a result that
+    // killed its target (CreatureCmd.cs:439-446): the killing hit does not
+    // count toward the hit counter, and the arrows come out in
+    // `ImpaledPower.AfterDeath` instead, after the player's Dampen has
+    // re-upgraded its cards (LS07720: Epic Retrieval's Energy 4, not 3).
+    let target_dead = state
+        .creatures
+        .iter()
+        .find(|c| c.id == target.0)
+        .is_some_and(|c| c.current_hp <= 0);
+    if state.player.fool.is_some() && !target_dead {
         crate::fool::on_damage_received(state, target, dealer, props);
     }
 
