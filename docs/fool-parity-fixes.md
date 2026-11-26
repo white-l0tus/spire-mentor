@@ -431,6 +431,8 @@ Game-state fixes (engine). Both first showed up as state diffs on the fresh set 
 
 - **Yah re-arms on every player turn, extra turns included** (LS04869, an interface stop on the fresh set `fn3`: after a Pael's Eye extra turn the energy differed, C# 2, Rust 1, and the move sets split at step 741). `YahPower.BeforeSideTurnStart` clears `triggeredThisTurn` for each player turn (`YahPower.cs:33-40`). The engine stored the round it fired in the counter; an extra turn keeps the round, so Yah paid no energy on the first dislodge of that turn. It now stores `turn_number()`, and the adapter's Yah readers follow. Test: `v0113_fool_core.rs` `yah_grants_energy_once_per_turn` (extended with an extra turn).
 
+- **An event room's event is pulled before the room-entry hooks** (LS05276 floor 39, a state divergence on the fresh set `fp8`: C# rolled Thermae Nonupeipe on a `?` node, Rust the Fake Merchant). C# `RunManager.CreateRoom` (RunManager.cs:1059) calls `ActModel.PullNextEvent`, whose `EnsureNextEventIsValid` checks `IsAllowed`, before `EnterRoom` fires `AfterRoomEntered`. There Planisphere heals on a `?` node. HP was 61/83 at the pull (Thermae needs HP ≤ 75%) and 66 after the heal. The engine entered the room first and bound the event lazily afterwards, so the heal had already run. `do_map_move` now records the coordinate (floor bump), then binds the event, then enters the room. A temporary C# print of the act's event list and cursor confirmed the pick; since reverted. Tests: `event_room_entered_once.rs` `an_event_is_pulled_before_the_room_entry_heal`; the two existing tests now expect the event bound by the move.
+
 Observation fixes (adapter):
 
 - **Explosive Arrows** (LS02643 step 625, candidate 6: C# 8 more per target). C# `Fool.cs` FoolPreview adds the power's Unpowered damage to every hittable enemy for each shot a targeted Shoot card fires (`shots = min(plays, available arrows)`). The target is skipped once that round killed it. Kills on other enemies leave candidate 10. As with Violent Chord, the recompute drops Serpent Form.
@@ -536,7 +538,7 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
 - **Fresh-seed sweep LS05092–LS05379 (288 seeds; 0.2–1.6%)**. Adapter fixes:
   - Velvet Choker shows this turn's started plays (`CardPlaysStarted`) whenever a fight is in progress (LS05326 step 481, 218 frames).
   - Philosopher's Stone Strength goes first only when it existed at the fight's first frame. A Decimillipede segment that died and revived got its Strength later from a move (LS05116 step 262, 150 frames).
-  - **State divergence left open**: LS05276 floor 39, Unknown room. C# rolled Thermae Nonupeipe and Rust the Fake Merchant. With HP 66/83, Thermae's `IsAllowed` (HP ≤ 75%) is false at room entry, so C# evaluated eligibility at another time; not yet traced.
+  - LS05276 (state divergence) is fixed in the engine above: the event is pulled before Planisphere's heal.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce

@@ -3382,6 +3382,24 @@ impl RunManager {
         } else {
             point_type.to_room_type()
         };
+        // C# `RunManager.CreateRoom` pulls an event room's event
+        // (`ActModel.PullNextEvent` → `IsAllowed`) before the room is pushed
+        // and entered, so `AfterRoomEntered` heals (Planisphere on a `?`
+        // node) come after the eligibility check (LS05276 floor 39: Thermae
+        // Nonupeipe needs HP <= 75% and was picked at 61/83; Planisphere then
+        // healed to 66). Bind it here, after the floor bump the map move
+        // records (`add_visited_coord` does not count a coord twice).
+        if resolved == crate::runstate::RoomType::Event {
+            let _ = self
+                .run_state
+                .add_visited_coord(coord, Some(point_type), Some(resolved));
+            self.phase = Phase::Event;
+            if self.run_state.current_event.is_none() {
+                if let Some(bind) = self.callbacks.bind_pending_event {
+                    bind(&mut self.run_state);
+                }
+            }
+        }
         // v0.111.0 (GH #793): `Hook.BeforeRoomEntered` runs after the room is
         // pushed and before it is entered (decomp RunManager.cs:1228-1231);
         // its one card listener is the Dowsing quest (Dowsing.cs:43-60).

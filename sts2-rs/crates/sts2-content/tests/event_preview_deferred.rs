@@ -330,8 +330,10 @@ fn event_room(seed: i32) -> Option<RunManager> {
         .find_map(|a| {
             let mut probe = rm.clone();
             probe.take_action(a);
-            (probe.phase() == Phase::Event && probe.run_state.current_event.is_none())
-                .then_some(probe)
+            // The move binds the room's event (C# pulls it in `CreateRoom`);
+            // the test binds each event itself, so drop that one.
+            probe.run_state.current_event = None;
+            (probe.phase() == Phase::Event).then_some(probe)
         })
 }
 

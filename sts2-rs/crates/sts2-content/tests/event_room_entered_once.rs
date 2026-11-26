@@ -52,9 +52,17 @@ fn first_event_entry(seed: i32, version: GameVersion) -> Option<EventEntry> {
         let mut probe = rm.clone();
         let before_move = (probe.run_state.gold, probe.run_state.current_hp);
         probe.take_action(action);
-        if probe.phase() != Phase::Event || probe.run_state.current_event.is_some() {
+        if probe.phase() != Phase::Event {
             continue;
         }
+        // The map move pulls and binds the event before the room-entry
+        // hooks run (C# `RunManager.CreateRoom` → `PullNextEvent`, then
+        // `EnterRoom`), so `IsAllowed` sees the HP before Planisphere's heal
+        // (LS05276 floor 39). `bind_pending_event` is then a no-op.
+        assert!(
+            probe.run_state.current_event.is_some(),
+            "seed {seed}: the move binds the event"
+        );
         let after_move = (probe.run_state.gold, probe.run_state.current_hp);
         probe.bind_pending_event();
         assert!(
@@ -108,4 +116,60 @@ fn binding_an_event_room_does_not_enter_it_again_v0107() {
 #[test]
 fn binding_an_event_room_does_not_enter_it_again_v0111() {
     check(GameVersion::V0_111_0);
+}
+
+static HP_AT_BIND: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn record_then_bind(rs: &mut sts2_core::RunState) {
+    HP_AT_BIND.store(rs.current_hp, std::sync::atomic::Ordering::Relaxed);
+    sts2_content::events::dispatch::bind_pending_event_callback(rs);
+}
+
+/// The event is pulled before the room-entry heal: C# `CreateRoom` runs
+/// `PullNextEvent` (`IsAllowed`) before `EnterRoom` fires
+/// `AfterRoomEntered`, where Planisphere heals on a `?` node. LS05276 floor
+/// 39 picked Thermae Nonupeipe (HP <= 75%) at 61/83, then healed to 66.
+#[test]
+fn an_event_is_pulled_before_the_room_entry_heal() {
+    sts2_content::relics::dispatch::ensure_installed();
+    let mut found = false;
+    for seed in 0..20 {
+        let mut cb = sts2_content::run_callbacks::ironclad_content_callbacks();
+        cb.bind_pending_event = Some(record_then_bind);
+        let mut rm = RunManager::new(seed, CharacterId::Ironclad)
+            .with_content_callbacks(cb)
+            .with_game_version(GameVersion::V0_111_0);
+        rm.run_state.relics.push(RelicId::Planisphere);
+        rm.run_state.current_hp = rm.run_state.max_hp - 30;
+        let map = rm.run_state.current_act_map.as_mut().expect("act map");
+        for p in &mut map.points {
+            if p.coord.row == 1 {
+                p.point_type = MapPointType::Unknown;
+            }
+        }
+        for action in rm.get_available_actions() {
+            if !matches!(action, RunAction::Move { .. }) {
+                continue;
+            }
+            let mut probe = rm.clone();
+            let hp = probe.run_state.current_hp;
+            HP_AT_BIND.store(-1, std::sync::atomic::Ordering::Relaxed);
+            probe.take_action(action);
+            if probe.phase() != Phase::Event {
+                continue;
+            }
+            assert_eq!(
+                HP_AT_BIND.load(std::sync::atomic::Ordering::Relaxed),
+                hp,
+                "seed {seed}"
+            );
+            assert_eq!(
+                probe.run_state.current_hp,
+                hp + 5,
+                "seed {seed}: healed after the pull"
+            );
+            found = true;
+        }
+    }
+    assert!(found, "no `?` node resolved to an event");
 }
