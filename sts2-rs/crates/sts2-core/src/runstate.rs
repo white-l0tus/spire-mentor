@@ -6495,7 +6495,12 @@ impl RunState {
                 }
             })
             .collect();
-        if candidates.is_empty() {
+        // v0.113.0 `UnstableShuffle` seeds its child stream with one
+        // `NextUnsignedLong` even for an empty list (ListExtensions.cs:45-47),
+        // so a War Paint obtained with no upgradable Skill still advances
+        // `NonCombatGeneration` (LS06338: the next War Hammer upgrade picked
+        // a different card). The older in-place shuffle draws nothing.
+        if candidates.is_empty() && self.game_version < crate::GameVersion::V0_113_0 {
             return 0;
         }
         // C# `WarPaint.AfterObtained` (`Relics/WarPaint.cs:20-27`):
@@ -9750,6 +9755,27 @@ mod tests {
     /// A lethal out-of-combat toll is survived by FairyInABottle first,
     /// then by an armed LizardTail (C# `Hook.ShouldDie` / `ShouldDieLate`
     /// run on `CreatureCmd.Damage` outside combat too). Seed LS05384.
+    /// v0.113.0+ `StableShuffle` seeds its child stream from the parent even
+    /// for an empty candidate list, so a War Paint with no upgradable Skill
+    /// still advances `NonCombatGeneration` (LS06338).
+    #[test]
+    fn an_empty_random_upgrade_still_draws_the_shuffle_seed() {
+        let mut rs = RunState::new();
+        rs.game_version = crate::GameVersion::V0_114_0;
+        rs.master_deck.clear();
+        let before = rs.rng.non_combat_or_niche().counter();
+        assert_eq!(
+            rs.upgrade_random_cards_of_type(crate::cards::CardType::Skill, 2),
+            0
+        );
+        assert_eq!(rs.rng.non_combat_or_niche().counter(), before + 1);
+
+        rs.game_version = crate::GameVersion::V0_107_1;
+        let before = rs.rng.non_combat_or_niche().counter();
+        rs.upgrade_random_cards_of_type(crate::cards::CardType::Skill, 2);
+        assert_eq!(rs.rng.non_combat_or_niche().counter(), before);
+    }
+
     #[test]
     fn lethal_event_damage_is_prevented_by_fairy_then_lizard_tail() {
         let mut rs = RunState::new();
