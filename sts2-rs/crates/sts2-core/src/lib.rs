@@ -4712,6 +4712,12 @@ pub struct TurnEvents {
     /// ([`crate::dread::park_knowledge_choice`]). Past the screen it is not
     /// on the wire, and nothing reads it.
     pub dread_knowledge_choice_opened: bool,
+    /// The monster whose move is running (C# `MonsterModel.IsPerformingMove`,
+    /// MonsterModel.cs:580-610), set around `perform_intent`. A creature
+    /// killed during its own move keeps its powers until the move ends, and
+    /// loses them then only if it is still dead (`CreatureCmd.Kill`,
+    /// CreatureCmd.cs:752-769).
+    pub monster_performing_move: Option<CreatureUid>,
 }
 
 /// Hand-written so the `Copy` scratch vectors clone in one bulk copy
@@ -4785,6 +4791,7 @@ impl Clone for TurnEvents {
             dread_weak_encounter,
             dread_explosive,
             dread_knowledge_choice_opened,
+            monster_performing_move,
         } = self;
         Self {
             extra_turns_taken_this_combat: *extra_turns_taken_this_combat,
@@ -4852,6 +4859,7 @@ impl Clone for TurnEvents {
             dread_weak_encounter: *dread_weak_encounter,
             dread_explosive: *dread_explosive,
             dread_knowledge_choice_opened: *dread_knowledge_choice_opened,
+            monster_performing_move: *monster_performing_move,
         }
     }
 }

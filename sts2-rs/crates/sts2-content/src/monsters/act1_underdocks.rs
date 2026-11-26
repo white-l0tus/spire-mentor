@@ -2286,6 +2286,15 @@ fn remove_all_powers_after_steam_eruption_death(
                 | PowerKind::Reattach
         )
     };
+    // Killed during its own move (a Thorns hit on its attack): C# `Kill`
+    // leaves the powers to the end of `MonsterModel.PerformMove`, which
+    // removes them only if the creature is still dead
+    // (CreatureCmd.cs:752-769, MonsterModel.cs:597-607). The revive above
+    // has made it alive, so nothing is stripped: Demise stayed on the giant
+    // (LS06721 step 221).
+    if state.combat_log.monster_performing_move == Some(owner) {
+        return;
+    }
     let Some(idx) = state.creatures.iter().position(|c| c.id == owner.0) else {
         return;
     };
@@ -5474,6 +5483,54 @@ mod tests {
             5,
             "ABOUT_TO_BLOW must not strip non-Steam powers",
         );
+    }
+
+    /// The revive's power strip runs only for a death outside the giant's
+    /// own move. Killed during its move (Thorns on its attack), C# leaves
+    /// the powers to the end of `PerformMove`, which finds the revived giant
+    /// alive and strips nothing (LS06721: Demise stayed on).
+    #[test]
+    fn a_giant_killed_during_its_own_move_keeps_its_powers() {
+        let owner = CreatureUid::new(1).expect("nz");
+        let setup = || {
+            let mut state = CombatState::default();
+            state.creatures.push(Creature {
+                id: owner.0,
+                current_hp: 240,
+                max_hp: 240,
+                block: 0,
+                powers: smallvec::SmallVec::new(),
+                species: Some(MonsterKind::WaterfallGiant),
+                intent: None,
+                intent_history: IntentHistory::default(),
+                monster_id: MonsterId("WaterfallGiant"),
+                ai: Some(create_waterfall_giant_ai()),
+            });
+            state.enemy_uids.push(owner);
+            waterfall_giant_pressurize_effect(&mut state, owner);
+            sts2_core::card_effects::apply_power_to_creature(
+                &mut state,
+                owner,
+                PowerKind::Strength,
+                5,
+            );
+            state
+        };
+        let mut mid_move = setup();
+        mid_move.combat_log.monster_performing_move = Some(owner);
+        remove_all_powers_after_steam_eruption_death(&mut mid_move, owner);
+        assert_eq!(
+            creature_power_amount(&mid_move, owner, PowerKind::Strength),
+            5
+        );
+
+        let mut off_move = setup();
+        remove_all_powers_after_steam_eruption_death(&mut off_move, owner);
+        assert_eq!(
+            creature_power_amount(&off_move, owner, PowerKind::Strength),
+            0
+        );
+        assert_eq!(waterfall_giant_explode_damage(&off_move, owner), 15);
     }
 
     /// Spawn a bare enemy creature with `ai` installed and its opening

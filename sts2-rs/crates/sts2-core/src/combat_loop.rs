@@ -5621,7 +5621,9 @@ fn run_enemy_perform_walk(
                 }
             }
         }
+        let outer_mover = state.combat_log.monster_performing_move.replace(enemy_uid);
         let result = perform_intent(state, enemy_uid, intent);
+        state.combat_log.monster_performing_move = outer_mover;
         // `MoveStateMachine.OnMovePerformed(move)` runs right after the move
         // (MonsterModel.cs:587), so finish it now rather than after the whole
         // walk: a stun landing on this monster LATER in the walk (another
