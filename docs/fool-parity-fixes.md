@@ -495,6 +495,13 @@ Engine gates after the engine commits of this loop: nextest 10760 passed (21 ski
   - With a full potion belt, the shelf potions' price goes through `ModifyMerchantPrice` (The Courier). LS03423 step 146: C# 38, Rust 48.
   - Brilliant Scarf's `Cards` is 6 on v0.114.0. `tables.json` still had 5, which Nonupeipe's option showed (LS03416 step 447).
   - Left open: the Knowledge Demon enemy-turn preview (LS03371 step 408), Trial `EntrantNumber`, and the shop-removal count during a removal pick (LS03378 step 515: C# 1, Rust 2). Also left open: Pael's Tooth while its obtain selection is open (Disabled in Rust, Normal in C#) and Music Box's used flag on the game-over frame.
+- **Fresh-seed sweep LS03652–LS03939 (288 seeds, all terminal, no state diffs; 0.1–1.0% before, 0.1–0.4% after)**. Fixes (adapter only):
+  - Each The Bomb instance shows its own `Damage` (40, or 50 upgraded; the engine keeps it in the power's counter). LS03785 step 503: C# 50, Rust 40.
+  - Stardust is the one `HasStarCostX` card. C# `Cards.cs` writes 1 = 2, and 2 = the stars it would spend in hand (`GetStarCostWithModifiers` returns the current stars), 0 elsewhere. LS03915 step 649.
+  - Aeonglass Increasing Intensity's Strength is `base + AdditionalStrength`, read from the AI counter (`WitherUpgradeCount`, kept equal). The adapter counted the move log, which already holds the move on display. LS03768 steps 693/718: C# 4/5, Rust 5/6.
+  - Header 32's `back` counts finished plays this turn, not cards (C# `CardPlaysFinished.Count`). A Bounce that The World pulled back and that was played again counts twice. The adapter records the PlayCard actions of Thrumming Hatchet, Bolas and Bounce per floor and turn. LS03720 step 611: C# 3, Rust 2; confirmed with a temporary C# print, since reverted.
+  - Candidate 10 applies the Strength-loss cards of C# `Fx23` (F113): Dark Shackles, Enfeebling Touch, Mangle, Piercing Wail, Crush Under and Dying Star are temporary and last until the enemy turn ends; Shared Fate and Resonance are permanent. The Weak attacks are Uppercut, Putrefy, Comet, Falling Star, Gamma Blast, Defy, Know Thy Place, Sucker Punch, Leg Sweep, and Go for the Eyes when the target intends to attack. LS03678 step 531, Dark Shackles: C# 23, Rust 32; LS03695 step 191, Uppercut: C# 5, Rust 8.
+  - Left open: LS02650 step 113 (Rain Shot's kill gives candidate 10 = 0 in C#, 4 in Rust); Hotfix candidate 9 (LS03695 step 191); Iteration power 6; Pael's Flesh counter; Hatch/Strength order (LS03796 step 417); Slippery Bridge's pool mark order (LS03698 step 407).
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
