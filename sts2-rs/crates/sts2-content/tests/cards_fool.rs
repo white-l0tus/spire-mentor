@@ -1820,3 +1820,19 @@ fn stretch_releases_in_power_order_before_a_later_lost_lute() {
         );
     }
 }
+
+/// `SovereignBlade.GainsBlock` is `GetOwnerParryAmount(this) > 0`, so with
+/// Parry its block takes Stretch's bonus and spends the Stretch (lockstep
+/// seed LS09932: Parry 10 + Stretch 7).
+#[test]
+fn sovereign_blade_with_parry_takes_the_stretch_bonus() {
+    let mut s = fresh(V113, CharacterId::Fool);
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::Parry, 10);
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::Stretch, 7);
+    s.player.energy = 9;
+    s.player.block = 0;
+    play(&mut s, CardId::SovereignBlade, false, Some(0));
+    assert_eq!(s.player.block, 17);
+    assert_eq!(player_power(&s, PowerKind::Stretch), 0, "spent on the play");
+}

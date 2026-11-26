@@ -1436,7 +1436,11 @@ pub fn encore_blocks(state: &CombatState) -> bool {
 fn stretch_counts_block(state: &CombatState, card: CardUid) -> bool {
     let version = state.game_version;
     state.cards.get(card.0.get() as usize - 1).is_some_and(|c| {
-        c.gains_block_for(version) || c.has_enchantment(crate::cards::EnchantmentId::Adroit)
+        c.gains_block_for(version)
+            || c.has_enchantment(crate::cards::EnchantmentId::Adroit)
+            // `SovereignBlade.GainsBlock => GetOwnerParryAmount(this) > 0`:
+            // its Parry block takes the Stretch bonus (LS09932).
+            || (c.card_id == CardId::SovereignBlade && state.player_power_amount(PowerKind::Parry) > 0)
     })
 }
 
