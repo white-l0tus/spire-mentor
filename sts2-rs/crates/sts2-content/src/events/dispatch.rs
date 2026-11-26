@@ -138,6 +138,20 @@ pub fn spec_for(id: EventId) -> &'static EventSpec {
     }
 }
 
+/// The current page's options as C# generated them. The first page is built
+/// with the gold the player had when the map move bound the event, before
+/// the room-entry hooks ran ([`sts2_core::events::MultiPageEventState::initial_gold`]).
+fn generate_presented(state: &RunState, spec: &EventSpec) -> Vec<EventOptionInfo> {
+    match state.event_state.initial_gold {
+        Some(gold) if state.event_state.page == 0 && gold != state.gold => {
+            let mut view = state.clone();
+            view.gold = gold;
+            (spec.generate_options)(&view, spec)
+        }
+        _ => (spec.generate_options)(state, spec),
+    }
+}
+
 /// Present the option list for the event currently active in
 /// [`RunState::current_event`]. Returns the dynamically-built
 /// [`EventOptionInfo`] list via the spec's
@@ -148,7 +162,7 @@ pub fn spec_for(id: EventId) -> &'static EventSpec {
 pub fn present(state: &RunState) -> Option<Vec<EventOptionInfo>> {
     let id = state.current_event?;
     let spec = spec_for(id);
-    let mut opts = (spec.generate_options)(state, spec);
+    let mut opts = generate_presented(state, spec);
     // Backfill the localized-template values from the spec. Roughly half the
     // events present themselves with a hand-written `generate_options` that
     // builds `EventOptionInfo` literals directly — those never see
@@ -203,7 +217,7 @@ pub fn resolve_by_index(state: &mut RunState, option_idx: usize) -> Option<Event
     // presents `spec.options` in order, so this is identical. The presented
     // `option_id` then keys the handler in the static list. Bead
     // `sts2-rs-2guyj`.
-    let presented = (spec.generate_options)(state, spec);
+    let presented = generate_presented(state, spec);
     let info = presented.get(option_idx)?;
     let opt = spec
         .options
@@ -747,6 +761,22 @@ pub fn resume_event_after_combat_callback(
 
 #[cfg(test)]
 mod tests {
+    /// The first page reads the gold from when the map move bound the event,
+    /// before Maw Bank's room-entry +12 (C# `GenerateInitialOptions` runs
+    /// first). Later pages read the live gold. Lockstep seed LS07380.
+    #[test]
+    fn the_first_page_is_built_with_the_gold_before_room_entry() {
+        let mut rs = RunState::new();
+        rs.game_version = sts2_core::GameVersion::V0_114_0;
+        rs.enter_event_room(EventId::WaterloggedScriptorium);
+        rs.gold = 130;
+        rs.event_state.initial_gold = Some(118);
+        let opts = present(&rs).expect("bound");
+        assert!(!opts[2].enabled, "Prickly Sponge (120g) locked at 118g");
+        rs.event_state.initial_gold = None;
+        assert!(present(&rs).expect("bound")[2].enabled);
+    }
+
     use super::*;
 
     #[test]

@@ -822,6 +822,12 @@ pub struct MultiPageEventState {
     /// manager moves it onto the shop page
     /// (`RunManager::open_fake_merchant_if_bound`) on the event's first page.
     pub fake_merchant: Option<crate::shop::ShopInventory>,
+    /// Gold when a map move bound the event, before the room-entry hooks
+    /// (Maw Bank's +12). C# builds the first page's options then
+    /// (`GenerateInitialOptions` runs before `AfterRoomEntered`), so a gold
+    /// gate on that page reads this, not the gold after the hooks
+    /// (LS07380: Waterlogged Scriptorium's Prickly Sponge at 118 + 12).
+    pub initial_gold: Option<i32>,
 }
 
 // ── EventEffect ────────────────────────────────────────────────────────

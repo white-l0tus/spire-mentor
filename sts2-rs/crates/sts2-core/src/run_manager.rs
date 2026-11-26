@@ -3402,6 +3402,7 @@ impl RunManager {
             if self.run_state.current_event.is_none() {
                 if let Some(bind) = self.callbacks.bind_pending_event {
                     bind(&mut self.run_state);
+                    self.run_state.event_state.initial_gold = Some(self.run_state.gold);
                 }
             }
         }
