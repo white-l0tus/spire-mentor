@@ -102,6 +102,13 @@ pub struct FoolState {
     /// [`Self::aim_latch`] was taken (`None` = a cardless command). Arrow
     /// damage from any other card gets no Aim while the latch stands.
     pub aim_source: Option<CardUid>,
+    /// An `AimPower` instance that outlived its latched attack (Aim gained
+    /// during it): `(power id, the attack's card, amountWhenAttackStarted)`.
+    /// C# never clears `Data.commandToModify`, so that instance latches no
+    /// other attack and boosts only arrow damage from the same card
+    /// (`AimPower.cs` `BeforeAttack` / `ModifyDamageAdditive`). Stale once the
+    /// instance is gone (LS08367).
+    pub aim_spent: Option<(core::num::NonZeroU32, Option<CardUid>, i32)>,
     /// `QuietusPower` latch: an arrow attack is boosted and will spend it.
     pub quietus_latched: bool,
     /// Nesting depth of open arrow attack commands.
@@ -295,12 +302,13 @@ pub fn begin_arrow_attack(state: &mut CombatState) {
     let aim = player_power_amount(state, PowerKind::Aim);
     let quietus = player_power_amount(state, PowerKind::Quietus) > 0;
     let card = crate::card_effects::resolving_card_uid(state);
+    let spent_live = live_aim_spent(state);
     let f = fool_mut(state);
     if card.is_some() {
         f.attacked_card = card;
     }
     f.arrow_attack_depth = f.arrow_attack_depth.saturating_add(1);
-    if f.aim_latch.is_none() && aim > 0 {
+    if f.aim_latch.is_none() && aim > 0 && spent_live.is_none() {
         f.aim_latch = Some(aim);
         f.aim_source = card;
     }
@@ -361,6 +369,12 @@ pub fn aim_blocked_for_source(state: &CombatState) -> bool {
     let Some(f) = fool(state) else {
         return false;
     };
+    if let Some((_, source, _)) = live_aim_spent(state) {
+        return match crate::card_effects::resolving_card_uid(state) {
+            Some(card) => source != Some(card),
+            None => false,
+        };
+    }
     if f.aim_latch.is_none() {
         return false;
     }
@@ -368,6 +382,29 @@ pub fn aim_blocked_for_source(state: &CombatState) -> bool {
         Some(source) => f.aim_source != Some(source),
         None => false,
     }
+}
+
+/// The player's Aim power instance id.
+fn aim_power_id(state: &CombatState) -> Option<core::num::NonZeroU32> {
+    state
+        .player_power_uids()
+        .into_iter()
+        .find(|u| {
+            state
+                .powers
+                .get_by_id(u.0)
+                .is_some_and(|p| p.kind == PowerKind::Aim)
+        })
+        .map(|u| u.0)
+}
+
+/// [`FoolState::aim_spent`] while its Aim instance still stands.
+#[must_use]
+pub fn live_aim_spent(
+    state: &CombatState,
+) -> Option<(core::num::NonZeroU32, Option<CardUid>, i32)> {
+    let spent = fool(state)?.aim_spent?;
+    (aim_power_id(state) == Some(spent.0)).then_some(spent)
 }
 
 /// `AimPower.AfterAttack` (spend the latched start amount) and
@@ -379,10 +416,16 @@ pub fn end_arrow_attack(state: &mut CombatState) {
         return;
     }
     let aim = f.aim_latch.take();
-    f.aim_source = None;
+    let source = f.aim_source.take();
     let quietus = std::mem::take(&mut f.quietus_latched);
     if let Some(spent) = aim {
+        let id = aim_power_id(state);
         reduce_player_power(state, PowerKind::Aim, spent);
+        // Aim gained during the attack keeps the instance alive with its
+        // latch still set (C# never clears `commandToModify`).
+        if id.is_some() && aim_power_id(state) == id {
+            fool_mut(state).aim_spent = id.map(|id| (id, source, spent));
+        }
     }
     if quietus {
         remove_player_power(state, PowerKind::Quietus);
@@ -982,6 +1025,7 @@ pub fn hash_into<H: core::hash::Hasher>(f: &FoolState, h: &mut H) {
     m.first_started_seq.map(|s| s != 0).hash(h);
     f.aim_latch.hash(h);
     f.aim_source.hash(h);
+    f.aim_spent.hash(h);
     f.quietus_latched.hash(h);
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);

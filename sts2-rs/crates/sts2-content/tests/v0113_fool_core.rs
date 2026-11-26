@@ -188,6 +188,43 @@ fn aim_skips_arrow_damage_from_another_card_while_latched() {
     assert_eq!(hp(&state, enemy), 200 - 25 - 18);
 }
 
+/// Aim gained during its latched attack keeps the instance alive with the
+/// latch still set: C# never clears `AimPower.Data.commandToModify`, so that
+/// Aim boosts no later card's arrows (only the same card's) and latches no
+/// other attack (lockstep seed LS08367).
+#[test]
+fn aim_that_outlives_its_attack_boosts_no_other_card() {
+    let (mut state, enemy) = fresh();
+    give_player(&mut state, PowerKind::Aim, 3);
+    let a = add_card(&mut state, CardId::FoolishShot);
+    let b = add_card(&mut state, CardId::FoolishShot);
+    let arrow = ValueProps::MOVE.union(ValueProps::FROM_ARROW);
+    state.resolving_card = Some(a);
+    fool::begin_arrow_attack(&mut state);
+    give_player(&mut state, PowerKind::Aim, 5);
+    fool::end_arrow_attack(&mut state);
+    assert_eq!(state.player_power_amount(PowerKind::Aim), 5);
+    assert!(fool::live_aim_spent(&state).is_some());
+
+    state.resolving_card = Some(b);
+    fool::begin_arrow_attack(&mut state);
+    sts2_core::damage::apply_damage(
+        &mut state,
+        CreatureRef::Player,
+        enemy,
+        10,
+        arrow,
+        Some(CardId::FoolishShot),
+    );
+    fool::end_arrow_attack(&mut state);
+    assert_eq!(hp(&state, enemy), 200 - 10, "another card gets no Aim");
+    assert_eq!(
+        state.player_power_amount(PowerKind::Aim),
+        5,
+        "and spends none"
+    );
+}
+
 /// With no arrow left, `ShootArrowAtTarget` does not attack at all.
 #[test]
 fn no_arrow_no_attack() {

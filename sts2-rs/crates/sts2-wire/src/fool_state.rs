@@ -61,6 +61,9 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         open_plays,
         aim_latch,
         aim_source,
+        // A spent Aim latch (an instance that outlived its attack) is rare
+        // and not on the wire.
+        aim_spent: _,
         quietus_latched,
         arrow_attack_depth,
         stretch_latch,

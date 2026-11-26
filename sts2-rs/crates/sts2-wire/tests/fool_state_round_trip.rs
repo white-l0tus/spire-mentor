@@ -46,6 +46,7 @@ fn fool_state_round_trips() {
         play_seq: 7,
         open_plays: smallvec![(7, card)],
         aim_latch: Some(5),
+        aim_spent: None,
         aim_source: Some(card),
         quietus_latched: true,
         arrow_attack_depth: 1,
