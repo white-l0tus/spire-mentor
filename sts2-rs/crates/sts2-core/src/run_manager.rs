@@ -945,6 +945,10 @@ pub struct RunManager {
     /// room's reward (`CardCreationOptions.ForRoom`), `Some(None)` for a
     /// non-combat one.
     card_reward_reroll: Option<Option<crate::runstate::RoomType>>,
+    /// The rerollable pick is a hook reward (`ForRoom` from a relic such as
+    /// Dream Catcher, not the room's own combat reward): its reroll rolls
+    /// the same way it was first rolled (`CardReward.RerollOptions`).
+    card_reward_reroll_hook: bool,
     /// Offer positions of the pick-N select being applied, in pick order.
     deferred_pick_order: Vec<usize>,
     /// The open card reward's uniform re-roll options
@@ -1361,6 +1365,7 @@ impl RunManager {
             explicit_combat_reward_proceed: false,
             card_reward_from_custom_screen: false,
             card_reward_reroll: None,
+            card_reward_reroll_hook: false,
             deferred_pick_order: Vec::new(),
             card_reward_reroll_uniform: None,
             custom_reward_skipped: false,
@@ -5219,8 +5224,13 @@ impl RunManager {
                 .reroll_uniform_card_reward
                 .map(|f| f(&mut self.run_state, spec))
         });
+        let hook = std::mem::take(&mut self.card_reward_reroll_hook);
         let rolled = match room {
             _ if uniform.is_some() => uniform,
+            Some(room) if hook => self
+                .callbacks
+                .roll_hook_card_reward
+                .map(|f| f(&mut self.run_state, room)),
             Some(room) => self
                 .callbacks
                 .reroll_combat_card_reward
@@ -5449,10 +5459,20 @@ impl RunManager {
             && matches!(entry.reward, crate::runstate::ScreenReward::Card(_))
             && self.run_state.owns_active_relic(crate::RelicId::Driftwood))
         .then(|| {
-            (!custom)
-                .then(|| self.run_state.current_room.map(|r| r.room_type))
-                .flatten()
+            if custom {
+                // A custom set's card reward rerolls with its own creation
+                // options (`CardReward.RerollOptions`, CardReward.cs:115-120,
+                // 329-338): Dream Catcher's rest-site reward is
+                // `ForRoom(Monster)` (LS06144 step 668).
+                match &entry.reward {
+                    crate::runstate::ScreenReward::Card(cr) => cr.for_room,
+                    _ => None,
+                }
+            } else {
+                self.run_state.current_room.map(|r| r.room_type)
+            }
         });
+        self.card_reward_reroll_hook = custom;
         if take {
             self.take_screen_reward(entry.reward);
         } else if self.reward_screen.is_none() {
@@ -5876,9 +5896,9 @@ impl RunManager {
             .and_then(|room| {
                 self.callbacks
                     .roll_hook_card_reward
-                    .map(|f| f(&mut self.run_state, room))
+                    .map(|f| (room, f(&mut self.run_state, room)))
             });
-        if let Some(reward) = room_roll {
+        if let Some((room_kind, reward)) = room_roll {
             // `CardCreationOptions.ForRoom(player, room)` (Dream
             // Catcher's rest-heal card): an `Encounter`-source roll with
             // the room's odds, like Prayer Wheel's.
@@ -5886,7 +5906,8 @@ impl RunManager {
                 options: reward.options,
                 upgraded: reward.upgraded,
                 enchantments: reward.enchantments,
-                for_room: None,
+                // Kept for a Driftwood reroll of this reward.
+                for_room: Some(room_kind),
                 reroll_uniform: None,
             };
         }
@@ -10763,6 +10784,43 @@ mod tests {
             wongo as ModifyRewardsRunFn,
         );
         register_modify_rewards(crate::RelicId::LavaRock, lava as ModifyRewardsRunFn);
+    }
+
+    /// Driftwood's reroll of a hook card reward (Dream Catcher's
+    /// `ForRoom(Monster)` on a rest-site reward screen) rolls it the way it
+    /// was first rolled (`CardReward.RerollOptions`), not as the room's own
+    /// combat reward. The populated slate keeps its room for the reroll.
+    /// Lockstep seed LS06144 step 668.
+    #[test]
+    fn a_hook_card_reward_rerolls_as_it_was_first_rolled() {
+        use crate::cards::CardId;
+        use crate::runstate::{CardReward, RoomType};
+        fn hook(_rs: &mut RunState, _room: RoomType) -> CardReward {
+            CardReward::from_options(vec![CardId::Anger; 3])
+        }
+        fn combat(_rs: &mut RunState, _room: RoomType) -> CardReward {
+            CardReward::from_options(vec![CardId::Bash; 3])
+        }
+        let mut callbacks = drain_test_callbacks();
+        callbacks.roll_hook_card_reward = Some(hook);
+        callbacks.reroll_combat_card_reward = Some(combat);
+        let mut rm = RunManager::new(7, CharacterId::Ironclad).with_content_callbacks(callbacks);
+        let slate = rm.roll_card_reward_slate(CardReward::for_room(RoomType::Monster));
+        assert_eq!(slate.for_room, Some(RoomType::Monster));
+
+        rm.card_reward_options = vec![CardId::Clash; 3];
+        rm.card_reward_reroll = Some(slate.for_room);
+        rm.card_reward_reroll_hook = true;
+        assert_eq!(rm.do_card_reward_reroll(), ActionResult::Advanced);
+        assert_eq!(rm.card_reward_options, vec![CardId::Anger; 3]);
+
+        rm.card_reward_reroll = Some(Some(RoomType::Monster));
+        assert_eq!(rm.do_card_reward_reroll(), ActionResult::Advanced);
+        assert_eq!(
+            rm.card_reward_options,
+            vec![CardId::Bash; 3],
+            "a combat room's own reward rerolls as combat"
+        );
     }
 
     /// `Rewards` cursor at the Prayer Wheel roll of the last
