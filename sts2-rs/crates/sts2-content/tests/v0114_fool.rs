@@ -489,3 +489,32 @@ fn twine_block_from_a_thorns_kill_does_not_soak_the_hit_on_v0114() {
         assert_eq!(before - s.player.current_hp, hp_lost, "{version:?}");
     }
 }
+
+/// v0.114.0 Punch of Joy+ turns two Sadness into Joy through one
+/// `CardCmd.Transform(list)`: the originals leave the hand in shuffle order,
+/// each noting its index at removal, and the Joys go back in at those indices
+/// sorted (`PileIndexSort`). With `[Sadness, Strike, Sadness]` the order
+/// decides the layout: the first Sadness drawn first gives `[Joy, Joy,
+/// Strike]`; the last one first gives `[Joy, Strike, Joy]`. Transforming each
+/// in place only ever gave the second (LS04486 step 517).
+#[test]
+fn punch_of_joy_places_two_joys_like_a_batch_transform() {
+    let (mut packed, mut spread) = (0, 0);
+    for seed in 0..32 {
+        let mut s = fresh(GameVersion::V0_114_0);
+        s.run_rng = sts2_core::run_rng_set::RunRngSet::new(seed);
+        let _ = push_hand(&mut s, CardId::Sadness, false);
+        let _ = push_hand(&mut s, CardId::StrikeFool, false);
+        let _ = push_hand(&mut s, CardId::Sadness, false);
+        play(&mut s, CardId::PunchOfJoy, true, Some(0));
+        let h = hand_ids(&s);
+        if h == [CardId::Joy, CardId::Joy, CardId::StrikeFool] {
+            packed += 1;
+        } else if h == [CardId::Joy, CardId::StrikeFool, CardId::Joy] {
+            spread += 1;
+        } else {
+            panic!("unexpected hand {h:?}");
+        }
+    }
+    assert!(packed > 0 && spread > 0, "packed {packed}, spread {spread}");
+}

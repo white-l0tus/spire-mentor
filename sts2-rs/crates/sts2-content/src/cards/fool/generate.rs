@@ -239,8 +239,40 @@ pub(crate) fn play_punch_of_joy(state: &mut CombatState, t: Option<CreatureUid>)
     } else {
         1
     };
+    // C# `CardCmd.Transform(list)` (CardCmd.cs:394-475): it removes every
+    // original first, in list (shuffle) order, noting each one's hand index
+    // at removal time; it then sorts by that index (`PileIndexSort`) and
+    // inserts each replacement at its noted index. With two Sadness the
+    // second's index is taken after the first left the hand, so the Joys do
+    // not always land on the Sadness slots (LS04486 step 517).
+    let mut work: Vec<CardUid> = state.player.hand.to_vec();
+    let mut noted: Vec<(usize, CardUid)> = Vec::new();
     for &uid in sadness.iter().take(n) {
-        let _ = card_effects::transform_card_in_place(state, uid, fool_card(CardId::Joy));
+        if let Some(i) = work.iter().position(|&u| u == uid) {
+            work.remove(i);
+            noted.push((i, uid));
+        }
+    }
+    noted.sort_by_key(|&(i, _)| i);
+    let mut joys: Vec<(usize, CardUid)> = Vec::new();
+    for (i, uid) in noted {
+        if let Some(joy) = card_effects::transform_card_in_place(state, uid, fool_card(CardId::Joy))
+        {
+            joys.push((i, joy));
+        }
+    }
+    if joys.len() > 1 {
+        let mut hand: Vec<CardUid> = state
+            .player
+            .hand
+            .iter()
+            .copied()
+            .filter(|u| !joys.iter().any(|(_, j)| j == u))
+            .collect();
+        for (i, joy) in joys {
+            hand.insert(i.min(hand.len()), joy);
+        }
+        state.player.hand = hand.into_iter().collect();
     }
     EffectResult::Resolved
 }

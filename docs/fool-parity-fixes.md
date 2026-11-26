@@ -425,6 +425,8 @@ Game-state fixes (engine). Both first showed up as state diffs on the fresh set 
 
 - **Potions after the final boss** (LS03282, an interface stop on the fresh set `p32`: C# offered Fruit Juice on the victory reward screen, Rust only Proceed). The game keeps the potion popup open there (`NPotionPopup`, `CanUseOrRemovePotions`), so an `AnyTime` potion can still be drunk before the Architect. The new `RunManager::use_potion_after_victory` drinks one in `Phase::RunOver` once the run is won; Foul Potion is excluded because it has no merchant to hit there. Test: `run_manager` `fruit_juice_can_be_drunk_after_the_final_boss`.
 
+- **Punch of Joy+ places its two Joys like one batch transform** (LS04486 step 517, an interface stop on the fresh set `fj11`: hand order differed, so the lockstep mapping of the two Defends was ambiguous). v0.114.0 `PunchOfJoy.OnPlay` hands every pick to one `CardCmd.Transform(list)` (CardCmd.cs:394-475). That removes the originals in shuffle order, noting each index at removal time, sorts by index (`PileIndexSort`), and inserts each Joy at its noted index. The engine transformed each Sadness in its own slot. C# `[Sadness, Wah Hammer, Defend, Defend, Sadness, …]` became `[Joy, Wah Hammer, Defend, Joy, Defend, …]`; Rust put the second Joy after both Defends. Test: `v0114_fool.rs` `punch_of_joy_places_two_joys_like_a_batch_transform`.
+
 Observation fixes (adapter):
 
 - **Explosive Arrows** (LS02643 step 625, candidate 6: C# 8 more per target). C# `Fool.cs` FoolPreview adds the power's Unpowered damage to every hittable enemy for each shot a targeted Shoot card fires (`shots = min(plays, available arrows)`). The target is skipped once that round killed it. Kills on other enemies leave candidate 10. As with Violent Chord, the recompute drops Serpent Form.
@@ -478,7 +480,7 @@ Observation fixes (adapter):
   - `CARDMOD:REPLAY` on card-reward pick options with Glam/Spiral.
 - **Arrow payouts after every rider; Dense Vegetation heal** (LS02739 step 289; LS02562 step 22). Epic Retrieval and Yah energy and Twine block are now computed last in the candidate, so a kill that only a rider (Violent Chord) lands still pulls every arrow (C# `Fool.cs` uses the final `tgtDead`). Dense Vegetation's `Heal` is the rest-site heal as a decimal: MaxHp × 0.3, plus 15 with Regal Pillow (`HealRestSiteOption.GetHealAmount`).
 
-Engine gates after the engine commits of this loop: nextest 10760 passed (21 skipped), doctests 6, fmt, clippy `-D warnings`.
+Engine gates after the engine commits of this loop: nextest 10761 passed (21 skipped), doctests 6, fmt, clippy `-D warnings`.
 - **Victory-screen potions and hand-order plays** (LS03282; LS03337 step 442, `p33`). The adapter now lists `UsePotion` actions on the post-victory screens (Rewards, then the Architect dialogue) and routes them to `use_potion_after_victory`. The engine emits zero-cost buff cards (Rage) first among the plays as an MCTS heuristic. The C# host lists plays in hand order, so with two Cho Limbs in hand the lockstep mapping was ambiguous. The adapter now sorts PlayCard actions by hand index, keeping target order and the positions of other actions.
 - **Fresh-seed sweep LS03364–LS03651 (288 seeds, all terminal, no state diffs; 0.2–1.3% before, 0.1–0.3% after)**. Fixes for its top signatures (adapter only):
   - Show Off's `AimPower` var is `BaseAim + IncreasedAim` (`ShowOff.cs` `UpdateAim`; the engine keeps the increase in the card's `Generic` var). LS03445 step 653: C# 7, Rust 5.
