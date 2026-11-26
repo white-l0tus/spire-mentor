@@ -502,6 +502,18 @@ Engine gates after the engine commits of this loop: nextest 10760 passed (21 ski
   - Header 32's `back` counts finished plays this turn, not cards (C# `CardPlaysFinished.Count`). A Bounce that The World pulled back and that was played again counts twice. The adapter records the PlayCard actions of Thrumming Hatchet, Bolas and Bounce per floor and turn. LS03720 step 611: C# 3, Rust 2; confirmed with a temporary C# print, since reverted.
   - Candidate 10 applies the Strength-loss cards of C# `Fx23` (F113): Dark Shackles, Enfeebling Touch, Mangle, Piercing Wail, Crush Under and Dying Star are temporary and last until the enemy turn ends; Shared Fate and Resonance are permanent. The Weak attacks are Uppercut, Putrefy, Comet, Falling Star, Gamma Blast, Defy, Know Thy Place, Sucker Punch, Leg Sweep, and Go for the Eyes when the target intends to attack. LS03678 step 531, Dark Shackles: C# 23, Rust 32; LS03695 step 191, Uppercut: C# 5, Rust 8.
   - Left open: LS02650 step 113 (Rain Shot's kill gives candidate 10 = 0 in C#, 4 in Rust); Hotfix candidate 9 (LS03695 step 191); Iteration power 6; Pael's Flesh counter; Hatch/Strength order (LS03796 step 417); Slippery Bridge's pool mark order (LS03698 step 407).
+- **Fresh-seed sweep LS03940–LS04227 (288 seeds; 0.2–1.0% before, 0.2–0.4% after)**. Fixes (adapter only):
+  - Lethality's first-attack bonus is in the hand preview (`LethalityPower.ModifyDamageMultiplicative`: a card in hand passes `num2 = 0`). The engine applies it only to a card on the Play pile. LS04154 step 285: Strike 9, Rust 6.
+  - Rain Shot hits every other hittable enemy with its preview damage on the target (`RainShot.OnPlay`). Kills from that splash join candidate 10's skip list. LS03948 step 477: C# 16, Rust 28. This also fixes LS02650 step 113 from the baseline (C# 0, Rust 4).
+  - Iteration power 6 = a Status card drawn this turn (`StatusDrawnThisTurn`; the engine's `status_cards_drawn_this_turn`).
+  - Pael's Flesh off combat: a fight that ends on the enemy turn with the player alive still runs `SwitchSides`, so `TurnNumber` is one higher (LS03981 step 891: 12, Rust 11). On a player death the turn number stays.
+  - Well-Laid Plans (v0.111.0+) keeps the whole hand (`ShouldFlush` false), as in the engine. Header 32 now counts it (LS03981 step 220: C# 9, Rust 3).
+  - Pael's Eye is Active on the player's turn until a non-auto card is played (the engine's extra-turn check), and 6 = `UsedThisCombat` (relic counter bit 0). LS03999 steps 269/327.
+  - Tools of the Trade's turn-start discard names its power as the selection source (LS04147 step 264).
+  - Mad Science's block variant goes through Dexterity and Frail (the engine card has `base_block` 0). LS03995 step 516: C# 6, Rust 8.
+  - Header 32's Bounce count includes replays (a Glam Bounce finishes twice). LS03967 step 709.
+  - **State divergence left open**: LS04159 floor 43 (C# Fabricator, Rust Scrolls of Biting). After a Battleworn Dummy fight that ended in the same step, C# had `normalEncountersVisited` 2 (room stack back to EventRoom), Rust 1. A temporary C# print confirmed it. A Dense Vegetation fight does not do this (LS03365), and the decompilation only marks visits at room count 1. This happened once in about 1,000 seeds.
+  - Left open: The Devil candidate 4/6 (LS04110 step 665, known draw-top count); Plating during a turn-start pick (LS03954 step 755); Pael's Flesh Active on the death frame.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
