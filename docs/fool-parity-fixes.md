@@ -533,6 +533,10 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
   - Pael's Flesh off combat takes the finished fight's own `TurnNumber`. A fight that a turn-start effect ended is already on the next turn (LS04517 step 648: C# 15, Rust 14).
   - Upgraded Bone Shards' Block is the table's 12. The engine applies the upgrade in its handler and keeps `base_block` 9 (LS04833 step 550).
   - Void Form 8 = `cardsPlayedThisTurn` (counted from when it is applied, reset at turn start), 11 = plays still free (C# `Powers.cs`). LS04900 step 661. Left open: a 1-play gap at some turn starts (LS04900 step 681).
+- **Fresh-seed sweep LS05092–LS05379 (288 seeds; 0.2–1.6%)**. Adapter fixes:
+  - Velvet Choker shows this turn's started plays (`CardPlaysStarted`) whenever a fight is in progress (LS05326 step 481, 218 frames).
+  - Philosopher's Stone Strength goes first only when it existed at the fight's first frame. A Decimillipede segment that died and revived got its Strength later from a move (LS05116 step 262, 150 frames).
+  - **State divergence left open**: LS05276 floor 39, Unknown room. C# rolled Thermae Nonupeipe and Rust the Fake Merchant. With HP 66/83, Thermae's `IsAllowed` (HP ≤ 75%) is false at room entry, so C# evaluated eligibility at another time; not yet traced.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
