@@ -689,8 +689,10 @@ pub const EPIC_RETRIEVAL_ENERGY: i32 = 3;
 /// energy), Twine (block), EpicRetrieval (energy when it is the source).
 fn after_arrow_dislodged(state: &mut CombatState) {
     // YahPower: `triggeredThisTurn` lives in the instance's counter as the
-    // round it fired (reset by `BeforeSideTurnStart` = a new player round).
-    let round = i32::from(state.round);
+    // player turn it fired. `BeforeSideTurnStart` resets it on every player
+    // turn, an extra one included, which bumps `TurnNumber` but not the round
+    // (LS04869 step 733: after a Pael's Eye turn Yah paid no energy).
+    let round = i32::from(state.turn_number());
     let mut yah_energy = 0;
     for uid in state.player_power_uids() {
         if let Some(p) = state.powers.get_mut_by_id(uid.0) {

@@ -328,7 +328,7 @@ fn serrated_arrows_boost_hits_on_impaled_targets() {
 }
 
 /// Yah: energy on the player's arrow dislodge, once per turn (a new player
-/// round re-arms it).
+/// turn re-arms it).
 #[test]
 fn yah_grants_energy_once_per_turn() {
     let (mut state, enemy) = fresh();
@@ -343,6 +343,12 @@ fn yah_grants_energy_once_per_turn() {
     fool::shoot_arrow_at_target(&mut state, enemy, 1, 1);
     fool::dislodge_arrow(&mut state, enemy);
     assert_eq!(state.player.energy, e0 + 4);
+    // An extra turn (Pael's Eye) keeps the round but is a new player turn:
+    // `BeforeSideTurnStart` re-arms Yah (LS04869 step 733).
+    state.combat_log.extra_turns_taken_this_combat += 1;
+    fool::shoot_arrow_at_target(&mut state, enemy, 1, 1);
+    fool::dislodge_arrow(&mut state, enemy);
+    assert_eq!(state.player.energy, e0 + 6);
 }
 
 /// ExplosiveArrows: Amount Unpowered damage to every enemy per impale.
