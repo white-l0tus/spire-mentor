@@ -761,6 +761,26 @@ pub fn resume_event_after_combat_callback(
 
 #[cfg(test)]
 mod tests {
+    /// `UnrestSite.CalculateVars` sets `Heal = MaxHp - CurrentHp`, which both
+    /// options carry (LS10887).
+    #[test]
+    fn unrest_site_options_carry_the_missing_hp_as_heal() {
+        let mut rs = RunState::new();
+        rs.enter_event_room(EventId::UnrestSite);
+        rs.max_hp = 80;
+        rs.current_hp = 55;
+        let opts = present(&rs).expect("bound");
+        for o in &opts {
+            assert!(
+                o.vars
+                    .iter()
+                    .any(|(k, v)| *k == "Heal" && format!("{v:?}").contains("25")),
+                "{:?}",
+                o.vars
+            );
+        }
+    }
+
     /// The first page reads the gold from when the map move bound the event,
     /// before Maw Bank's room-entry +12 (C# `GenerateInitialOptions` runs
     /// first). Later pages read the live gold. Lockstep seed LS07380.

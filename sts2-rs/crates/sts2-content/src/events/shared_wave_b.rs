@@ -2349,7 +2349,8 @@ const UNREST_SITE_OPTIONS: &[EventOptionSpec] = &[
         default_label: "Rest",
         default_description: "Heal to full, gain Poor Sleep curse.",
         default_vars: &[],
-        vars_fn: None,
+        // `UnrestSite.CalculateVars`: `Heal = MaxHp - CurrentHp` (LS10887).
+        vars_fn: Some(|s| vec![("Heal", (s.max_hp - s.current_hp).max(0).into())]),
         title_vars_fn: None,
         handler: unrest_site_rest,
     },
@@ -2362,7 +2363,12 @@ const UNREST_SITE_OPTIONS: &[EventOptionSpec] = &[
             "MaxHpLoss",
             EventVarSpec::Int(UNREST_SITE_KILL_MAX_HP_LOSS as i64),
         )],
-        vars_fn: None,
+        vars_fn: Some(|s| {
+            vec![
+                ("Heal", (s.max_hp - s.current_hp).max(0).into()),
+                ("MaxHpLoss", i64::from(UNREST_SITE_KILL_MAX_HP_LOSS).into()),
+            ]
+        }),
         title_vars_fn: None,
         handler: unrest_site_kill,
     },
