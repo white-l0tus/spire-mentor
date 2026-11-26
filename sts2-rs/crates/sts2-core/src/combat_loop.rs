@@ -1812,8 +1812,15 @@ fn auto_play_collect_suspending(
     // suspended card and its siblings have finished.
     // A turn-start batch runs outside any card or potion effect, so each
     // auto-play's `OnPlayWrapper` ends with `CheckForEmptyHand`.
-    play_collected_auto_plays(state, &ap.collected, ap.force_exhaust, true)
-        .then(crate::PendingAutoplay::default)
+    if play_collected_auto_plays(state, &ap.collected, ap.force_exhaust, true) {
+        // The suspended card's attack commands have finished when its select
+        // opens (C# `AfterAttack` fired), so Skittish's block shows at the
+        // pick, as on the played-card path (LS07499: Mayhem's Wah Ki hit a
+        // Phantasmal Gardener, then asked for its discard pick).
+        hooks::grant_latched_skittish(state);
+        return Some(crate::PendingAutoplay::default());
+    }
+    None
 }
 
 /// Drain a side-wide relic channel: the seated player's relics, then each

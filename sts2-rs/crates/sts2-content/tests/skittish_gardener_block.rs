@@ -322,3 +322,36 @@ fn skittish_block_lands_before_a_post_attack_sleight_of_flesh_hit() {
     assert_eq!(state.creatures[0].current_hp, 200 - 7 - 3);
     assert_eq!(state.creatures[0].block, 0);
 }
+
+/// The same pause on a card that Mayhem auto-played at turn start: its attack
+/// command has finished when its select opens, so the block is there at the
+/// pick (lockstep seed LS07499: Wah Ki's discard pick after it hit a
+/// Phantasmal Gardener).
+#[test]
+fn skittish_block_shows_at_an_auto_played_cards_selection() {
+    let mut state = gardener_state(0);
+    state.phase = CombatPhase::PlayerTurnStart;
+    let filler: Vec<_> = (0..5)
+        .map(|_| push_card(&mut state, CardId::DefendIronclad, 0))
+        .collect();
+    let headbutt = push_card(&mut state, CardId::Headbutt, 9);
+    for id in [CardId::StrikeIronclad, CardId::Bash] {
+        let in_discard = push_card(&mut state, id, 6);
+        state.player.discard.push(in_discard);
+    }
+    state.player.draw = filler.iter().copied().chain([headbutt]).collect();
+    let puid = state.player.creature_uid.expect("player creature");
+    sts2_core::card_effects::apply_power_to_creature(&mut state, puid, PowerKind::Mayhem, 1);
+
+    let step = sts2_core::combat_loop::start_player_turn(&mut state);
+    assert_eq!(
+        step,
+        sts2_core::StepResult::PendingChoice,
+        "Headbutt's pick"
+    );
+    assert_eq!(state.creatures[0].current_hp, 200 - 9);
+    assert_eq!(
+        state.creatures[0].block, 6,
+        "Skittish granted before the pick"
+    );
+}
