@@ -480,6 +480,21 @@ Observation fixes (adapter):
 
 Engine gates after the engine commits of this loop: nextest 10760 passed (21 skipped), doctests 6, fmt, clippy `-D warnings`.
 - **Victory-screen potions and hand-order plays** (LS03282; LS03337 step 442, `p33`). The adapter now lists `UsePotion` actions on the post-victory screens (Rewards, then the Architect dialogue) and routes them to `use_potion_after_victory`. The engine emits zero-cost buff cards (Rage) first among the plays as an MCTS heuristic. The C# host lists plays in hand order, so with two Cho Limbs in hand the lockstep mapping was ambiguous. The adapter now sorts PlayCard actions by hand index, keeping target order and the positions of other actions.
+- **Fresh-seed sweep LS03364–LS03651 (288 seeds, all terminal, no state diffs; 0.2–1.3% before, 0.1–0.3% after)**. Fixes for its top signatures (adapter only):
+  - Show Off's `AimPower` var is `BaseAim + IncreasedAim` (`ShowOff.cs` `UpdateAim`; the engine keeps the increase in the card's `Generic` var). LS03445 step 653: C# 7, Rust 5.
+  - A play that auto-plays other hand cards (The Fool, Cho Chorus, The Devil) shrinks the end-of-turn hand by those cards too: C# `Cand29.cs` `hd = −1 + _autoHand`. This counts for Cloak Clasp (LS03367 step 258, candidate 10: C# 10, Rust 8). The candidate's draws are capped by the space left after the auto-plays, so Motif draws from Cho Chorus's auto-plays count (LS03608 step 681, candidate 13: C# 4, Rust 2).
+  - Event vars fall back to the current event when the option key is not an event key. Doll Room's relic options carry `TakeTimeHpLoss`/`ExamineHpLoss` (LS03372 step 214: 5/15, Rust 0).
+  - When the engine's option vars repeat a name (`option_vars` = `default_vars`, then `vars_fn`), the last one is the build's value. Zen Weaver's Breathing Techniques shows 25, not the pre-v0.113 50 (LS03368 step 230). Waterlogged Scriptorium's Prickly Sponge shows 120, not 99 (LS03367 step 15).
+  - Rampage's damage includes its per-play growth (`Rampage.cs`: `Damage.BaseValue += Increase`; the engine's `RampageDamage` var). LS03570 step 247: C# 15, Rust 10.
+  - Dense Vegetation `Gold` = `NextInt(61, 100)` and Punch Off `Gold` = `NextInt(91, 99)`, both off the shared event stream (`CalculateVars`; the engine rolls Dense Vegetation's only on Trudge On and never rolls Punch Off's). LS03365 step 42: 85, Rust 0; LS03375 step 42: 91, Rust 0.
+  - Encore's `PlaysRemaining` counts only finished plays (`EncorePower.AfterCardPlayed`). The engine counts plays as they start, so a mid-play selection showed one play too many (LS03369 step 342).
+  - Endless Conveyor options carry `NumOfGrabs` in 14 (`Events.cs`; the engine keeps it in the event's `scratch[0]`). LS03390 step 116.
+  - Slippery in the end-of-turn preview: sure hits are cut to 1 per stack (`slipCut`); the knapsack's `most` drops `slip × (minPd − 1)`; and a Slippery enemy's sure hits stay out of the candidate kill check (C# `EndTurn.cs`). LS03446 step 130, Vantom with Parrying Shield: C# 182, Rust 177.
+  - Combat stat 14 is C# `_luckyKills`: enemies only a random-target passive can kill. It was never set (LS03376 step 738).
+  - Shroud and Pillar of Creation have an `Unpowered` BlockVar, so Dexterity does not apply (LS03423 step 688: C# 3, Rust 4).
+  - With a full potion belt, the shelf potions' price goes through `ModifyMerchantPrice` (The Courier). LS03423 step 146: C# 38, Rust 48.
+  - Brilliant Scarf's `Cards` is 6 on v0.114.0. `tables.json` still had 5, which Nonupeipe's option showed (LS03416 step 447).
+  - Left open: the Knowledge Demon enemy-turn preview (LS03371 step 408), Trial `EntrantNumber`, and the shop-removal count during a removal pick (LS03378 step 515: C# 1, Rust 2). Also left open: Pael's Tooth while its obtain selection is open (Disabled in Rust, Normal in C#) and Music Box's used flag on the game-over frame.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
