@@ -1836,3 +1836,26 @@ fn sovereign_blade_with_parry_takes_the_stretch_bonus() {
     assert_eq!(s.player.block, 17);
     assert_eq!(player_power(&s, PowerKind::Stretch), 0, "spent on the play");
 }
+
+/// Lost Lute auto-plays Rage from the draw pile inside Ki Hop's
+/// `AfterCardPlayed`: C# walks a snapshot of the listeners taken before the
+/// Rage power existed, so Ki Hop (an Attack) gains no Rage block
+/// (lockstep seed LS10130).
+#[test]
+fn a_rage_that_lost_lute_auto_plays_ignores_the_card_that_played_it() {
+    let mut s = fresh(V113, CharacterId::Fool);
+    push_draw(&mut s, CardId::RageCard);
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::LostLute, 1);
+    s.player.energy = 9;
+    s.player.block = 0;
+    play(&mut s, CardId::KiHop, false, Some(0));
+    assert_eq!(
+        player_power(&s, PowerKind::Rage),
+        3,
+        "Lost Lute played Rage"
+    );
+    assert_eq!(s.player.block, 0, "Ki Hop's own play gets no Rage block");
+    play(&mut s, CardId::StrikeFool, false, Some(0));
+    assert_eq!(s.player.block, 3, "a later Attack does");
+}

@@ -5,7 +5,24 @@ use super::prelude::*;
 pub(crate) fn play_rage(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     // C# Rage.cs OnUpgrade bumps Power 3 -> 5. Bead `sts2-rs-zvm2n`.
     let amount = if current_upgraded(state) { 5 } else { 3 };
+    let fresh = state.player_power_amount(PowerKind::Rage) == 0;
     apply_power_to_player(state, PowerKind::Rage, amount);
+    // Stamp a fresh Rage with this play's sequence: an outer card whose
+    // `AfterCardPlayed` walk auto-played this one (Lost Lute) began before
+    // the power existed, so it does not react to that card (LS10130).
+    if fresh {
+        if let Some(seq) = sts2_core::fool::fool(state).map(|f| f.play_seq) {
+            let uid = state.player_power_uids().into_iter().find(|u| {
+                state
+                    .powers
+                    .get_by_id(u.0)
+                    .is_some_and(|p| p.kind == PowerKind::Rage)
+            });
+            if let Some(p) = uid.and_then(|u| state.powers.get_mut_by_id(u.0)) {
+                p.counter = i32::try_from(seq).unwrap_or(i32::MAX);
+            }
+        }
+    }
     EffectResult::Resolved
 }
 

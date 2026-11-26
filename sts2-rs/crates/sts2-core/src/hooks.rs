@@ -17625,6 +17625,13 @@ fn dispatch_after_card_played_player_powers_body(
                     // `enemy_hitting_player_reactions` walk below, not this
                     // commutative `pending` lane. Bead
                     // `sts2-rs-after-card-played-power-order-w2i4c`.
+                    // A Rage that a nested auto-play created after this
+                    // play finished is not among its `AfterCardPlayed`
+                    // listeners (C# walks a snapshot; see `play_rage`).
+                    PowerKind::Rage
+                        if crate::fool::fool(state).is_some_and(|f| {
+                            power.counter >= i32::try_from(f.last_finished_seq).unwrap_or(i32::MAX)
+                        }) => {}
                     PowerKind::Rage
                     | PowerKind::Vigor
                     | PowerKind::DevourLifePower
