@@ -570,6 +570,12 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
   - NoBlock zeroes the hand block preview, the enchantment's bonus included (LS06872 step 843: C# 0, Rust 2).
   - A Skill that Master Planner marked shows Sly (`CardCmd.ApplyKeyword`; the engine's `sly_this_combat`). LS07507 step 661.
   - The C# host records select info only for `CardSelectCmd` methods that take `CardSelectorPrefs`; `FromHandForUpgrade` (Armaments) has none, so its prompt has no source, generic prompt or method (LS07507 step 656).
+  - Conductor's Baton's this-turn flag counts the fight's final play: the card that won the fight can trigger it after the last decision frame (LS07892 step 452, 24 frames).
+  - A picked deck card in a deck selection shows its enchantment id, like deck cards (Preserved Fog's removal, LS07786 step 434).
+  - Header 29's death check reads the run and combat state: the ending marker can still read Playing on the game-over frame (LS07786 step 783).
+- **Fresh-seed sweep LS07972–LS08259 (288 seeds; 0.1–0.2%; no state divergence)**. Adapter fixes:
+  - Florescence's v0.114.0 pick (`FromHand` with `TransformSelectionPrompt`) shows the transform prompt (LS08029 step 212, 22 frames).
+  - The threshold stuns (Plow, Shriek: HP at or below the stacks) count the candidate's total damage on its target, follow-up damage included, as C# `FoeHpLoss` does. Wah Cho's 3 plus a 7 follow-up broke Ceremonial Beast's Plow 160 (LS07995 step 190: C# 0 loss, Rust 20).
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
