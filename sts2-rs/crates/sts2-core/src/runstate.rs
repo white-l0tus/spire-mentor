@@ -6174,7 +6174,46 @@ impl RunState {
             current_hp_delta: -applied,
         };
         let _ = crate::run_effects::dispatch_after_max_hp_changed(self, &ctx);
+        if self.current_hp <= 0 {
+            self.prevent_out_of_combat_death();
+        }
         applied
+    }
+
+    /// Death prevention for out-of-combat HP loss. C# routes event and
+    /// relic damage through `CreatureCmd.Damage`, whose kill check asks
+    /// `Hook.ShouldDie` and then `Hook.ShouldDieLate` even outside combat,
+    /// so a lethal event toll is survived by FairyInABottle
+    /// (`Potions/FairyInABottle.cs`, `max(MaxHp * 0.3, 1)`) first and then
+    /// by an armed LizardTail (`Relics/LizardTail.cs`, `max(1, MaxHp / 2)`,
+    /// `WasUsed` mirrored on `relic_counters` as 1). The combat side does
+    /// the same in `combat_loop::try_fairy_in_a_bottle_prevent_death` and
+    /// `relic_effects::lizard_tail`. Seed LS05384: a Slippery Bridge
+    /// hold-on at low HP left C# at 38/77 with a spent tail while Rust
+    /// ended the run.
+    fn prevent_out_of_combat_death(&mut self) {
+        if let Some(slot) = self
+            .potions
+            .iter()
+            .position(|p| *p == crate::potions::PotionKind::FairyInABottle)
+        {
+            let _ = self.remove_potion_from_belt(slot);
+            let revive = (self.max_hp.saturating_mul(30) / 100).max(1);
+            let _ = self.heal(revive);
+            return;
+        }
+        if self.owns_active_relic(RelicId::LizardTail)
+            && self
+                .relic_counters
+                .get(&RelicId::LizardTail)
+                .copied()
+                .unwrap_or(0)
+                == 0
+        {
+            self.relic_counters.insert(RelicId::LizardTail, 1);
+            let revive = (self.max_hp.saturating_mul(50) / 100).max(1);
+            let _ = self.heal(revive);
+        }
     }
 
     /// Take `amount` HP of damage outside of combat. Alias for
@@ -9706,6 +9745,33 @@ mod tests {
         let lost = rs.lose_hp(-5);
         assert_eq!(lost, 0);
         assert_eq!(rs.current_hp, 0);
+    }
+
+    /// A lethal out-of-combat toll is survived by FairyInABottle first,
+    /// then by an armed LizardTail (C# `Hook.ShouldDie` / `ShouldDieLate`
+    /// run on `CreatureCmd.Damage` outside combat too). Seed LS05384.
+    #[test]
+    fn lethal_event_damage_is_prevented_by_fairy_then_lizard_tail() {
+        let mut rs = RunState::new();
+        rs.max_hp = 77;
+        rs.current_hp = 5;
+        rs.relics.push(RelicId::LizardTail);
+        rs.potions.push(crate::potions::PotionKind::FairyInABottle);
+        rs.lose_hp(9);
+        assert_eq!(rs.current_hp, 23, "Fairy revives at floor(30%)");
+        assert!(rs.potions.is_empty());
+        assert_eq!(
+            rs.relic_counters
+                .get(&RelicId::LizardTail)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        rs.lose_hp(40);
+        assert_eq!(rs.current_hp, 38, "the tail revives at floor(50%)");
+        assert_eq!(rs.relic_counters.get(&RelicId::LizardTail), Some(&1));
+        rs.lose_hp(40);
+        assert_eq!(rs.current_hp, 0, "a spent tail no longer saves");
     }
 
     /// `RunState::take_damage` is a thin alias for `lose_hp`
