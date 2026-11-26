@@ -516,6 +516,10 @@ Engine gates after the engine commits of this loop: nextest 10761 passed (21 ski
   - Header 32's Bounce count includes replays (a Glam Bounce finishes twice). LS03967 step 709.
   - **State divergence left open**: LS04159 floor 43 (C# Fabricator, Rust Scrolls of Biting). After a Battleworn Dummy fight that ended in the same step, C# had `normalEncountersVisited` 2 (room stack back to EventRoom), Rust 1. A temporary C# print confirmed it. A Dense Vegetation fight does not do this (LS03365), and the decompilation only marks visits at room count 1. This happened once in about 1,000 seeds.
   - Left open: The Devil candidate 4/6 (LS04110 step 665, known draw-top count); Plating during a turn-start pick (LS03954 step 755); Pael's Flesh Active on the death frame.
+- **Fresh-seed sweep LS04228–LS04515 (288 seeds; 0.1–0.7%; one interface stop, LS04486, fixed in the engine above)**. Adapter fixes:
+  - Pael's Flesh's enemy-turn rule excludes Battleworn Dummy fights: its time limit ends the fight at the player's turn end, before `SwitchSides`. LS04239 step 538: C# 3, Rust 4.
+  - Hardened Shell caps the all-enemy kill check too, not only the targeted one. LS04239 step 216, Wah Blast on Skulking Colony: C# 0 kills, Rust 1.
+  - Left open: LS04254 step 536, energy and Pael's Flesh display during a turn-start pick (C# energy 4, Rust 3).
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
