@@ -581,6 +581,7 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
 - **Fresh-seed sweep LS08260–LS08547 (288 seeds; 0.0–0.3%; no state divergence)**. The adapter's threshold-stun fix brought the 14-set baseline to 0.0–0.4% (`fb`). Left open: Ripple Basin shows Active on the game-over frame in Rust only (LS08367 step 744).
   - Adapter fixes found here: Aim power feature 8 (above), Stretch power feature 9 = `gaveBonusBlock` while its card's play is open (LS08276 step 406), and header 32 counts no Myte or Mecha Knight hand cards when an extra turn follows (LS08530 step 297). Left open: LS08530 step 374, card candidates' loss on a Pael's Eye turn (C# 0, Rust 20; the C# `_lossAfterNoExtra` path).
 - **Fresh-seed sweep LS08548–LS08835 (288 seeds; 0.0–0.3%; one state divergence, LS08575, fixed in the engine above)**. The Aim fix kept the 14-set baseline at 0.0–0.4% (`fc`).
+- **Fresh-seed sweep LS08836–LS09123 (288 seeds; 0.1–0.4%; one one-frame state diff, left open)**. The Doom fix kept the 14-set baseline at 0.0–0.4% (`fd`). Left open: LS09067 step 981. A turn-start Stratagem pick opens partway through Mayhem's auto-played Wah Cho: in C# after its attack (Queen 262) and before Violent Chord's `AfterCardPlayed` 9; in Rust after Violent Chord (253). The state after the pick is the same. Same family as LS05397.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
