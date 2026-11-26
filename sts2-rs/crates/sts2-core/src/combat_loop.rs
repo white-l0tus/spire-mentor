@@ -4027,11 +4027,22 @@ fn run_turn_end_in_hand_cards(
         // is dead we must surface that to the caller before further
         // pipeline stages (retain compute, flush, after_turn_end) run.
         if state.is_over {
-            return if state.player_won {
-                StepResult::CombatWon
-            } else {
-                StepResult::CombatLost
-            };
+            if !state.player_won {
+                // C# `DoTurnEndCards` starts every turn-end card's effect
+                // without checking for the end (CombatManager.cs:1736-1766),
+                // so a Debt after the lethal Wither still takes its gold
+                // from the dead player (LS07334: 52 -> 42 on the game-over
+                // screen). The run is over, so of the later cards only
+                // Debt's gold loss is observable.
+                for &later in &turn_end_cards[i + 1..] {
+                    let later_id = state.cards[later.0.get() as usize - 1].card_id;
+                    if later_id == cards::CardId::Debt && state.player.hand.contains(&later) {
+                        let _ = execute_turn_end_in_hand_effect(state, later, later_id, hand_count);
+                    }
+                }
+                return StepResult::CombatLost;
+            }
+            return StepResult::CombatWon;
         }
         let _ = lost;
 
@@ -25227,6 +25238,25 @@ mod tests {
             state.gold, 40,
             "DEBT must lose 10 gold from live combat gold"
         );
+    }
+
+    /// A Debt after the turn-end card that killed the player still takes its
+    /// gold: C# `DoTurnEndCards` starts every turn-end card without an end
+    /// check. Lockstep seed LS07334 (a lethal Wither, then Debt).
+    #[test]
+    fn debt_after_a_lethal_turn_end_card_still_takes_gold() {
+        let mut state = state_with_curse_in_hand(CardId::BadLuck);
+        state.player.current_hp = 10;
+        state.gold = 52;
+        let debt = CardUid::new(2).expect("non-zero");
+        state.cards.push(mk_curse(debt, CardId::Debt));
+        state.player.hand.push(debt);
+
+        assert_eq!(
+            end_player_turn_phase_two(&mut state),
+            StepResult::CombatLost
+        );
+        assert_eq!(state.gold, 42);
     }
 
     /// DEBT clamp case: when gold < 10, lose only what's available
