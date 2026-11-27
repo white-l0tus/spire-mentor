@@ -2068,6 +2068,9 @@ pub struct RunState {
     /// were picked (the AlphaDefect host's `CardSelectDecision` resolves
     /// `_selected` as clicked), not in offer order. Off by default.
     pub host_selections_in_pick_order: bool,
+    /// Combats copy it to `CombatState::host_test_mode`: the AlphaDefect host
+    /// runs the game with `TestMode.IsOn`. Off by default.
+    pub host_test_mode: bool,
     /// Crystal Sphere's event Rng after its rewards were rolled: its card
     /// rewards carry it as their `CardCreationOptions` Rng override, so
     /// Driftwood's re-roll draws on from here (`CrystalSphereCardReward.
@@ -2661,6 +2664,7 @@ impl Default for RunState {
             card_reward_reroll_actions: false,
             host_defers_side_turn_start: false,
             host_selections_in_pick_order: false,
+            host_test_mode: false,
             crystal_sphere_reward_rng: None,
             deck_select_screens: false,
             deck_select_picked: Vec::new(),

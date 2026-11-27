@@ -2020,14 +2020,27 @@ fn run_after_player_turn_start_cluster(
                 // with no amount check.
                 crate::event_log::flash_player_power(state, crate::PowerKind::RollingBoulder);
                 if amount > 0 {
-                    // The real game's boulder hits each enemy with its own
-                    // `DoDamage` as it rolls past (NRollingBoulderVfx), not
-                    // the TestMode branch's one multi-target call.
-                    crate::card_effects::deal_damage_to_each_alive_enemy_in_turn(
-                        state,
-                        amount,
-                        ValueProps::UNPOWERED,
-                    );
+                    if state.host_test_mode {
+                        // TestMode's one `DoDamage` over every hittable enemy:
+                        // its kills die after the last hit, so a Kaiser Crab
+                        // arm's Crab Rage block comes too late for the other
+                        // arm (LS12721 step 417).
+                        crate::card_effects::deal_damage_to_all_alive_enemies(
+                            state,
+                            amount,
+                            ValueProps::UNPOWERED,
+                            None,
+                        );
+                    } else {
+                        // The real game's boulder hits each enemy with its own
+                        // `DoDamage` as it rolls past (NRollingBoulderVfx), not
+                        // the TestMode branch's one multi-target call.
+                        crate::card_effects::deal_damage_to_each_alive_enemy_in_turn(
+                            state,
+                            amount,
+                            ValueProps::UNPOWERED,
+                        );
+                    }
                     if let Some(pow) = state.powers.get_mut_by_id(uid.0) {
                         pow.amount = pow.amount.saturating_add(5);
                     }

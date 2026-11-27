@@ -5477,6 +5477,13 @@ pub struct CombatState {
     /// own order. Set from `RunState::host_defers_side_turn_start` by the
     /// run→combat builder; constant for the fight (not hashed).
     pub defer_side_turn_start_on_pick: bool,
+    /// The AlphaDefect headless host runs with `TestMode.IsOn`, so the few
+    /// combat branches that read it take the test-mode path: Rolling Boulder
+    /// hits every enemy in one `CreatureCmd.Damage` (`RollingBoulderPower.cs`
+    /// `TestMode.IsOn` branch) instead of one call per enemy as the boulder
+    /// rolls. Off for the game's own order. Set from `RunState::host_test_mode`
+    /// by the run→combat builder; constant for the fight (not hashed).
+    pub host_test_mode: bool,
     pub combat_log: TurnEvents,
 
     /// Cards stolen from the run deck this combat by `SwipePower` thieves
@@ -5784,6 +5791,7 @@ impl Clone for CombatState {
             vakuu_selector,
             interactive_turn_start_picks,
             defer_side_turn_start_on_pick,
+            host_test_mode,
             combat_log,
             swipe_stolen,
             deck_link,
@@ -5849,6 +5857,7 @@ impl Clone for CombatState {
             vakuu_selector: *vakuu_selector,
             interactive_turn_start_picks: *interactive_turn_start_picks,
             defer_side_turn_start_on_pick: *defer_side_turn_start_on_pick,
+            host_test_mode: *host_test_mode,
             combat_log: combat_log.clone(),
             swipe_stolen: clone_vec_or_empty(swipe_stolen),
             deck_link: *deck_link,
@@ -5935,6 +5944,7 @@ impl Default for CombatState {
             vakuu_selector: false,
             interactive_turn_start_picks: false,
             defer_side_turn_start_on_pick: false,
+            host_test_mode: false,
             combat_log: TurnEvents::default(),
             swipe_stolen: Vec::new(),
             deck_link: None,

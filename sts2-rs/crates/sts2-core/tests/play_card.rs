@@ -158,6 +158,7 @@ fn build_handful(cards: &[(CardId, i32, i32, i8, TargetType)]) -> CombatState {
         vakuu_selector: false,
         interactive_turn_start_picks: false,
         defer_side_turn_start_on_pick: false,
+        host_test_mode: false,
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,

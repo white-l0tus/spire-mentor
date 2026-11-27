@@ -237,3 +237,37 @@ fn rolling_boulder_kills_each_enemy_before_it_reaches_the_next() {
         );
     }
 }
+
+/// The AlphaDefect host runs with `TestMode.IsOn`, so Rolling Boulder takes
+/// the test-mode branch (RollingBoulderPower.cs): one `CreatureCmd.Damage`
+/// over every hittable enemy, whose kills die after the last hit. The Rocket
+/// is hit before the Crusher dies, so its Crab Rage block comes too late
+/// (lockstep seed LS12721 step 417: C# ended the fight, Rust left the Rocket
+/// standing behind 99 block).
+#[test]
+fn a_test_mode_host_rolls_the_boulder_over_every_enemy_at_once() {
+    for v in BOTH {
+        let mut state = fresh(v, 60);
+        state.host_test_mode = true;
+        state.phase = CombatPhase::PlayerTurnStart;
+        state.round = 2;
+        let crusher = add_crab(&mut state, MonsterKind::Crusher, 5);
+        let rocket = add_crab(&mut state, MonsterKind::Rocket, 100);
+        let player = state.player.creature_uid.expect("player creature");
+        sts2_core::card_effects::apply_power_to_creature(
+            &mut state,
+            player,
+            sts2_core::PowerKind::RollingBoulder,
+            10,
+        );
+
+        let _ = sts2_core::combat_loop::start_player_turn(&mut state);
+
+        assert_eq!(hp_and_block(&state, crusher).0, 0, "{v:?}: Crusher felled");
+        assert_eq!(
+            hp_and_block(&state, rocket),
+            (90, 99),
+            "{v:?}: the boulder hit the Rocket before its rage block"
+        );
+    }
+}

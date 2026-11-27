@@ -422,6 +422,7 @@ pub fn enter_combat_from_roster_for_encounter(
         // Agent mode plays the game's real turn-start screens (GH #1642).
         interactive_turn_start_picks: rs.has_agent_decisions(),
         defer_side_turn_start_on_pick: rs.host_defers_side_turn_start,
+        host_test_mode: rs.host_test_mode,
         ..CombatState::default()
     };
 
