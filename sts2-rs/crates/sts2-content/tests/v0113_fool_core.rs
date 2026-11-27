@@ -503,6 +503,26 @@ fn song_bow_and_storyteller_grant_aim() {
     assert_eq!(aim(&state), 15);
 }
 
+/// `SongBow` and `RingingTriangle` both apply their powers in
+/// `AfterRoomEntered`, which walks the relics in order: the starter Song
+/// Bow's Aim lands before the Triangle's RetainHand (lockstep seed LS13220
+/// step 497: C# lists Aim first).
+#[test]
+fn song_bow_aim_lands_before_a_later_ringing_triangle() {
+    let (mut state, _) = fresh();
+    state.phase = CombatPhase::Setup;
+    add_relic(&mut state, sts2_core::RelicKind::SongBow);
+    add_relic(&mut state, sts2_core::RelicKind::RingingTriangle);
+    let _ = sts2_core::combat_loop::start_combat(&mut state);
+    let kinds: Vec<PowerKind> = state
+        .player_power_uids()
+        .into_iter()
+        .filter_map(|u| state.powers.get_by_id(u.0).map(|p| p.kind))
+        .filter(|k| matches!(k, PowerKind::Aim | PowerKind::RetainHand))
+        .collect();
+    assert_eq!(kinds, vec![PowerKind::Aim, PowerKind::RetainHand]);
+}
+
 /// `ExerciseMat.AfterSideTurnStart`: Stretch 6 on turn 1 only.
 #[test]
 fn exercise_mat_stretches_on_turn_one_only() {

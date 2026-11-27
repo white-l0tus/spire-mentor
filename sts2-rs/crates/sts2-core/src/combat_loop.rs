@@ -374,6 +374,48 @@ fn ringing_triangle_after_room_entered_v0113(state: &mut CombatState) {
     }
 }
 
+/// The kinds of the room-entry relics (`dread::is_room_entry_relic`, less
+/// Philosopher's Stone) that sit ahead of a live v0.113+ Ringing
+/// Triangle in relic order; empty without one.
+fn room_entry_relics_before_triangle(
+    state: &CombatState,
+) -> smallvec::SmallVec<[crate::RelicKind; 4]> {
+    let mut out = smallvec::SmallVec::new();
+    if state.game_version < crate::GameVersion::V0_113_0 {
+        return out;
+    }
+    let Some(tri) = state
+        .relics
+        .iter()
+        .position(|r| !r.is_melted && r.kind == crate::RelicKind::RingingTriangle)
+    else {
+        return out;
+    };
+    for r in state.relics[..tri].iter().filter(|r| !r.is_melted) {
+        // `dread::is_room_entry_relic`'s list, by kind.
+        use crate::RelicKind as K;
+        let room_entry = matches!(
+            r.kind,
+            K::BronzeScales
+                | K::DataDisk
+                | K::EmberTea
+                | K::Girya
+                | K::Gorget
+                | K::OddlySmoothStone
+                | K::RedSkull
+                | K::SlingOfCourage
+                | K::SongBow
+                | K::Storyteller
+                | K::SwordOfJade
+                | K::Vajra
+        );
+        if room_entry && !out.contains(&r.kind) {
+            out.push(r.kind);
+        }
+    }
+    out
+}
+
 /// Initialize combat scalars + fire `before_combat_start` + roll initial
 /// enemy intents + advance phase from `Setup` to `PlayerTurnStart`.
 ///
@@ -535,12 +577,24 @@ pub fn start_combat(state: &mut CombatState) -> StepResult {
     // channel here, then the dominion, and the rest of the channel below.
     let dread = state.dominion.is_some();
     let dread_marks = dread.then(|| crate::dread::enemy_power_marks(state));
+    // `AfterRoomEntered` walks the relics in order, so the room-entry relics
+    // ahead of a Ringing Triangle apply their powers first (Song Bow's Aim
+    // before its RetainHand, LS13220 step 497). They are left out of the
+    // walks below. Philosopher's Stone stays where it was: its enemy
+    // Strength keeps its own ordering.
+    let before_triangle = room_entry_relics_before_triangle(state);
+    let early = |id: crate::RelicId| {
+        id.to_relic_kind()
+            .is_some_and(|k| before_triangle.contains(&k))
+    };
+    if !before_triangle.is_empty() {
+        let _ = crate::relic_effects::dispatch_before_combat_start_where(state, early);
+    }
     ringing_triangle_after_room_entered_v0113(state);
     if let Some(marks) = dread_marks {
-        let _ = crate::relic_effects::dispatch_before_combat_start_where(
-            state,
-            crate::dread::is_room_entry_relic,
-        );
+        let _ = crate::relic_effects::dispatch_before_combat_start_where(state, |id| {
+            crate::dread::is_room_entry_relic(id) && !early(id)
+        });
         crate::dread::after_room_entered_enemies(state, &marks);
         crate::dread::after_room_entered_player(state);
     }
@@ -568,7 +622,7 @@ pub fn start_combat(state: &mut CombatState) -> StepResult {
     // listener bodies registered by `sts2-content`'s P7 pool beads.
     // Both must fire so future retrofits (bead `sts2-rs-01o`) light up.
     let _ = crate::relic_effects::dispatch_before_combat_start_where(state, |id| {
-        !dread || !crate::dread::is_room_entry_relic(id)
+        !early(id) && (!dread || !crate::dread::is_room_entry_relic(id))
     });
     // Co-op: every teammate's own combat start, seated — their deck shuffle,
     // fresh log and orb slots, then their relics' `BeforeCombatStart`.
