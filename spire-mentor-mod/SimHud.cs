@@ -114,6 +114,13 @@ internal sealed class SimAdviceOption
     /// with (PROTOCOL.md section 5); null when the advisor sends none.</summary>
     public double? HpMean;
 
+    /// <summary>`ev` / `dv` / `ev_at` (a model brain, PROTOCOL.md section 5):
+    /// the expected run return after this option, its change from here, and
+    /// the decision it was read at (screens). Null from other brains.</summary>
+    public double? Ev;
+    public double? Dv;
+    public string? EvAt;
+
     /// <summary>"How much the AI likes it", in [0,1]: the search's visit
     /// share, else the net's probability. Null for a legacy score.</summary>
     public double? Share => VisitShare ?? (Q == null ? PWin : null);
@@ -213,6 +220,11 @@ internal sealed class SimAdvice
     /// position, null from the search and from older advisors.</summary>
     public InstinctEstimate? Estimate;
 
+    /// <summary>`advice.model` and its value read (a model brain such as
+    /// AlphaDefect, PROTOCOL.md section 5); null from Instinct's student and
+    /// the search.</summary>
+    public ModelValue? Value;
+
     /// <summary>
     /// `advice.wait_for_ally.max_ms` (co-op): a teammate who has not ended
     /// their turn holds a card that would change this move (Vulnerable before
@@ -262,6 +274,7 @@ internal sealed class SimAdvice
         advice.Brain = ReadString(el, "brain");
         advice.InstinctUnavailable = ReadString(el, "instinct_unavailable");
         advice.Estimate = InstinctEstimateText.Parse(el);
+        advice.Value = ModelValueText.Parse(el);
         if (el.TryGetProperty("wait_for_ally", out JsonElement waitEl) && waitEl.ValueKind == JsonValueKind.Object)
         {
             advice.WaitForAllyMs = Math.Max(0, ReadInt(waitEl, "max_ms") ?? 0);
@@ -317,6 +330,9 @@ internal sealed class SimAdvice
                     Slot = ReadInt(o, "slot"),
                     Index = ReadInt(o, "index"),
                     HpMean = ReadDouble(o, "hp_mean"),
+                    Ev = ReadDouble(o, "ev"),
+                    Dv = ReadDouble(o, "dv"),
+                    EvAt = ReadString(o, "ev_at"),
                 });
             }
         }
@@ -916,7 +932,8 @@ internal sealed class SimHud
 
         bool hasRanked = advice.Options.Exists(o => o.PWin != null || o.Q != null || o.VisitShare != null);
         bool hasEval = advice.BestQ != null || advice.PWin != null;
-        bool hasEstimate = advice.Estimate != null;
+        bool hasEstimate = advice.Estimate != null
+            || advice.Value is { } mv && (mv.Ev != null || mv.PFight != null);
         bool wantPanel = (SpireMentorModConfig.ShowWinBar && (hasEval || hasEstimate)) ||
                          (SpireMentorModConfig.ShowRankedList && hasRanked) ||
                          advice.Pv.Count > 0 || advice.Plan.Count > 0;
@@ -938,6 +955,10 @@ internal sealed class SimHud
         if (advice.SourceTag is { } source)
         {
             bool instinct = AdvisorBrainRules.IsInstinct(advice.Brain);
+            if (advice.Value is { } model)
+            {
+                source += " · " + ModelValueText.ModelName(model.Model);
+            }
             Label tag = SmallLabel(source, instinct ? new Color(0.75f, 0.85f, 1f) : new Color(0.6f, 0.6f, 0.65f));
             tag.CustomMinimumSize = new Vector2(320, 0);
             tag.ClipText = true;
@@ -953,6 +974,11 @@ internal sealed class SimHud
             // Instinct's headline in place of the search's win chance: the
             // run and fight chances side by side, the run as the bar.
             _adviceRows.AddChildSafely(BuildEstimateBar(estimate));
+        }
+        else if (SpireMentorModConfig.ShowWinBar && advice.Value is { } value && (value.Ev != null || value.PFight != null))
+        {
+            // A model brain's read: its expected run return, and its fight chance in a fight.
+            _adviceRows.AddChildSafely(BuildModelValueBar(value));
         }
 
         if (SpireMentorModConfig.ShowRankedList && hasRanked)
@@ -981,9 +1007,23 @@ internal sealed class SimHud
             List<SimAdviceOption> visible = ranked.FindAll(o => !AdviceMarks.Hidden(o.ToMark()));
             List<SimAdviceOption> rows = _rankedExpanded ? ranked : visible.GetRange(0, Math.Min(visible.Count, maxRows));
             bool anyHp = rows.Exists(o => o.HpMean != null);
+            // A model brain's per-option value change, beside the rows read at the
+            // best row's kind of decision only (ModelValueText.Comparable).
+            SimAdviceOption? bestRow = ranked.Find(o => o.IsBest);
+            bool anyDv = SpireMentorModConfig.ShowNumbers && rows.Exists(o => o.Dv != null);
             foreach (SimAdviceOption o in rows)
             {
-                _adviceRows.AddChildSafely(BuildOptionRow(o, bestQ, planOrder.TryGetValue(o, out int step) ? step : null, anyHp));
+                Control built = BuildOptionRow(o, bestQ, planOrder.TryGetValue(o, out int step) ? step : null, anyHp);
+                if (anyDv && built is HBoxContainer box)
+                {
+                    bool show = o.Dv != null && ModelValueText.Comparable(o.EvAt, bestRow?.EvAt);
+                    Label dv = SmallLabel(show ? ModelValueText.DvText(o.Dv!.Value) : "",
+                        show ? DeltaColor(o.Dv!.Value) : Colors.White);
+                    dv.CustomMinimumSize = new Vector2(58, 0);
+                    dv.HorizontalAlignment = HorizontalAlignment.Right;
+                    box.AddChild(dv);
+                }
+                _adviceRows.AddChildSafely(built);
             }
             if (ranked.Count > rows.Count || _rankedExpanded && ranked.Count > maxRows)
             {
@@ -1137,6 +1177,43 @@ internal sealed class SimHud
             row.AddChild(SmallLabel(hp, new Color(0.85f, 0.85f, 0.9f)));
         }
         row.AddChild(SmallLabel(InstinctEstimateText.Caption, new Color(0.6f, 0.6f, 0.65f)));
+        return row;
+    }
+
+    /// <summary>
+    /// A model brain's headline: "Expected value +2.31 · Fight 98%", the
+    /// fight's expected HP cost, and what the value counts (ModelValueText).
+    /// </summary>
+    private static Control BuildModelValueBar(ModelValue v)
+    {
+        var row = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        row.AddThemeConstantOverride("separation", 2);
+        var head = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        head.AddThemeConstantOverride("separation", 0);
+        void Part(string text, Color color)
+        {
+            Label l = SmallLabel(text, color);
+            l.AddThemeFontSizeOverride("font_size", 16);
+            head.AddChild(l);
+        }
+        if (ModelValueText.EvLine(v) is { } ev)
+        {
+            Part(ev, new Color(0.75f, 0.85f, 1f));
+        }
+        if (v.PFight is double fight)
+        {
+            Part(v.Ev != null ? L10n.T("   ·   Fight ") : L10n.T("Fight "), Colors.White);
+            Part(InstinctEstimateText.Pct(fight), ToneColor(InstinctEstimateText.FightTone(fight)));
+        }
+        row.AddChild(head);
+        if (ModelValueText.HpLine(v) is { } hp)
+        {
+            row.AddChild(SmallLabel(hp, new Color(0.85f, 0.85f, 0.9f)));
+        }
+        if (v.Ev != null)
+        {
+            row.AddChild(SmallLabel(ModelValueText.Caption, new Color(0.6f, 0.6f, 0.65f)));
+        }
         return row;
     }
 

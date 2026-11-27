@@ -50,6 +50,11 @@ internal static partial class ZhText
         ("about equal: {0}", "大致相当：{0}"),
         (" (~{0} HP)", "（~{0} 生命）"),
         ("if Instinct plays every move from here", "假设此后每一步都由直觉来下"),
+        // A model brain's value read (ModelValueText)
+        ("Expected value {0}", "期望价值 {0}"),
+        ("expected run return from here · a full win from the start ≈ {0}", "从此处起预期的整局回报 · 从开局到通关约为 {0}"),
+        ("This fight: {0} expected", "本场战斗：预计 {0}"),
+        ("Fight ", "战斗 "),
         ("Run {0} · Fight {1}", "本局 {0} · 战斗 {1}"),
         ("Run {0}", "本局 {0}"),
         ("±0 HP", "±0 生命"),

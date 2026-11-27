@@ -635,6 +635,20 @@ Check("a long band is counted, not listed",
     Check("estimate: absent", (Est("{\"note\":\"x\"}") == null).ToString(), "True");
     Check("estimate: no p_run is none", (Est("{\"estimate\":{\"p_fight\":0.5}}") == null).ToString(), "True");
     Check("estimate: headline in a fight", InstinctEstimateText.Headline(fight!), "Run 71% · Fight 55%");
+    ModelValue? Mv(string json) => ModelValueText.Parse(System.Text.Json.JsonDocument.Parse(json).RootElement);
+    var mvFight = Mv("{\"model\":\"alphadefect-fool-v32260\",\"estimate\":{\"p_run\":null,\"ev\":2.3149," +
+                     "\"p_fight\":0.981,\"hp_loss_mean\":4.4}}");
+    Check("model value: absent without a model", (Mv("{\"estimate\":{\"ev\":1}}") == null).ToString(), "True");
+    Check("model value: name", ModelValueText.ModelName(mvFight!.Model), "AlphaDefect v32260");
+    Check("model value: ev line", ModelValueText.EvLine(mvFight), "Expected value +2.31");
+    Check("model value: hp line", ModelValueText.HpLine(mvFight), "This fight: −4 HP expected");
+    Check("model value: caption", ModelValueText.Caption,
+        "expected run return from here · a full win from the start ≈ +7");
+    Check("model value: dv", ModelValueText.DvText(-0.4), "Δ −0.40");
+    Check("model value: comparable", ModelValueText.Comparable("MAP", "MAP").ToString(), "True");
+    Check("model value: not across kinds", ModelValueText.Comparable("EVENT", "COMBAT_TURN").ToString(), "False");
+    Check("model value: no p_run still a model read",
+        (InstinctEstimateText.Parse(System.Text.Json.JsonDocument.Parse("{\"estimate\":{\"p_run\":null,\"ev\":1}}").RootElement) == null).ToString(), "True");
     Check("estimate: headline on a screen", InstinctEstimateText.Headline(screen!), "Run 25%");
     Check("estimate: hp line", InstinctEstimateText.HpLine(fight!), "This fight: −9 HP (−2 HP to −20 HP)");
     Check("estimate: no hp line off a fight", InstinctEstimateText.HpLine(screen!), null);
