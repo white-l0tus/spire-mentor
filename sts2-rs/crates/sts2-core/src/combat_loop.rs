@@ -980,6 +980,8 @@ pub fn start_player_turn(state: &mut CombatState) -> StepResult {
         relic_side_dispatch(state, PlannedChannel::BeforeSideTurnStart, |state| {
             let _ = crate::relic_effects::dispatch_before_side_turn_start(state, Side::Player);
         });
+        // v0.114.0 Happy Flower counts its turn here, before the hand draw.
+        crate::relic_effects::happy_flower::happy_flowers_before_side_turn_start_v0114(state);
     });
 
     // NOTE (bead `sts2-rs-ybtmu`, retimed): a KnowledgeDemon

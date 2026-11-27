@@ -57,22 +57,43 @@ pub fn happy_flowers_turn_start_early_v0114(state: &mut CombatState) {
         return;
     }
     let mut energy = 0;
-    for relic in &mut state.relics {
+    for relic in &state.relics {
         if relic.is_melted {
             continue;
         }
-        let turns = match relic.kind {
-            crate::RelicKind::HappyFlower => 3,
-            crate::RelicKind::FakeHappyFlower => 5,
-            _ => continue,
+        let Some(turns) = flower_turns(relic.kind) else {
+            continue;
         };
-        relic.counter = relic.counter.saturating_add(1);
         if relic.counter > 0 && relic.counter % turns == 0 {
             energy += 1;
         }
     }
     if energy > 0 {
         state.gain_energy(energy);
+    }
+}
+
+fn flower_turns(kind: crate::RelicKind) -> Option<i32> {
+    match kind {
+        crate::RelicKind::HappyFlower => Some(3),
+        crate::RelicKind::FakeHappyFlower => Some(5),
+        _ => None,
+    }
+}
+
+/// v0.114.0 `HappyFlower.BeforeSideTurnStart` / `FakeHappyFlower` advance
+/// `TurnsSeen` before the hand draw, so a fight that ends during the draw
+/// (Hellraiser auto-playing a drawn Strike) has still counted the turn
+/// (lockstep seed LX01185 step 544). The grant waits for
+/// [`happy_flowers_turn_start_early_v0114`].
+pub fn happy_flowers_before_side_turn_start_v0114(state: &mut CombatState) {
+    if state.game_version < crate::GameVersion::V0_114_0 {
+        return;
+    }
+    for relic in &mut state.relics {
+        if !relic.is_melted && flower_turns(relic.kind).is_some() {
+            relic.counter = relic.counter.saturating_add(1);
+        }
     }
 }
 

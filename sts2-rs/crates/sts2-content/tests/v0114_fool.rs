@@ -415,7 +415,9 @@ fn timber_on_kill_hit_keeps_vigor_in_one_attack_context() {
 
 #[test]
 fn happy_flower_grants_in_the_early_turn_start_pass_from_v0114() {
-    use sts2_core::relic_effects::happy_flower::happy_flowers_turn_start_early_v0114;
+    use sts2_core::relic_effects::happy_flower::{
+        happy_flowers_before_side_turn_start_v0114, happy_flowers_turn_start_early_v0114,
+    };
     for (v, energy) in [(V113, 10), (V114, 11)] {
         let mut s = fresh(v);
         s.relics.push(sts2_core::Relic {
@@ -425,9 +427,41 @@ fn happy_flower_grants_in_the_early_turn_start_pass_from_v0114() {
             is_wax: false,
             is_melted: false,
         });
+        happy_flowers_before_side_turn_start_v0114(&mut s);
         happy_flowers_turn_start_early_v0114(&mut s);
         assert_eq!(s.player.energy, energy, "{v:?}");
     }
+}
+
+/// v0.114.0 `HappyFlower.BeforeSideTurnStart` counts the turn before the hand
+/// draw: a fight that a drawn card ends (Hellraiser auto-playing a Strike)
+/// still advanced `TurnsSeen` (lockstep seed LX01185 step 544: C# 1, Rust 0).
+#[test]
+fn happy_flower_counts_the_turn_before_the_hand_draw_on_v0114() {
+    let mut s = fresh(V114);
+    s.relics.push(sts2_core::Relic {
+        id: NonZeroU32::new(100).expect("nz"),
+        kind: sts2_core::RelicKind::HappyFlower,
+        counter: 0,
+        is_wax: false,
+        is_melted: false,
+    });
+    // Hellraiser plays the drawn Strike, which fells the last enemy mid-draw.
+    add_player_power(&mut s, 200, PowerKind::Hellraiser, 1);
+    s.creatures[0].current_hp = 1;
+    for _ in 0..5 {
+        push_draw(&mut s, CardId::StrikeFool);
+    }
+    s.phase = sts2_core::CombatPhase::PlayerTurnStart;
+    s.round = 2;
+    let _ = sts2_core::combat_loop::start_player_turn(&mut s);
+    assert!(s.is_over, "the drawn Strike ended the fight");
+    let counter = s
+        .relics
+        .iter()
+        .find(|r| r.kind == sts2_core::RelicKind::HappyFlower)
+        .map(|r| r.counter);
+    assert_eq!(counter, Some(1));
 }
 
 /// v0.114.0 `WahChoKi.cs:45-48` attacks before `GainBlock` (v0.113.0 gained
