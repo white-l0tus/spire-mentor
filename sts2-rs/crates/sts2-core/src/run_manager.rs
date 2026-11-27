@@ -2210,7 +2210,21 @@ impl RunManager {
             return false;
         }
         if kind == crate::potions::PotionKind::FoulPotion {
-            return self.phase == Phase::Shop && self.shop_inventory.is_some();
+            // On the map after leaving a shop C#'s `CurrentRoom` is still the
+            // `MerchantRoom` (it changes only on the next room entry), so the
+            // potion can still be thrown at the merchant for its 100 gold
+            // (`FoulPotion.cs` `PassesCustomUsabilityCheck` / `OnUse`; lockstep
+            // seed LX00010 step 480).
+            let left_a_shop = self.phase == Phase::MapChoice
+                && self
+                    .run_state
+                    .current_room
+                    .is_some_and(|r| r.room_type == crate::runstate::RoomType::Shop)
+                && !self
+                    .shop_inventory
+                    .as_ref()
+                    .is_some_and(|i| i.fake_merchant);
+            return (self.phase == Phase::Shop && self.shop_inventory.is_some()) || left_a_shop;
         }
         true
     }
@@ -17323,6 +17337,27 @@ mod potion_belt_tests {
         });
         inv.removal_used = true;
         inv
+    }
+
+    /// On the map after a shop C#'s `CurrentRoom` is still the `MerchantRoom`,
+    /// so Foul Potion can still be thrown at the merchant for 100 gold
+    /// (`FoulPotion.cs`; lockstep seed LX00010 step 480). Anywhere else on
+    /// the map it cannot.
+    #[test]
+    fn foul_potion_can_be_thrown_from_the_map_after_a_shop() {
+        let mut rm = agent_rm(Phase::MapChoice, &[PotionKind::FoulPotion]);
+        let throw = RunAction::UsePotionOutOfCombat { potion_slot: 0 };
+        rm.run_state.current_room = Some(crate::runstate::Room::new(
+            crate::runstate::RoomType::Monster,
+        ));
+        assert!(!belt_actions(&rm).contains(&throw));
+        rm.run_state.current_room =
+            Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
+        assert!(belt_actions(&rm).contains(&throw));
+        let gold = rm.run_state.gold;
+        assert_eq!(rm.take_action(throw), ActionResult::Advanced);
+        assert_eq!(rm.run_state.gold, gold + 100);
+        assert!(rm.run_state.potions.is_empty());
     }
 
     #[test]
