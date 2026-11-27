@@ -9482,7 +9482,11 @@ fn a_toy_box_melt_comes_before_the_victory_heal() {
                 r.is_wax = true;
             }
         }
-        melt_toy_box_wax_before_victory(&mut state);
+        let victim = toy_box_melt_victim(&state);
+        assert_eq!(victim.is_some(), combats_seen == 2);
+        if let Some(index) = victim {
+            state.relics.set_melted(index, true);
+        }
         let _ = dispatch_after_combat_victory(&mut state);
         let uid = state.player.creature_uid.expect("player creature");
         let hp = state

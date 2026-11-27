@@ -3297,29 +3297,26 @@ pub fn dispatch_should_die_late(state: &mut CombatState) -> bool {
     ) == EffectResult::Resolved
 }
 
-/// `ToyBox.AfterCombatEnd` (`MegaCrit.Sts2.Core.Models.Relics/ToyBox.cs`)
-/// melts the first unmelted wax relic every 3rd combat, and C#
+/// The wax relic `ToyBox.AfterCombatEnd` (`MegaCrit.Sts2.Core.Models.Relics/
+/// ToyBox.cs`) melts as this combat ends (every 3rd combat, the first unmelted
+/// wax relic), by its index in `state.relics`. C#
 /// `CombatManager.EndCombatInternal` runs `Hook.AfterCombatEnd` before
-/// `Hook.AfterCombatVictory`: a wax relic melted there takes no part in the
-/// victory walk (a wax Meat on the Bone does not heal; LS12478 step 590).
-/// The run side still owns the melt and the Toy Box count
-/// (`run_bridge::exit_combat`); this only takes the victim out of the combat's
-/// hook lists, using the same count the run side is about to reach.
-pub fn melt_toy_box_wax_before_victory(state: &mut CombatState) {
+/// `Hook.AfterCombatVictory`, so that relic still runs its own
+/// `AfterCombatEnd` but takes no part in the victory walk (a wax Meat on the
+/// Bone does not heal; LS12478 step 590). The run side still owns the melt and
+/// the Toy Box count (`run_bridge::exit_combat`); callers melt the relic only
+/// around the victory dispatch.
+#[must_use]
+pub fn toy_box_melt_victim(state: &CombatState) -> Option<usize> {
     const TOY_BOX_COMBATS: i32 = 3;
-    let Some(toy_box) = state
+    let toy_box = state
         .relics
         .iter()
-        .find(|r| r.kind == crate::RelicKind::ToyBox && !r.is_melted)
-    else {
-        return;
-    };
+        .find(|r| r.kind == crate::RelicKind::ToyBox && !r.is_melted)?;
     if (toy_box.counter.saturating_add(1)) % TOY_BOX_COMBATS != 0 {
-        return;
+        return None;
     }
-    if let Some(index) = state.relics.iter().position(|r| r.is_wax && !r.is_melted) {
-        state.relics.set_melted(index, true);
-    }
+    state.relics.iter().position(|r| r.is_wax && !r.is_melted)
 }
 
 /// Dispatch `after_combat_victory` to every registered listener.

@@ -8371,14 +8371,23 @@ fn check_combat_end_full(state: &mut CombatState) -> StepResult {
         // walk the same powers-then-relics listener set; victory-only
         // listeners (e.g., BurningBlood's HEAL=6) fire here, then the
         // generic combat-end listeners fire below.
-        // C# runs `Hook.AfterCombatEnd` first: a Toy Box melt there leaves the
-        // victim out of the victory walk.
-        crate::relic_effects::melt_toy_box_wax_before_victory(state);
+        // C# runs `Hook.AfterCombatEnd` first: the relic a Toy Box melts there
+        // still ends the combat, but is out of the victory walk.
+        let melt_victim = crate::relic_effects::toy_box_melt_victim(state);
+        let set_victim = |state: &mut CombatState, melted: bool| {
+            if let Some(index) = melt_victim {
+                state.relics.set_melted(index, melted);
+            }
+        };
+        set_victim(state, true);
         hooks::dispatch_after_combat_victory(state, &CombatLifecycleCtx::default());
+        set_victim(state, false);
         hooks::dispatch_after_combat_end(state, &CombatLifecycleCtx::default());
         // Bead `sts2-rs-j87`: parallel relic-effects bus drain. Order
         // matches the legacy hooks call: victory THEN end.
+        set_victim(state, true);
         let _ = crate::relic_effects::dispatch_after_combat_victory(state);
+        set_victim(state, false);
         let _ = crate::relic_effects::dispatch_after_combat_end(state);
         crate::coop::teammates_hear_the_win(state);
         return StepResult::CombatWon;
