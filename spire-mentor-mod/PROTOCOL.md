@@ -995,6 +995,54 @@ New fields (all optional; absent from every other brain):
 The lookahead is skipped (no per-option `ev` / `dv` on screens) when
 `STS2_ALPHADEFECT_LOOKAHEAD=0` is set in the advisor's environment.
 
+`estimate.ev` is `null` on an out-of-fight deck select (Smith's upgrade, a
+removal, an event's transform): the value head reads those positions on its
+own scale (AlphaDefect's own host frames there read -2 to -14 between screens
+at +2 to +3), so no value is shown rather than a misleading one.
+
+**Mod -> advisor: the `alphadefect` block.** Every outbound state message
+(`ApplyEnvelope`) carries `alphadefect`: what AlphaDefect's observation reads
+off the live game that a rebuilt run cannot know, each value computed the way
+AlphaDefect's C# engine computes it from the same game objects
+(`AlphaDefectBlock.cs`; sources under
+`AlphaDefect-Public/engine/Sts2Headless/Engine/Obs/`). The advisor puts each
+value on the rebuilt run or over the frame's own cell; anything absent falls
+back to the engine's value.
+
+```json
+"alphadefect": {
+  "v": 1,
+  "combat_stats": {"0": {"1": 3, "2": 2, "3": 1, "4": 0, "5": 3, "6": 0, "7": 12,
+                         "8": 6, "9": 5, "10": 1, "11": 0, "12": 0},
+                   "2": {"1": 0, "2": 17}, "3": {"1": 2, "2": 0, "3": 0, "4": 0, "5": 0},
+                   "4": {"5": 1, "6": 4, "7": 1, "8": 0, "9": 0, "10": 1, "11": 1, "12": 0}},
+  "stars": {"0": 0, "1": 0, "8": 0, "9": 0},
+  "header": {"24": 0, "25": 1},
+  "run": {"potion_odds": 0.5, "card_shop_removals_used": 1,
+          "unknown_odds": {"monster": 0.2, "elite": -1, "treasure": 0.04, "shop": 0.06}}
+}
+```
+
+| Field | Meaning (AlphaDefect source) |
+|---|---|
+| `combat_stats["0"]` | In a fight, counted over `CombatManager.History.Entries` (`CombatStats.cs` `AddCombatStats`): 1 cards played this turn (`CardPlayFinishedEntry`, ours), 2-4 of them attacks / skills / powers, 5 energy spent this turn (`EnergySpentEntry`), 6 / 7 / 8 unblocked damage taken this turn / this fight / last round (`DamageReceivedEntry`, the entry's `RoundNumber`), 9 cards drawn this turn (`CardDrawnEntry`), 10 / 12 cards exhausted this fight / this turn (`CardExhaustedEntry`), 11 orbs channeled this fight (`OrbChanneledEntry`). "This turn" is the game's `HappenedThisTurn`. |
+| `combat_stats["2"]` | `Characters/Silent.cs` `AddSilentStats`: 1 cards discarded this turn, 2 cards drawn this fight. |
+| `combat_stats["3"]` | `CombatStats.cs` `AddStats22`: 1 unblocked hits taken this fight, 2 cards drawn this turn outside the hand draw, 3 ethereal cards played this fight, 4 Osty's attacks this turn, 5 summoned this fight. |
+| `combat_stats["4"]` | `Characters/Fool.cs` `AddFoolStats`: 5 / 6 arrows shot this turn / this fight (`ArrowShotEntry` from our slots), 7-9 Wah / Cho / Ki played this turn and 10 melodies this turn (`MelodyCmd`), 11 melody cards played this turn, 12 Sadness we generated this fight. |
+| `stars` | `Characters/Regent.cs` `AddStarStats`: stars gained / lost this turn (0, 1) and this fight (8, 9). |
+| `header` | `RunInfo.cs` `BossCount`: 24 bosses beaten this act (`MapPointHistory`, the boss being fought not counted), 25 bosses still to fight. |
+| `run.potion_odds` | `Player.PlayerOdds.PotionReward.CurrentValue` (`Observation.cs` `_f[19]`). |
+| `run.unknown_odds` | `RunState.Odds.UnknownMapPoint` monster / elite / treasure / shop odds (`Observation.cs` `_f[16-18]`, `Map.cs`). |
+| `run.card_shop_removals_used` | `Player.ExtraFields.CardShopRemovalsUsed` (`Header.cs` header 28, and the removal price, 29). |
+
+**HUD.** When `advice.model` is set the advice panel's source tag names it
+("Instinct · AlphaDefect v32260"), and in place of Instinct's run/fight
+estimate (which needs `p_run`) it shows "Expected value +2.31 · Fight 98%",
+the fight's expected HP cost, and the caption "expected run return from here ·
+a full win from the start ≈ +7" (`ModelValueText.cs`). Ranked rows get a
+"Δ +0.12" column from `dv`, only on rows whose `ev_at` matches the best row's
+(fights send none: all comparable).
+
 ### Full-belt potion swap (v5.2) -- additive
 
 The loot screen (`NRewardsScreen`) is still answered mod-side -- claim every
