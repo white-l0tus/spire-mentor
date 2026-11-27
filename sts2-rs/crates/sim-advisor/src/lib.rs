@@ -12,12 +12,13 @@
 //! were recorded from that one; [`compare_replies`] is its comparison.
 
 pub mod bridge;
+pub mod cli;
 pub mod control_http;
 pub mod smoke;
 
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use sts2_advisor::control::Link;
@@ -394,6 +395,31 @@ impl ReplayOptions {
     }
 }
 
+/// Builds the other brain a binary links in ([`set_external_brain`]):
+/// `(data root, the model path the command line names, log)`.
+pub type ExternalFactory = fn(
+    &Path,
+    Option<&Path>,
+    &Logger,
+) -> Option<Arc<dyn sts2_advisor::instinct_advisor::ExternalBrain>>;
+
+static EXTERNAL: OnceLock<ExternalFactory> = OnceLock::new();
+static EXTERNAL_MODEL: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Register the other brain every advisor this process builds answers with
+/// ([`sts2_advisor::instinct_advisor::InstinctAdvisor::with_external`]).
+/// Call before [`cli::main`]; a second call is ignored.
+pub fn set_external_brain(factory: ExternalFactory) {
+    let _ = EXTERNAL.set(factory);
+}
+
+/// The model path the command line names for the other brain.
+pub fn set_external_model(path: Option<PathBuf>) {
+    *EXTERNAL_MODEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
 /// An advisor over `data_root` with `settings`, logging to `log`.
 #[must_use]
 pub fn build_advisor(
@@ -417,15 +443,23 @@ pub fn build_advisor(
     let _ = wl;
     let weights =
         instinct_weights.unwrap_or_else(|| data_root.join(instinct_advisor::WEIGHTS_RELPATH));
+    // The Fool's own net sits beside the all-character one (GH #1535).
+    let mut instinct = instinct_advisor::InstinctAdvisor::new(weights)
+        .with_fool(data_root.join(instinct_advisor::FOOL_WEIGHTS_RELPATH));
+    if let Some(factory) = EXTERNAL.get() {
+        let model = EXTERNAL_MODEL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(brain) = factory(data_root, model.as_deref(), &log) {
+            instinct = instinct.with_external(brain);
+        }
+    }
     Advisor::new(Parts {
         settings,
         names: Arc::new(display_names::load(data_root)),
         policies: Arc::new(PolicyCache::new(data_root.to_path_buf())),
-        // The Fool's own net sits beside the all-character one (GH #1535).
-        instinct: Arc::new(
-            instinct_advisor::InstinctAdvisor::new(weights)
-                .with_fool(data_root.join(instinct_advisor::FOOL_WEIGHTS_RELPATH)),
-        ),
+        instinct: Arc::new(instinct),
         wlog: Arc::new(wlog),
         alog: None,
         recorder: None,
