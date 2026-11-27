@@ -2508,7 +2508,15 @@ pub fn juggling_after_card_played_v0113(state: &mut CombatState, card_uid: CardU
         .map(|power| power.amount);
     if let Some(amount) = clone_amount {
         crate::event_log::flash_player_power(state, PowerKind::Juggling);
+        // Powers come before card enchantments in `IterateHookListeners`, so
+        // the played card's Swift / Sown has not disabled itself yet
+        // (`Swift.cs` `AfterCardPlayed`): the clones keep it Normal, like the
+        // Music Box clone.
+        let first_new = state.cards.len();
         clone_card_to_hand(state, card_uid, amount, false);
+        for card in &mut state.cards[first_new..] {
+            crate::enchantment_hooks::clear_pending_first_play_disable(card);
+        }
     }
 }
 

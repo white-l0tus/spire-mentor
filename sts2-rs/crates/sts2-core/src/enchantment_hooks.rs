@@ -1456,6 +1456,39 @@ mod tests {
         assert_eq!(state.player.energy, 2);
     }
 
+    /// v0.113+ Juggling clones its 3rd Attack in `AfterCardPlayed`
+    /// (`JugglingPower.cs`), before the card's own Swift disables itself in the
+    /// same hook pass (powers come before card enchantments), so the clone's
+    /// Swift is still Normal (LS12193 step 557: no disabled-Swift record on
+    /// the clone in C#).
+    #[test]
+    fn a_juggling_clone_keeps_the_swift_its_card_spends() {
+        let mut state = state_with_one_enchanted_card(EnchantmentId::Swift, 2);
+        state.game_version = crate::GameVersion::V0_114_0;
+        let pid = NonZeroU32::new(1).expect("non-zero power id");
+        state.powers.push(crate::Power {
+            id: pid,
+            kind: crate::PowerKind::Juggling,
+            amount: 1,
+            counter: 0,
+            applier: None,
+            skip_next_tick: false,
+        });
+        state.player.powers.push(crate::PowerUid(pid));
+        state.combat_log.juggling_card_to_clone = Some(uid(1));
+        dispatch_on_card_played(&mut state, uid(1));
+        crate::hooks::juggling_after_card_played_v0113(&mut state, uid(1));
+        dispatch_after_card_played(&mut state, uid(1));
+        let clone = state.cards.last().expect("the Juggling clone");
+        assert_ne!(clone.uid, uid(1));
+        assert!(clone.has_enchantment(EnchantmentId::Swift));
+        assert!(!enchantment_disabled(clone), "the clone's Swift is Normal");
+        assert!(
+            enchantment_disabled(&state.cards[0]),
+            "the original is spent"
+        );
+    }
+
     /// C# `Sown.OnPlay` / `Swift.OnPlay` (Sown.cs:13-20, Swift.cs:15-22) set
     /// `Status = Disabled` INSIDE the play, before `Hook.AfterCardPlayed`, so a
     /// Music Box `CreateClone()` there (MusicBox.cs:73-84; the clone keeps
