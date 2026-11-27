@@ -8897,6 +8897,13 @@ impl CombatState {
         for card in resolving {
             crate::hooks::end_player_attack_command(self, card);
         }
+        // The same `AfterAttack` grants Skittish's block (and an Osty
+        // command's Bone Flute block) before the pick, whatever opened the
+        // select; the hand-play, auto-play and replay park points already
+        // do, and it is a no-op inside an open hit (LS07499, LS12369).
+        if !self.player.play.is_empty() {
+            crate::hooks::grant_latched_skittish(self);
+        }
         // Bead `sts2-rs-ve0oq`: PendingChoice indexes options with a
         // `u8`, so anything past slot 255 is unreachable. Truncate the
         // options vec to match before storing so the visible-options
