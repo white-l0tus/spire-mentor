@@ -15809,7 +15809,10 @@ fn dispatch_before_card_played_powers_body(
             // `counter` (>=1 ⇒ armed) lets the after-play grant read it
             // directly. Silent sweep player.block AFTERIMAGE cluster: C# 3 vs
             // RS 4 when a 2nd Afterimage is played.
-            PowerKind::Afterimage => p.counter = p.amount.max(1),
+            // Plays nest (a card Lost Lute auto-plays inside another card's
+            // `AfterCardPlayed`), and C# keeps one entry per card: the counter
+            // sums the armed plays' snapshots (LS11706).
+            PowerKind::Afterimage => p.counter = p.counter.max(0).saturating_add(p.amount.max(1)),
             // Calamity records the card in `amountsForPlayedCards` at
             // `BeforeCardPlayed` (CalamityPower.cs:23-34) and conjures only
             // when `AfterCardPlayed` removes it again. `Hook.BeforeCardPlayed`
@@ -17665,8 +17668,15 @@ fn dispatch_after_card_played_player_powers_body(
                     // `dispatch_before_card_played_powers`); grant exactly
                     // that, not the (possibly just-stacked) live amount.
                     PowerKind::Afterimage if power.counter > 0 => {
-                        pending.push((power.kind, power.counter));
-                        power.counter = 0;
+                        // One play's share: its snapshot, at most the live
+                        // amount when nothing else is armed.
+                        let grant = if power.counter > power.amount.max(1) {
+                            power.amount.max(1)
+                        } else {
+                            power.counter
+                        };
+                        pending.push((power.kind, grant));
+                        power.counter -= grant;
                     }
                     _ => {}
                 }

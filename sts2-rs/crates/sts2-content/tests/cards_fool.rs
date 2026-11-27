@@ -1859,3 +1859,33 @@ fn a_rage_that_lost_lute_auto_plays_ignores_the_card_that_played_it() {
     play(&mut s, CardId::StrikeFool, false, Some(0));
     assert_eq!(s.player.block, 3, "a later Attack does");
 }
+
+/// Afterimage keeps one entry per card (`amountsForPlayedCards`), so a card
+/// Lost Lute auto-plays inside another card's `AfterCardPlayed` and the outer
+/// card each gain its block (lockstep seed LS11706).
+#[test]
+fn afterimage_counts_a_lost_lute_auto_play_and_its_outer_card() {
+    // Begone asks for a hand card, so the auto-play pauses on its pick.
+    let mut s = fresh(V113, CharacterId::Fool);
+    push_draw(&mut s, CardId::Begone);
+    let _ = push_hand(&mut s, CardId::StrikeFool, false);
+    let _ = push_hand(&mut s, CardId::DefendFool, false);
+    let p = s.player.creature_uid.expect("player");
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::Afterimage, 1);
+    sts2_core::card_effects::apply_power_to_creature(&mut s, p, PowerKind::LostLute, 1);
+    s.player.energy = 9;
+    s.player.block = 0;
+    play(&mut s, CardId::KiHop, false, Some(0));
+    while s.pending_choice.is_some() {
+        let _ = sts2_core::apply(
+            &mut s,
+            sts2_core::Action::ResolveChoice {
+                selection: smallvec::smallvec![0],
+            },
+        );
+    }
+    assert_eq!(
+        s.player.block, 2,
+        "one Afterimage for Begone, one for Ki Hop"
+    );
+}
