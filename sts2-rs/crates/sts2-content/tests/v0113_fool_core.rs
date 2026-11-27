@@ -689,3 +689,26 @@ fn crystalline_euphoria_fills_the_hand() {
     assert_eq!(&hand[2..5], &[CardId::Joy; 3]);
     assert!(hand[5..].iter().all(|c| *c == CardId::Sadness));
 }
+
+/// `ImpaledPower.AfterDamageReceived` checks the card's owner
+/// (`source.Owner.Creature == Applier`), so a powered Osty attack from a card
+/// (`AttackCommand.FromOsty(osty, card)`) counts toward the hit counter
+/// (lockstep seed LS11458: Poke).
+#[test]
+fn an_osty_card_attack_counts_toward_the_impaled_hit_counter() {
+    let (mut state, enemy) = fresh();
+    assert!(fool::shoot_arrow_at_target(&mut state, enemy, 1, 1));
+    assert_eq!(fool::impaled_hit_counter(&state, enemy), Some(3));
+    // Stand-in Osty: any creature uid the player's pet slot names.
+    let osty = state.player.creature_uid.expect("player");
+    state.player.pet_uid = Some(osty);
+    let card = add_card(&mut state, CardId::StrikeFool);
+    state.resolving_card = Some(card);
+    fool::on_damage_received(
+        &mut state,
+        enemy,
+        CreatureRef::Enemy(osty),
+        ValueProps::MOVE,
+    );
+    assert_eq!(fool::impaled_hit_counter(&state, enemy), Some(2));
+}

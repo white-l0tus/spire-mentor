@@ -604,7 +604,12 @@ pub fn on_damage_received(
     dealer: CreatureRef,
     props: ValueProps,
 ) {
-    if dealer != CreatureRef::Player || !props.is_powered() {
+    // `source.Owner.Creature == Applier`: the card's owner, so the Osty's
+    // card attacks (`AttackCommand.FromOsty(osty, card)`) count too (LS11458:
+    // Poke).
+    let osty_card = matches!(dealer, CreatureRef::Enemy(u) if state.player.pet_uid == Some(u))
+        && crate::card_effects::resolving_card_uid(state).is_some();
+    if (dealer != CreatureRef::Player && !osty_card) || !props.is_powered() {
         return;
     }
     let Some(uid) = impaled_power_uid(state, target) else {
