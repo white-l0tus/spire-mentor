@@ -38,6 +38,42 @@ pub const WEIGHTS_RELPATH: &str = "data/e2e/allchar_e2e_d4500_ema0999.e2ew";
 pub const FOOL_WEIGHTS_RELPATH: &str = "data/e2e/fool_e2e_d850_ema0996.e2ew";
 /// The Fool's net's build: the Fool exists only from v0.113.0 on.
 pub const FOOL_GAME_VERSION: &str = "v0.113.0";
+/// The build an [`ExternalBrain`] plays the Fool on (AlphaDefect's Fool
+/// model): a Fool run on it is rebuilt on its own rules.
+pub const FOOL_EXTERNAL_GAME_VERSION: &str = "v0.114.0";
+
+/// Another end-to-end brain answering Instinct's requests for the runs it
+/// plays (`InstinctAdvisor::with_external`): a backend that does not live in
+/// this crate (AlphaDefect's Fool model, `sts2-alphadefect`). Asked before
+/// the student; its [`InstinctError::Unavailable`] falls back to the search
+/// as the student's does.
+pub trait ExternalBrain: Send + Sync + std::fmt::Debug {
+    /// Its `capabilities.instinct` rows (loading it on first ask), with the
+    /// load's log lines.
+    fn capabilities(&self, log: &mut Vec<(&'static str, String)>) -> Vec<Value>;
+
+    /// Whether it plays `state`'s run (character and build).
+    fn plays(&self, state: &Value) -> bool;
+
+    /// Its `advice` for one request, as [`InstinctAdvisor::advise`]'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`InstinctAdvisor::advise`].
+    fn advise(
+        &self,
+        state: &Value,
+        advice_for: &str,
+        ctx: Context<'_>,
+        log: &mut Vec<(&'static str, String)>,
+    ) -> Result<Value, InstinctError>;
+
+    /// Forget the per-run state; the log line when there was some.
+    fn reset(&self, reason: &str) -> Option<String>;
+
+    /// Follow a move the player made.
+    fn on_human_action(&self, _msg: &Value) {}
+}
 
 /// Whether the board's character is the Fool (whose net is
 /// [`FOOL_WEIGHTS_RELPATH`]).
@@ -80,6 +116,9 @@ pub fn engine_game_version(state: &Value) -> &'static str {
     match crate::headless::game_version(state) {
         Ok(v) => {
             let v = v.unwrap_or("v0.107.1");
+            if v == FOOL_EXTERNAL_GAME_VERSION && is_fool(state) {
+                return FOOL_EXTERNAL_GAME_VERSION;
+            }
             INSTINCT_GAME_VERSIONS
                 .into_iter()
                 .find(|g| *g == v)
@@ -257,6 +296,7 @@ pub struct Context<'a> {
 pub struct InstinctAdvisor {
     weights: PathBuf,
     fool_weights: Option<PathBuf>,
+    external: Option<Arc<dyn ExternalBrain>>,
     inner: Mutex<Inner>,
 }
 
@@ -267,8 +307,22 @@ impl InstinctAdvisor {
         Self {
             weights,
             fool_weights: None,
+            external: None,
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    /// Another brain answering the runs it plays, before the student.
+    #[must_use]
+    pub fn with_external(mut self, brain: Arc<dyn ExternalBrain>) -> Self {
+        self.external = Some(brain);
+        self
+    }
+
+    /// The other brain, when there is one.
+    #[must_use]
+    pub fn external(&self) -> Option<&Arc<dyn ExternalBrain>> {
+        self.external.as_ref()
     }
 
     /// The Fool's student at `weights` too (v0.113.0 games only).
@@ -383,12 +437,20 @@ impl InstinctAdvisor {
         if self.fool_available(log) {
             out.push(json!({"character": "Fool", "game_version": FOOL_GAME_VERSION}));
         }
+        if let Some(x) = &self.external {
+            for row in x.capabilities(log) {
+                if !out.contains(&row) {
+                    out.push(row);
+                }
+            }
+        }
         Value::Array(out)
     }
 
     /// Forget the per-run state (run over, rewind, new build); the log line
     /// when there was a driver to drop.
     pub fn reset(&self, reason: &str) -> Option<String> {
+        let external = self.external.as_ref().and_then(|x| x.reset(reason));
         let mut t = self.lock();
         let line = t
             .driver
@@ -400,7 +462,10 @@ impl InstinctAdvisor {
         t.last_screen = None;
         t.shop_removal = None;
         t.event_track = None;
-        line
+        match (line, external) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Follow the live fight's enemies through a rebuild that renamed their
@@ -414,6 +479,9 @@ impl InstinctAdvisor {
     /// Follow a move the player made: an event page's choice, so the next
     /// page of that event is replayed right.
     pub fn on_human_action(&self, msg: &Value) {
+        if let Some(x) = &self.external {
+            x.on_human_action(msg);
+        }
         if get(msg, "decision_type").as_str() != Some("event") {
             return;
         }
@@ -639,6 +707,9 @@ impl InstinctAdvisor {
         ctx: Context<'_>,
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<Value, InstinctError> {
+        if let Some(x) = self.external.as_ref().filter(|x| x.plays(state)) {
+            return x.advise(state, advice_for, ctx, log);
+        }
         if let Some(why) = Self::eligibility(state) {
             return Err(InstinctError::Unavailable(why));
         }
@@ -903,7 +974,12 @@ impl InstinctAdvisor {
 /// The event that opened a card screen, for its own rules: the last
 /// screen was its page, or an earlier pick of this screen on the event's
 /// floor (`track` is the event trail, keyed `[seed, floor, event]`).
-fn screen_event(last_screen: Option<&str>, track: Option<&Value>, state: &Value) -> Option<Value> {
+#[must_use]
+pub fn screen_event(
+    last_screen: Option<&str>,
+    track: Option<&Value>,
+    state: &Value,
+) -> Option<Value> {
     let key = get(track?, "key");
     let opened_by_event = match last_screen {
         Some("event") => true,
@@ -999,6 +1075,14 @@ mod tests {
         );
         assert_eq!(engine_game_version(&legacy), INSTINCT_GAME_VERSION);
         assert_eq!(engine_game_version(&ok), "v0.113.0");
+        let fool_114 = json!({"run_state": {"character": "FOOL"}, "game_version": "v0.114.0"});
+        assert_eq!(engine_game_version(&fool_114), "v0.114.0");
+        assert_eq!(
+            InstinctAdvisor::eligibility(&fool_114).as_deref(),
+            Some("Instinct plays the Fool on v0.113.0 only (this game is v0.114.0)")
+        );
+        let silent_114 = json!({"run_state": {"character": "SILENT"}, "game_version": "v0.114.0"});
+        assert_eq!(engine_game_version(&silent_114), INSTINCT_GAME_VERSION);
     }
 
     #[test]
