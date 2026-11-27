@@ -19,6 +19,7 @@ fn pick(decision: &Bound<'_, PyAny>, probs: Vec<f64>, best: usize, ms: f64) -> P
         probs,
         best,
         ms,
+        extra: Vec::new(),
     })
 }
 

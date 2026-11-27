@@ -2115,6 +2115,11 @@ pub fn map_advice(pick: &Pick, state: &Value) -> Result<Value> {
             .unwrap_or(0.0);
         let p = py::round(p, 4);
         let position = nodes.iter().position(|n| *n == node).unwrap_or(0);
+        let extra = usize::try_from(ci)
+            .ok()
+            .and_then(|c| pick.extra.get(c))
+            .cloned()
+            .unwrap_or_default();
         options.push(json!({
             "label": node_label(node),
             "visit_share": p,
@@ -2125,6 +2130,9 @@ pub fn map_advice(pick: &Pick, state: &Value) -> Result<Value> {
             "col": py::int_of(py::get(node, "col")),
             "row": py::int_of(py::get(node, "row")),
         }));
+        if let Some(Value::Object(o)) = options.last_mut() {
+            o.extend(extra);
+        }
     }
     if options.len() != nodes.len() {
         return Err(unavailable(trf(
@@ -2408,6 +2416,7 @@ mod tests {
                     probs: vec![0.2, 0.8],
                     best: 1,
                     ms: 0.0,
+                    extra: Vec::new(),
                 })
             }
         }

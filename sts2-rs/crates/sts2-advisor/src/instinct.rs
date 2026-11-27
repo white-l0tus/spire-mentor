@@ -18,6 +18,10 @@ pub struct Pick {
     /// The greedy class.
     pub best: usize,
     pub ms: f64,
+    /// Per class, extra fields a brain adds to the option row the class
+    /// lands on (AlphaDefect's per-option value, `ev` / `dv`); empty when
+    /// none. Merged rows take their likeliest member's.
+    pub extra: Vec<Map<String, Value>>,
 }
 
 /// The advice note: `"Instinct (e2e net, no search) · card reward · 87% · 12 ms"`.
@@ -61,8 +65,8 @@ pub fn screen_advice(
 ) -> Result<Value, String> {
     let mut order: Vec<usize> = (0..pick.probs.len()).collect();
     order.sort_by(|&a, &b| pick.probs[b].total_cmp(&pick.probs[a]));
-    // (key, response, label, p), in first-seen order.
-    let mut merged: Vec<((Value, Value), Value, String, f64)> = Vec::new();
+    // (key, response, label, p, first class), in first-seen order.
+    let mut merged: Vec<((Value, Value), Value, String, f64, usize)> = Vec::new();
     let mut best_key: Option<(Value, Value)> = None;
     for ci in order {
         let Some(Some((response, label))) = rows.get(ci) else {
@@ -76,7 +80,7 @@ pub fn screen_advice(
         let same = |k: &(Value, Value)| py::eq(&k.0, &key.0) && py::eq(&k.1, &key.1);
         match merged.iter_mut().find(|m| same(&m.0)) {
             Some(m) => m.3 += p,
-            None => merged.push((key.clone(), response.clone(), label.clone(), p)),
+            None => merged.push((key.clone(), response.clone(), label.clone(), p, ci)),
         }
         if best_key.is_none() {
             best_key = Some(key);
@@ -86,20 +90,24 @@ pub fn screen_advice(
         return Err(tr("none of Instinct's choices are on this screen").into());
     };
     let is_best = |k: &(Value, Value)| py::eq(&k.0, &best_key.0) && py::eq(&k.1, &best_key.1);
-    let mut ranked: Vec<&((Value, Value), Value, String, f64)> = merged.iter().collect();
+    let mut ranked: Vec<&((Value, Value), Value, String, f64, usize)> = merged.iter().collect();
     ranked.sort_by(|a, b| b.3.total_cmp(&a.3));
     let options: Vec<Value> = ranked
         .iter()
-        .map(|(key, resp, label, p)| {
+        .map(|(key, resp, label, p, ci)| {
             let p = py::round(*p, 4);
-            json!({
+            let mut row = json!({
                 "label": label,
                 "visit_share": p,
                 "prob": p,
                 "is_best": is_best(key),
                 "index": resp.get("index").cloned().unwrap_or(json!(-1)),
                 "action": resp.get("action").cloned().unwrap_or(json!("choose")),
-            })
+            });
+            if let (Some(extra), Value::Object(o)) = (pick.extra.get(*ci), &mut row) {
+                o.extend(extra.clone());
+            }
+            row
         })
         .collect();
     let best_row = merged
@@ -195,6 +203,7 @@ pub fn forced_pick(action: &Value, kind: &str, ms: f64) -> Pick {
         probs: vec![1.0],
         best: 0,
         ms,
+        extra: Vec::new(),
     }
 }
 
@@ -278,6 +287,7 @@ pub fn evaluate(
                     probs: sts2_e2e::net::softmax(&ev.logits),
                     best: sts2_e2e::net::argmax(&ev.logits),
                     ms: ms(),
+                    extra: Vec::new(),
                 },
                 estimate,
             })
@@ -295,6 +305,7 @@ mod tests {
             probs: probs.to_vec(),
             best,
             ms: 12.4,
+            extra: Vec::new(),
         }
     }
 

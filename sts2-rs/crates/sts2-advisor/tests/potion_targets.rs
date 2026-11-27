@@ -83,6 +83,7 @@ fn instincts_fire_potion_names_the_enemy_it_is_thrown_at() {
         probs,
         best,
         ms: 0.0,
+        extra: Vec::new(),
     };
 
     let advice = instinct_combat_advice(&pick, &board, &wire).expect("Instinct advises");
