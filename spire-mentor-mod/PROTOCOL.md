@@ -953,6 +953,48 @@ line, else `"advisor_brain": "search" | "instinct"` in `SpireMentor.conf`
 / `null` = Instinct with the search as its fallback. The `AdvisorBrain` key an
 older version's switch saved in BaseLib's settings file is read by nothing.
 
+### AlphaDefect brain: the Fool on v0.114.0 -- additive
+
+An advisor built with the AlphaDefect brain (`sts2-rs/crates/sts2-alphadefect`,
+its `SimAdvisor` binary) plays the Fool on game `v0.114.0` with AlphaDefect's
+Fool model (`fool_v32260.onnx`, looked up at
+`data/alphadefect/fool_v32260.onnx` under the data root, or
+`--alphadefect-model PATH`). It answers as an Instinct brain, so the mod needs
+no change:
+
+- **Advisor -> mod:** `capabilities.instinct` gains
+  `{"character": "Fool", "game_version": "v0.114.0"}` once the model loads; the
+  mod then asks for `"instinct"` on that run.
+- The answer keeps `advice.brain: "instinct"` (the HUD's tag and the stale
+  check key on it) and adds **`advice.model`** = `"alphadefect-fool-v32260"`.
+  `advice.note` starts with `AlphaDefect v32260 (no search)`.
+- `options[].prob` / `visit_share` are the model's policy (softmax over the
+  candidates AlphaDefect's own host lists at the rebuilt position, mapped onto
+  the screen's buttons as Instinct's are; candidates that land on the same
+  button are summed). `best` is the policy's argmax, shaped as Instinct's.
+- A surface it does not read yet (in-fight `card_select` and fight offers,
+  `reward_screen`, `crystal_sphere`, a multi-relic chest, co-op) is answered
+  by the search with `advice.instinct_unavailable` set, as an Instinct
+  fallback is.
+
+New fields (all optional; absent from every other brain):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `advice.model` | string | The model that answered (`alphadefect-fool-v32260`). |
+| `advice.estimate.ev` | number | The model's value head at this position: the **expected remaining run return** in reward units (+0.02 per floor, act-1 boss +0.1, act-2 boss +0.5, first act-3 boss +1.5, second act-3 boss +2.0, victory +2.0; a full win from floor 0 is worth about 7). Outside a fight it is the macro value head; in a fight, the same head read on the fight's position. |
+| `advice.estimate.p_fight` | number\|null | In a fight: P(win this fight), the sigmoid of the combat head's first output. `null` outside a fight. |
+| `advice.estimate.hp_loss_frac` / `hp_loss_mean` | number | In a fight: the combat head's expected further HP loss this fight, as a fraction of max HP and in HP (`frac * max_hp`, one decimal). Not quantiles: `hp_loss` stays `null`. |
+| `advice.estimate.p_run` | null | No head of this model reads P(win the run); it is sent `null` rather than invented. The mod's `InstinctEstimateText.Parse` therefore shows no estimate line for this brain yet. |
+| `advice.options[].dv` | number | Combat: the model's predicted **change of the value head over the next ~12 steps** if this move is taken (its `fh[0]` head; approximate). Screens: the value head at the next decision after taking this option, minus `estimate.ev` (a one-step lookahead on a copy of the rebuilt run; an out-of-fight deck select the option opens, such as Smith's upgrade, is played through with the model's own picks first, up to 8 picks). |
+| `advice.options[].ev` | number | `estimate.ev + dv`: the expected remaining run return after this option. |
+| `advice.options[].ev_at` | string | Screens: the decision the lookahead read `ev` at (`MAP`, `COMBAT_TURN`, `EVENT`, `REWARDS`, ...). The value head is not on one scale across decision types (it reads a fight's first turn higher than the map before it), so compare `ev` only between options with the same `ev_at`. |
+| `advice.options[].d_hp` | number | Combat only: the predicted HP change over the next ~12 steps if this move is taken (`fh[1]`; approximate, units as trained). |
+| `advice.timing_ms` | object | `{model, lookahead?}`: milliseconds the model's read and the screen lookahead took. |
+
+The lookahead is skipped (no per-option `ev` / `dv` on screens) when
+`STS2_ALPHADEFECT_LOOKAHEAD=0` is set in the advisor's environment.
+
 ### Full-belt potion swap (v5.2) -- additive
 
 The loot screen (`NRewardsScreen`) is still answered mod-side -- claim every
