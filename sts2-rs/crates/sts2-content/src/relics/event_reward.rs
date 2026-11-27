@@ -1748,10 +1748,12 @@ const WONGOS_RELICS: usize = 3;
 // `WongosMysteryTicket` carries two Python counters
 // (`_combats_finished` 0..=5 and `_gave_relic` bool). Encoded into a
 // single `i32` in `RunState::relic_counters`:
-//   `value < 0`  → `_gave_relic = true` (the relic has already paid out).
+//   `value < 0`  → `_gave_relic = true` (the relic has already paid out),
+//                  with `_combats_finished = -value - 1`.
 //   `value >= 0` → `_combats_finished = value`.
-// The audit doc footer flagged the single-slot conflict; this
-// encoding is the canonical resolution.
+// C# `WongosMysteryTicket.AfterCombatEnd` keeps counting after the payout
+// (`DisplayAmount = 5 - CombatsFinished` goes negative; lockstep seed
+// LX01282 step 480), so the paid-out value keeps the count too.
 const WONGOS_GAVE_SENTINEL: i32 = -1;
 
 /// `DreamCatcher::modify_rest_site_heal_rewards` — push one `CardReward`
@@ -1868,7 +1870,7 @@ fn listener_wongos_mystery_ticket_rewards(
         return EffectResult::NotImplemented;
     }
     rs.relic_counters
-        .insert(RelicId::WongosMysteryTicket, WONGOS_GAVE_SENTINEL);
+        .insert(RelicId::WongosMysteryTicket, WONGOS_GAVE_SENTINEL - counter);
     for _ in 0..WONGOS_RELICS {
         rewards.push(Reward::Relic(RelicReward::new(
             RelicId::WongosMysteryTicket,
@@ -2231,9 +2233,9 @@ fn listener_paels_tooth_after_combat_end(rs: &mut RunState) -> EffectResult {
 }
 
 /// `WongosMysteryTicket::after_combat_end` — `_combats_finished += 1`
-/// while `_gave_relic == False` (`shop_event.py:3074-3076`). Once the
-/// payout has happened the counter latches at
-/// [`WONGOS_GAVE_SENTINEL`] and stops incrementing. Ownership-gated.
+/// (`WongosMysteryTicket.cs` `AfterCombatEnd`, unconditional). After the
+/// payout the negative encoding counts on (see [`WONGOS_GAVE_SENTINEL`]).
+/// Ownership-gated.
 /// Note: the firing site (combat→run back-edge) is not yet wired;
 /// this listener is currently exercised only by tests + the future
 /// firing-site flip in a follow-up bead. Bead `sts2-rs-9wx7`.
@@ -2246,8 +2248,9 @@ fn listener_wongos_mystery_ticket_combat_end(rs: &mut RunState) -> EffectResult 
         .entry(RelicId::WongosMysteryTicket)
         .or_insert(0);
     if *counter < 0 {
-        // already paid out; latch.
-        return EffectResult::NotImplemented;
+        // Already paid out: C# still counts `CombatsFinished`.
+        *counter -= 1;
+        return EffectResult::Resolved;
     }
     *counter += 1;
     EffectResult::Resolved
@@ -4493,9 +4496,13 @@ mod tests {
         // are produced.
         let rewards = rs.offer_rewards(RoomType::Monster, Vec::new());
         assert!(rewards.is_empty());
-        // Counter increments stop once latched.
+        // Paid out (negative), and C#'s `CombatsFinished` keeps counting:
+        // 5 at the payout, 6 after one more fight (`-(6 + 1)`).
+        assert_eq!(rs.relic_counters[&RelicId::WongosMysteryTicket], -6);
         let _ = sts2_core::run_effects::dispatch_after_combat_end(&mut rs);
-        assert!(rs.relic_counters[&RelicId::WongosMysteryTicket] < 0);
+        assert_eq!(rs.relic_counters[&RelicId::WongosMysteryTicket], -7);
+        let rewards = rs.offer_rewards(RoomType::Monster, Vec::new());
+        assert!(rewards.is_empty(), "still paid out");
     }
 
     /// `WongosMysteryTicket` is a no-op when the player doesn't carry
