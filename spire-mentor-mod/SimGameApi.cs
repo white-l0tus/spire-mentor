@@ -33,6 +33,17 @@
 //                                                                  Action<string> error, ...)
 //   the shared watchdog               AutoSlayer.CurrentWatchdog  Watchdog.Current
 //
+// v0.114.0 moved one more:
+//
+//   NHotkeyManager.PushHotkey-        (string, Action,            (string, Node owner,
+//     PressedBinding                   long sequence = 0)          Action, long sequence = 0)
+//
+//   A v0.114.0 binding fires only while its owner node is in the tree,
+//   visible, not behind a capstone screen and not outside the top blocking
+//   screen (NHotkeyManager.CanFire). The mod passes the manager itself: a
+//   plain Node that lives as long as the game, so its keys fire unless a
+//   blocking screen is up -- as v0.113.0's blocking screens also did.
+//
 // Sources: decomp v0.107.1 Core.Random/Rng.cs, Core.Runs/RunRngSet.cs,
 // Core.Commands/CardSelectCmd.cs; the same files in v0.111.0; v0.113.0
 // Core.CardSelection/CardSelectorStack.cs, Core.Multiplayer.Game/
@@ -273,27 +284,38 @@ internal static class SimGameApi
 
     // ── Hotkeys ─────────────────────────────────────────────────────────
 
+    // (string, Action, optional...) up to v0.113.0; (string, Node owner,
+    // Action, optional...) from v0.114.0.
     private static readonly MethodInfo PushHotkeyMethod =
         typeof(NHotkeyManager).GetMethods(Instance)
             .FirstOrDefault(m =>
             {
                 ParameterInfo[] p = m.GetParameters();
-                return m.Name == "PushHotkeyPressedBinding"
-                    && p.Length >= 2
-                    && p[0].ParameterType == typeof(string)
-                    && p[1].ParameterType == typeof(Action)
-                    && p.Skip(2).All(x => x.IsOptional);
+                if (m.Name != "PushHotkeyPressedBinding" || p.Length < 2 || p[0].ParameterType != typeof(string))
+                    return false;
+                int a = HotkeyActionIndex(p);
+                return a > 0 && p.Skip(a + 1).All(x => x.IsOptional);
             })
-        ?? throw Missing("NHotkeyManager.PushHotkeyPressedBinding(string, Action)");
+        ?? throw Missing("NHotkeyManager.PushHotkeyPressedBinding(string, [Node,] Action)");
 
-    /// <summary><c>manager.PushHotkeyPressedBinding(hotkey, action)</c> at top priority.</summary>
+    /// <summary>Index of the Action parameter: 1 (no owner) or 2 (after a Node owner); -1 otherwise.</summary>
+    private static int HotkeyActionIndex(ParameterInfo[] p)
+    {
+        if (p.Length >= 2 && p[1].ParameterType == typeof(Action)) return 1;
+        if (p.Length >= 3 && typeof(Godot.Node).IsAssignableFrom(p[1].ParameterType) && p[2].ParameterType == typeof(Action)) return 2;
+        return -1;
+    }
+
+    /// <summary><c>manager.PushHotkeyPressedBinding(hotkey, [owner = manager,] action)</c> at top priority.</summary>
     public static void PushHotkeyPressedBinding(NHotkeyManager manager, string hotkey, Action action)
     {
         ParameterInfo[] p = PushHotkeyMethod.GetParameters();
+        int a = HotkeyActionIndex(p);
         var args = new object?[p.Length];
         args[0] = hotkey;
-        args[1] = action;
-        for (int i = 2; i < p.Length; i++) args[i] = p[i].DefaultValue;
+        if (a == 2) args[1] = manager;
+        args[a] = action;
+        for (int i = a + 1; i < p.Length; i++) args[i] = p[i].DefaultValue;
         Invoke(PushHotkeyMethod, manager, args);
     }
 
