@@ -163,6 +163,16 @@ public static class SimStateExtractor
         // increasing id here so a handler can compare it against an optional
         // "state_id" the client echoes back on its reply.
         msg["state_id"] = SimProtocolHelpers.NextStateId();
+        // What AlphaDefect's observation reads off the live game and a rebuilt
+        // run cannot know (PROTOCOL.md s5, "AlphaDefect brain"). Never takes
+        // the envelope down.
+        try
+        {
+            var ad = AlphaDefectBlock.Build(runState, player);
+            if (ad != null)
+                msg["alphadefect"] = ad;
+        }
+        catch { }
     }
 
     /// <summary>A stream's read count (SimGameApi: the member moved in v0.111.0).</summary>
