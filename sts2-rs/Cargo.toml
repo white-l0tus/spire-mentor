@@ -21,7 +21,10 @@ members = [
 # `fuzz/` is a cargo-fuzz crate that uses nightly + libfuzzer-sys and
 # would clash with this workspace's `unsafe_code = "deny"` lint. Keep
 # it as a sibling workspace; see `fuzz/README.md` (bead sts2-rs-722dx).
-exclude = ["fuzz"]
+# `sts2-alphadefect` links the AlphaDefect adapter, a separate checkout outside
+# this repository (`../fool-cloud/alphadefect-rv1/rust-adapter`); kept out of
+# the workspace so the workspace builds without it. See its src/lib.rs.
+exclude = ["fuzz", "crates/sts2-alphadefect"]
 
 [workspace.package]
 version = "0.0.1"

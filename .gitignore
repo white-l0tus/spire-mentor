@@ -113,3 +113,6 @@ logs/import-game.log
 # Downloaded by `just fetch-weights` (weights/README.md): release assets, not git files.
 weights/*.pt
 sts2-pycli/data/e2e/*.e2ew
+# AlphaDefect's Fool model (sts2-alphadefect): a local file, never committed.
+sts2-pycli/data/alphadefect/*.onnx
+sts2-rs/crates/sts2-alphadefect/target/

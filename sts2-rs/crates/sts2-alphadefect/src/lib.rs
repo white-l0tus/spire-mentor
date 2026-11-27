@@ -1,0 +1,62 @@
+//! AlphaDefect's Fool model (v32260, game v0.114.0) as an Instinct brain for
+//! SimAdvisor ([`backend::AlphaDefect`]), and the factory the AlphaDefect
+//! SimAdvisor binary registers ([`factory`]).
+//!
+//! Not a workspace member: it links the AlphaDefect adapter, a separate
+//! checkout at `../../../../fool-cloud/alphadefect-rv1/rust-adapter` (whose
+//! own path dependencies are this checkout's engine crates). Build and check
+//! it from this directory:
+//!
+//! ```text
+//! cargo +1.99.1 build --release -j 8                # target/release/SimAdvisor
+//! cargo +1.99.1 test --release -j 8                  # unit tests
+//! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 16
+//! ```
+//!
+//! The model is looked up at `data/alphadefect/fool_v32260.onnx` under the
+//! data root (`--alphadefect-model PATH` overrides). The binary is a drop-in
+//! `SimAdvisor`: the same command line, plus the brain.
+
+pub mod backend;
+pub mod model;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use sts2_advisor::instinct_advisor::ExternalBrain;
+use sts2_advisor::serve::{LogLevel, Logger};
+
+/// [`sim_advisor::ExternalFactory`]: the brain over the command line's model,
+/// else the data root's; none (with a log line) when there is no file.
+pub fn factory(
+    root: &Path,
+    explicit: Option<&Path>,
+    log: &Logger,
+) -> Option<Arc<dyn ExternalBrain>> {
+    // The engine records each fight's history from its first event, as the
+    // AlphaDefect host does (C# `CombatManager.History`).
+    sts2_core::event_log::arm_new_combats(true);
+    match backend::AlphaDefect::for_data_root(root, explicit) {
+        Some(b) => {
+            log(
+                LogLevel::Info,
+                "realgame_alphadefect",
+                &format!("AlphaDefect brain: {b:?}"),
+            );
+            Some(Arc::new(b))
+        }
+        None => {
+            let path =
+                explicit.map_or_else(|| root.join(backend::MODEL_RELPATH), Path::to_path_buf);
+            log(
+                LogLevel::Warning,
+                "realgame_alphadefect",
+                &format!(
+                    "no AlphaDefect model at {}: the Fool on v0.114.0 gets the search",
+                    path.display()
+                ),
+            );
+            None
+        }
+    }
+}

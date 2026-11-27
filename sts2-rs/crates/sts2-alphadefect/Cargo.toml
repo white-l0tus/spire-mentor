@@ -1,0 +1,45 @@
+[package]
+name = "sts2-alphadefect"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "AlphaDefect's Fool model (v0.114.0) as an Instinct brain for SimAdvisor: the AlphaDefect adapter's host and encoder on a grafted run, the model through tract. Outside the workspace: it links the adapter checkout beside spire-mentor."
+
+# Not a workspace member (the root `exclude`s it): its own workspace.
+[workspace]
+
+[lib]
+name = "sts2_alphadefect"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SimAdvisor"
+path = "src/main.rs"
+
+[[example]]
+name = "fidelity"
+path = "examples/fidelity.rs"
+
+[dependencies]
+sts2-core = { path = "../sts2-core" }
+sts2-content = { path = "../sts2-content" }
+sts2-wire = { path = "../sts2-wire" }
+sts2-e2e = { path = "../sts2-e2e" }
+sts2-advisor = { path = "../sts2-advisor" }
+sim-advisor = { path = "../sim-advisor" }
+# The AlphaDefect host and encoder (a separate git repository; its own path
+# dependencies are this checkout's engine crates, so the graph has one sts2-core).
+fool-alphadefect-adapter = { path = "../../../../fool-cloud/alphadefect-rv1/rust-adapter" }
+tract-onnx = "=0.23.3"
+serde_json = "1"
+mimalloc = { version = "0.1", default-features = false }
+
+# The workspace's release profile is fat LTO at one codegen unit; this crate
+# builds the whole engine again, so it trades a little speed for build time.
+[profile.release]
+lto = "thin"
+codegen-units = 16
+panic = "unwind"
+opt-level = 3
