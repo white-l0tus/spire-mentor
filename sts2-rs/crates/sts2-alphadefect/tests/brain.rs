@@ -64,3 +64,28 @@ fn the_model_reads_a_host_frame() {
         vec![json!({"character": "Fool", "game_version": "v0.114.0"})]
     );
 }
+
+#[test]
+fn the_mods_block_parses() {
+    use sts2_alphadefect::overrides::Block;
+    assert!(Block::of(&json!({"seed": "X"})).is_none());
+    let b = Block::of(&json!({"alphadefect": {
+        "v": 1,
+        "combat_stats": {"0": {"1": 3, "7": 12.0, "99": 1}, "4": {"5": 1}},
+        "header": {"24": 1, "25": 1},
+        "run": {"potion_odds": 0.3, "card_shop_removals_used": 2,
+                "unknown_odds": {"monster": 0.2, "shop": 0.06}},
+    }}))
+    .expect("block");
+    let mut cs = b.combat_stats.clone();
+    cs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(
+        cs,
+        vec![(0, 1, 3.0), (0, 7, 12.0), (4, 5, 1.0)],
+        "an out-of-range feature is dropped"
+    );
+    assert_eq!(b.header, vec![(24, 1), (25, 1)]);
+    assert_eq!(b.potion_odds, Some(0.3));
+    assert_eq!(b.removals_used, Some(2));
+    assert_eq!(b.unknown_odds.len(), 2);
+}

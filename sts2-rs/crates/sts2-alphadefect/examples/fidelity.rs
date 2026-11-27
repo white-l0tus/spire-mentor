@@ -44,6 +44,9 @@ struct Args {
     /// Write the first few requests per surface here (JSONL, the mod's
     /// `advice_request` shape) for an end-to-end replay.
     dump: Option<PathBuf>,
+    /// Attach the `alphadefect` block the mod would send (the reference's
+    /// own values).
+    block: bool,
 }
 
 fn parse_args() -> Args {
@@ -60,6 +63,7 @@ fn parse_args() -> Args {
         show: 3,
         max_steps: 3000,
         dump: None,
+        block: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -74,6 +78,11 @@ fn parse_args() -> Args {
             "--show" => a.show = next.parse().expect("--show"),
             "--max-steps" => a.max_steps = next.parse().expect("--max-steps"),
             "--dump" => a.dump = Some(PathBuf::from(next)),
+            "--block" => {
+                a.block = true;
+                i += 1;
+                continue;
+            }
             "--lookahead" => {
                 a.lookahead = true;
                 i += 1;
@@ -154,9 +163,17 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
         .collect();
     let slots = rs.max_potion_slots.max(0) as usize;
     let potions: Vec<Value> = (0..slots)
-        .map(|i| match rs.potions.get(i) {
-            Some(k) => json!({"slot": i, "id": k.python_name()}),
-            None => json!({"slot": i, "empty": true}),
+        .map(|i| {
+            let held = rs.potions.iter().enumerate().find(|(j, _)| {
+                rs.potion_slot_indices
+                    .get(*j)
+                    .map_or(*j, |&s| usize::from(s))
+                    == i
+            });
+            match held {
+                Some((_, k)) => json!({"slot": i, "id": k.python_name()}),
+                None => json!({"slot": i, "empty": true}),
+            }
         })
         .collect();
     let mut rng = rs.rng.clone();
@@ -294,6 +311,10 @@ struct Tally {
     shown: usize,
     same_frame: usize,
     diff_keys: BTreeMap<String, usize>,
+    diff_ex: BTreeMap<String, String>,
+    /// Keys seen on frames whose argmax disagrees.
+    diff_bad: BTreeMap<String, usize>,
+    bad: usize,
 }
 
 /// Compare the brain's pick with the reference's policy over the
@@ -486,6 +507,13 @@ fn main() {
                     brain.note_request(&envelope(&rm, &seed), "other");
                 }
             }
+            let req = req.map(|(surface, mut msg)| {
+                if args.block {
+                    msg["alphadefect"] =
+                        sts2_alphadefect::overrides::from_reference(&f.frame, &rm, combat);
+                }
+                (surface, msg)
+            });
             if let (Some((surface, msg)), true) = (req, host.actions().len() == probs.len()) {
                 let keys: Vec<Value> = host
                     .actions()
@@ -562,9 +590,25 @@ fn main() {
                                 .collect::<Vec<_>>()
                                 .join(":");
                             let k = k.split("->").next().unwrap_or("").to_string();
-                            *t.diff_keys.entry(k).or_default() += 1;
+                            *t.diff_keys.entry(k.clone()).or_default() += 1;
+                            t.diff_ex.entry(k).or_insert_with(|| d.clone());
                         }
                         let (agree, tv, miss) = compare(&keys, &probs, &pick);
+                        if !agree {
+                            t.bad += 1;
+                            let mut seen = std::collections::BTreeSet::new();
+                            for d in &diffs {
+                                let k = d
+                                    .split(':')
+                                    .take(if d.starts_with('h') { 1 } else { 3 })
+                                    .collect::<Vec<_>>()
+                                    .join(":");
+                                let k = k.split("->").next().unwrap_or("").to_string();
+                                if seen.insert(k.clone()) {
+                                    *t.diff_bad.entry(k).or_default() += 1;
+                                }
+                            }
+                        }
                         t.n += 1;
                         t.agree += usize::from(agree);
                         t.tv += tv;
@@ -629,8 +673,17 @@ fn main() {
         }
         let mut keys: Vec<_> = t.diff_keys.iter().collect();
         keys.sort_by(|a, b| b.1.cmp(a.1));
-        for (k, c) in keys.iter().take(10) {
-            println!("    diff {:>5.1}% {k}", 100.0 * **c as f64 / d);
+        let top: usize = std::env::var("FID_TOP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        for (k, c) in keys.iter().take(top) {
+            println!(
+                "    diff {:>5.1}% (in {:>5.1}% of disagreements) {k}   e.g. {}",
+                100.0 * **c as f64 / d,
+                100.0 * t.diff_bad.get(*k).copied().unwrap_or(0) as f64 / t.bad.max(1) as f64,
+                t.diff_ex.get(*k).map_or("", String::as_str)
+            );
         }
         n += t.n;
         ag += t.agree;

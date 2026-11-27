@@ -80,6 +80,9 @@ struct RunTrack {
 pub struct History {
     pub normal: u32,
     pub elite: u32,
+    /// The belt slot of each held potion, in belt order (the graft packs
+    /// them; the encoder reads each potion's slot).
+    pub potion_slots: Option<Vec<u8>>,
     pub odds: Option<sts2_core::unknown_room_odds::UnknownMapPointOdds>,
 }
 
@@ -88,10 +91,33 @@ impl History {
     pub fn apply(&self, rm: &mut RunManager) {
         rm.run_state.monster_combats_this_act = self.normal;
         rm.run_state.elite_combats_this_act = self.elite;
+        if let Some(slots) = self
+            .potion_slots
+            .as_ref()
+            .filter(|s| s.len() == rm.run_state.potions.len())
+        {
+            rm.run_state.potion_slot_indices.clone_from(slots);
+        }
+        if let (Some(slots), Some(c)) = (self.potion_slots.as_ref(), rm.combat.as_mut()) {
+            if slots.len() == c.player.potions.len() {
+                c.player.potion_slot_indices = slots.iter().copied().collect();
+            }
+        }
         if let Some(o) = &self.odds {
             rm.run_state.unknown_map_point_odds = o.clone();
         }
     }
+}
+
+/// The belt slots of the held potions the board shows (`run_state.potions`,
+/// one entry per slot, empty ones included).
+fn potion_slots(state: &Value) -> Option<Vec<u8>> {
+    let belt = get(get(state, "run_state"), "potions").as_array()?;
+    belt.iter()
+        .enumerate()
+        .filter(|(_, p)| !truthy(get(p, "empty")) && truthy(get(p, "id")))
+        .map(|(i, p)| u8::try_from(get(p, "slot").as_u64().unwrap_or(i as u64)).ok())
+        .collect()
 }
 
 fn map_xy(v: &Value) -> Option<(i64, i64)> {
@@ -155,7 +181,10 @@ impl RunTrack {
         use sts2_core::runstate::RoomType as R;
         let act = get(state, "act").as_i64().unwrap_or(1);
         let floor = get(state, "floor").as_i64().unwrap_or(0);
-        let mut h = History::default();
+        let mut h = History {
+            potion_slots: potion_slots(state),
+            ..History::default()
+        };
         let Some((_, map, offset)) = self.map.as_ref().filter(|m| m.0 == act) else {
             // No map of this act yet (its first rooms): count the fights seen.
             for (room, enc, a) in self.rooms.values() {
@@ -369,6 +398,9 @@ pub struct AdEvaluator<'a> {
     pub pick: Option<Pick>,
     /// The past the rebuild restores on every run it evaluates.
     pub history: History,
+    /// The request's `alphadefect` block (the first evaluation only: it
+    /// describes the request's own position).
+    pub block: Option<crate::overrides::Block>,
 }
 
 impl<'a> AdEvaluator<'a> {
@@ -384,6 +416,7 @@ impl<'a> AdEvaluator<'a> {
             actions: Vec::new(),
             pick: None,
             history: History::default(),
+            block: None,
         }
     }
 }
@@ -473,7 +506,13 @@ impl Evaluator for AdEvaluator<'_> {
             saved.restore();
             return got;
         }
-        let f = self.host.observe(rm, self.stepped)?;
+        if let Some(b) = &self.block {
+            b.apply_run(rm);
+        }
+        let mut f = self.host.observe(rm, self.stepped)?;
+        if let Some(b) = &self.block {
+            b.apply_frame(&mut f.frame);
+        }
         if kind_mismatch(expect, &f.kind) {
             return Err(trf(
                 "the rebuilt run stands at {dtype}, not this screen",
@@ -538,7 +577,14 @@ fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
     let mut e = Map::new();
     // No head reads the run's win probability: left null rather than invented.
     e.insert("p_run".into(), Value::Null);
-    e.insert("ev".into(), r4(f64::from(read.out.value)));
+    // The value head reads an out-of-fight deck select on its own scale (the
+    // reference host's frames there read -2 to -14 between screens at +2 to
+    // +3): no expected value there, rather than a misleading one.
+    if !in_fight && read.kind == "CardSelect" {
+        e.insert("ev".into(), Value::Null);
+    } else {
+        e.insert("ev".into(), r4(f64::from(read.out.value)));
+    }
     let hp_now = py::int_of(get(get(state, "run_state"), "hp"));
     e.insert("hp_now".into(), json!(hp_now));
     if in_fight {
@@ -713,6 +759,7 @@ impl AlphaDefect {
         let history = t.history(state);
         let mut ev = AdEvaluator::new(model, &mut t.host, stepped, self.lookahead);
         ev.history = history;
+        ev.block = crate::overrides::Block::of(state);
         let out: Result<Value, GraftError> = match advice_for {
             "card_reward" => screens::card_reward(&mut ev, state, version, last_room.as_deref()),
             "card_bundle" => screens::card_bundle(&mut ev, state, version),
@@ -823,6 +870,7 @@ impl AlphaDefect {
         let history = t.history(state);
         let mut ev = AdEvaluator::new(model, &mut t.host, stepped, false);
         ev.history = history;
+        ev.block = crate::overrides::Block::of(state);
         let pick = ev.evaluate(rm, &[]).map_err(unavailable)?;
         t.observed = true;
         let read = ev.first.take().expect("the first evaluation reads");
