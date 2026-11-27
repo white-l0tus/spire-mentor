@@ -355,3 +355,41 @@ fn skittish_block_shows_at_an_auto_played_cards_selection() {
         "Skittish granted before the pick"
     );
 }
+
+/// The same pause on a card a Distilled Chaos auto-played: the block is there
+/// at the pick whatever drove the auto-play (lockstep seed LS12369 step 88:
+/// Distilled Chaos's Wah Ki hit a Phantasmal Gardener, then asked for its
+/// pick; the gardener showed 7 block in C#, 0 in Rust).
+#[test]
+fn skittish_block_shows_at_a_potion_auto_played_cards_selection() {
+    sts2_content::potions::dispatch::ensure_installed();
+    let mut state = gardener_state(0);
+    let headbutt = push_card(&mut state, CardId::Headbutt, 9);
+    for id in [CardId::StrikeIronclad, CardId::Bash] {
+        let in_discard = push_card(&mut state, id, 6);
+        state.player.discard.push(in_discard);
+    }
+    let filler: Vec<_> = (0..2)
+        .map(|_| push_card(&mut state, CardId::DefendIronclad, 0))
+        .collect();
+    state.player.draw = filler.iter().copied().chain([headbutt]).collect();
+    state
+        .player
+        .potions
+        .push(sts2_core::potions::PotionKind::DistilledChaos);
+    state.player.potion_slots = 3;
+
+    let _ = sts2_core::apply(
+        &mut state,
+        sts2_core::Action::DrinkPotion {
+            potion_slot: 0,
+            target: None,
+        },
+    );
+    assert!(state.pending_choice.is_some(), "Headbutt's pick");
+    assert_eq!(state.creatures[0].current_hp, 200 - 9);
+    assert_eq!(
+        state.creatures[0].block, 6,
+        "Skittish granted before the pick"
+    );
+}

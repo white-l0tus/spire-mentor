@@ -14226,6 +14226,12 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
 /// `ResolveChoice` finishes it. Used for the select the card's own `OnPlay`
 /// opened and for one a replay of it opened (GH #1131).
 fn park_auto_play_finish(state: &mut CombatState, fin: AutoPlayFinish, force_exhaust: bool) {
+    // The card's attack commands have finished when its select opens (C#
+    // `AfterAttack` fired): Skittish's block shows at the pick, as on the
+    // hand-played path, whatever drove the auto-play (LS12369 step 88: a
+    // Distilled Chaos Wah Ki hit a Phantasmal Gardener, then asked for its
+    // pick; LS07499: the same from a turn-start Mayhem).
+    hooks::grant_latched_skittish(state);
     // Nested auto-play (seed 2752 DISTILLED_CHAOS → HAVOC → BURNING_PACT):
     // an INNER auto-play this card dispatched into already surfaced and
     // parked its own finish on `pending_autoplay_resume`. We are the OUTER
