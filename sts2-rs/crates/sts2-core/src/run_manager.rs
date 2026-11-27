@@ -7872,6 +7872,17 @@ impl RunManager {
                 // stays set on `run_state.event_combat` for the resume path.
                 let req = self.run_state.event_combat.clone().expect("set");
                 let combat = build(&mut self.run_state, &req);
+                // C# `RunManager.EnterRoomInternal` marks the room visited
+                // (`State.CurrentRoomCount == 1`) only once `room.Enter`
+                // returns. A resuming event fight (Battleworn Dummy) that is
+                // already won by then has popped back to the EventRoom, so its
+                // Monster-type combat room counts as a visited normal
+                // encounter and the next normal fight pulls the one after
+                // (LS13967 floor 40, LS04159 floor 43; a fight that asks for a
+                // decision first was marked while the room stack was 2).
+                if combat.is_over && combat.player_won && req.resume {
+                    self.run_state.monster_combats_this_act += 1;
+                }
                 return self.enter_built_combat(combat);
             }
             // No builder wired (raw-core tests): fall through to the legacy
@@ -16635,6 +16646,26 @@ mod tests {
             "resume granted the reward"
         );
         assert!(rm.run_state.event_combat.is_none(), "request cleared");
+    }
+
+    /// A resuming event fight already won when C# `room.Enter` returns has
+    /// popped back to the EventRoom, so `MarkRoomVisited` (room count 1)
+    /// counts its Monster-type combat room: the next normal fight pulls the
+    /// one after (lockstep seeds LS13967 floor 40 and LS04159 floor 43).
+    #[test]
+    fn an_event_fight_won_at_entry_counts_as_a_visited_normal_encounter() {
+        let mut rm =
+            RunManager::new(0, CharacterId::Ironclad).with_content_callbacks(ContentCallbacks {
+                build_event_combat: Some(build_combat_won_at_entry),
+                ..bridge_callbacks(resolve_stages_resuming_dummy)
+            });
+        rm.run_state.enter_event_room(EventId::BattlewornDummy);
+        rm.set_phase(Phase::Event);
+        let before = rm.run_state.monster_combats_this_act;
+
+        let _ = rm.take_action(RunAction::EventChoice { idx: 0 });
+
+        assert_eq!(rm.run_state.monster_combats_this_act, before + 1);
     }
 
     #[test]
