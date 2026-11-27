@@ -616,6 +616,7 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
   - *Effects owed before a select.* C# `AfterAttack` listeners (Vigor, Gigantification, Aim, Quietus, Skittish, Bone Flute; Suck and Painful Stabs are monster attacks; Flatten is Osty's): Vigor and Gigantification were already spent in `request_card_choice` for every card on the Play pile and Aim/Quietus at each arrow attack's end, but Skittish's block only at three park points. `request_card_choice` now grants it too (a no-op inside an open hit).
   - *Id-keyed caches.* Every adapter global (`src/obs/*.rs`, `src/*.rs`): the only cache keyed by a reusable power id was Toric Toughness's, fixed above; the others key by floor. In the engine only `FoolState::aim_spent` holds a power id, and it checks the instance is still live.
   - *Room-stack counters.* C# reads `CurrentRoomCount` / `BaseRoom` in `RunManager` (visit marking, fixed above), Winged Boots, Maw Bank, Planisphere and Dowsing; the engine's event fights do not go through the map-move room-entry dispatch, so Maw Bank and Planisphere do not fire again there.
+  - Post-audit check: the 14-set baseline held 0.0–0.3% (`fp`) and fresh seeds LS14596–LS14739 (144 seeds) 0.1–0.2%, with no state divergence.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
 ## Reproduce
