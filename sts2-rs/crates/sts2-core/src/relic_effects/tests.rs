@@ -9463,6 +9463,41 @@ fn meat_on_the_bone_reads_hp_before_burning_blood_heals() {
     assert_eq!(hp, Some(51));
 }
 
+/// C# `CombatManager.EndCombatInternal` runs `Hook.AfterCombatEnd` before
+/// `Hook.AfterCombatVictory`, so on a Toy Box's 3rd combat its melt
+/// (`ToyBox.AfterCombatEnd`) takes a wax Meat on the Bone out before the
+/// heal; on the other combats the wax Meat still heals (LS12478 step 590:
+/// C# 47/96, Rust 59).
+#[test]
+fn a_toy_box_melt_comes_before_the_victory_heal() {
+    ensure_installed();
+    for (combats_seen, expect_hp) in [(2, 47), (1, 59)] {
+        let mut state = fresh_state_with_player(96, 47);
+        give_player_relic(&mut state, RelicKind::ToyBox);
+        give_player_relic(&mut state, RelicKind::MeatOnTheBone);
+        for r in &mut *state.relics {
+            if r.kind == RelicKind::ToyBox {
+                r.counter = combats_seen;
+            } else {
+                r.is_wax = true;
+            }
+        }
+        melt_toy_box_wax_before_victory(&mut state);
+        let _ = dispatch_after_combat_victory(&mut state);
+        let uid = state.player.creature_uid.expect("player creature");
+        let hp = state
+            .creatures
+            .iter()
+            .find(|c| c.id == uid.0)
+            .map(|c| c.current_hp);
+        assert_eq!(
+            hp,
+            Some(expect_hp),
+            "Toy Box had seen {combats_seen} combats"
+        );
+    }
+}
+
 relic_listener_resolves!(
     zdch1_meat_on_the_bone_resolves_after_victory,
     MeatOnTheBone,
