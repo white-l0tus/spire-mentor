@@ -198,9 +198,11 @@ pub(crate) fn after_room_entered_enemies(state: &mut CombatState, marks: &EnemyP
     }
 }
 
-/// The relics whose combat-start power C# applies in `AfterRoomEntered`
-/// (`Models.Relics/<Name>.cs`, v0.113.0) and which this engine fires on its
-/// `before_combat_start` channel. In a Dread combat `start_combat` fires
+/// The relics whose combat-start effect C# runs in `AfterRoomEntered`
+/// (`Models.Relics/<Name>.cs`, v0.113.0; Ghost Seed's Ethereal and Stone
+/// Cracker's upgrades too) and which this engine fires on its
+/// `before_combat_start` channel. `start_combat` fires them ahead of the rest
+/// of the channel. In a Dread combat `start_combat` fires
 /// these before the dominion and the rest of the channel after it, the C#
 /// order of the powers on a creature. (Ringing Triangle is the fourteenth;
 /// `start_combat` fires it by itself, first.)
@@ -211,6 +213,7 @@ pub(crate) fn is_room_entry_relic(id: crate::RelicId) -> bool {
         id,
         R::BronzeScales
             | R::DataDisk
+            | R::GhostSeed
             | R::EmberTea
             | R::Girya
             | R::Gorget
@@ -219,6 +222,7 @@ pub(crate) fn is_room_entry_relic(id: crate::RelicId) -> bool {
             | R::RedSkull
             | R::SlingOfCourage
             | R::SongBow
+            | R::StoneCracker
             | R::Storyteller
             | R::SwordOfJade
             | R::Vajra

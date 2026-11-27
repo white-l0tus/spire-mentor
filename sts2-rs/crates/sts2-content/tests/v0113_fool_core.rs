@@ -523,6 +523,25 @@ fn song_bow_aim_lands_before_a_later_ringing_triangle() {
     assert_eq!(kinds, vec![PowerKind::Aim, PowerKind::RetainHand]);
 }
 
+/// `Vajra.AfterRoomEntered` runs before `SneckoEye.BeforeCombatStart` whatever
+/// the relic order: a Vajra obtained after the eye still lists its Strength
+/// first.
+#[test]
+fn room_entry_strength_lands_before_a_combat_start_confused() {
+    let (mut state, _) = fresh();
+    state.phase = CombatPhase::Setup;
+    add_relic(&mut state, sts2_core::RelicKind::SneckoEye);
+    add_relic(&mut state, sts2_core::RelicKind::Vajra);
+    let _ = sts2_core::combat_loop::start_combat(&mut state);
+    let kinds: Vec<PowerKind> = state
+        .player_power_uids()
+        .into_iter()
+        .filter_map(|u| state.powers.get_by_id(u.0).map(|p| p.kind))
+        .filter(|k| matches!(k, PowerKind::Strength | PowerKind::Confused))
+        .collect();
+    assert_eq!(kinds, vec![PowerKind::Strength, PowerKind::Confused]);
+}
+
 /// `ExerciseMat.AfterSideTurnStart`: Stretch 6 on turn 1 only.
 #[test]
 fn exercise_mat_stretches_on_turn_one_only() {

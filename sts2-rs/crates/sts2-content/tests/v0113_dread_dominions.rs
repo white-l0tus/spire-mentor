@@ -904,14 +904,15 @@ fn player_dominion_powers_sit_between_room_entry_and_combat_start_relics() {
             (PowerKind::Confused, 1)
         ]
     );
-    // Without a dominion the channel is one equip-order walk, as before.
+    // Without a dominion the room-entry relics still come first: the
+    // `AfterRoomEntered` walk precedes `BeforeCombatStart` in every combat.
     let mut state = dread(None, &SLEEPER);
     give_relic(&mut state, sts2_core::RelicKind::SneckoEye);
     give_relic(&mut state, sts2_core::RelicKind::Vajra);
     assert_eq!(enter(&mut state), StepResult::Advanced);
     assert_eq!(
         player_powers(&state),
-        [(PowerKind::Confused, 1), (PowerKind::Strength, 1)]
+        [(PowerKind::Strength, 1), (PowerKind::Confused, 1)]
     );
 }
 

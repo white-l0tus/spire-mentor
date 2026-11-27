@@ -591,10 +591,18 @@ pub fn start_combat(state: &mut CombatState) -> StepResult {
         let _ = crate::relic_effects::dispatch_before_combat_start_where(state, early);
     }
     ringing_triangle_after_room_entered_v0113(state);
+    // The rest of the `AfterRoomEntered` walk, ahead of every
+    // `BeforeCombatStart` listener: a Vajra obtained after a Snecko Eye still
+    // gives its Strength before the eye's Confused (`SneckoEye.cs`
+    // `BeforeCombatStart`). Philosopher's Stone joins only in a Dread combat,
+    // as before.
+    let room_entry_rest = |id: crate::RelicId| {
+        crate::dread::is_room_entry_relic(id)
+            && (dread || id != crate::RelicId::PhilosophersStone)
+            && !early(id)
+    };
+    let _ = crate::relic_effects::dispatch_before_combat_start_where(state, room_entry_rest);
     if let Some(marks) = dread_marks {
-        let _ = crate::relic_effects::dispatch_before_combat_start_where(state, |id| {
-            crate::dread::is_room_entry_relic(id) && !early(id)
-        });
         crate::dread::after_room_entered_enemies(state, &marks);
         crate::dread::after_room_entered_player(state);
     }
@@ -622,7 +630,7 @@ pub fn start_combat(state: &mut CombatState) -> StepResult {
     // listener bodies registered by `sts2-content`'s P7 pool beads.
     // Both must fire so future retrofits (bead `sts2-rs-01o`) light up.
     let _ = crate::relic_effects::dispatch_before_combat_start_where(state, |id| {
-        !early(id) && (!dread || !crate::dread::is_room_entry_relic(id))
+        !early(id) && !room_entry_rest(id)
     });
     // Co-op: every teammate's own combat start, seated — their deck shuffle,
     // fresh log and orb slots, then their relics' `BeforeCombatStart`.
