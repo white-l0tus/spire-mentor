@@ -10,6 +10,8 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Skip", "跳过"),
     ("confirm", "确认"),
     ("select none", "不选"),
+    ("Choose {cards}", "选择{cards}"),
+    ("nothing", "无"),
     ("take none", "不拿"),
     ("none", "不选"),
     ("continue", "继续"),

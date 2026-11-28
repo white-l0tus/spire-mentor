@@ -18,7 +18,10 @@
 //!   it is still certain, the next one is not;
 //! * a step that opens a choice, wins or loses the fight ends the plan after
 //!   itself; a move the walk cannot map (a choice, an orb verb, an index the
-//!   map does not cover, an engine refusal) ends it before itself;
+//!   map does not cover, an engine refusal) ends it before itself. A brain
+//!   that can pick on the choice itself may instead add a `choose` step
+//!   ([`PlanWalk::choice_step`]) and go on past it
+//!   ([`PlanWalk::advance_choice`]);
 //! * `end_turn` is the last step when the line reaches it;
 //! * the enemy roster must keep its length (`target_index` addresses it).
 //!
@@ -106,6 +109,20 @@ pub fn step_label(state: &Value, step: &Value) -> String {
     let action = py::get(step, "action");
     let mut label = match action.as_str() {
         Some("end_turn") => return tr("End turn").into(),
+        // An in-fight choice the line makes (a hand or pile select): the
+        // cards it picks, as the step names them.
+        Some("choose") => {
+            let names: Vec<String> = py::list(step, "cards")
+                .iter()
+                .map(|c| name_or(c, &["label", "id"], || "?".into()))
+                .collect();
+            let cards = if names.is_empty() {
+                tr("nothing").to_string()
+            } else {
+                names.join(", ")
+            };
+            return trf("Choose {cards}", &[("cards", &cards)]);
+        }
         Some("play") => {
             let hand = py::list(state, "hand");
             let card = index_in(py::get(step, "card_index"), hand.len())
@@ -254,6 +271,79 @@ impl PlanWalk {
         if end || self.steps.len() >= MAX_PLAN_STEPS {
             self.done = true;
         }
+    }
+
+    /// An in-fight choice step: `picks` are the chosen cards, each with its
+    /// ENGINE hand index when it is a hand card (mapped to the mod's hand,
+    /// and named as the hand names it), and its label otherwise. `None`
+    /// when a hand pick has no mod index.
+    #[must_use]
+    pub fn choice_step(&self, picks: &[(Option<usize>, String)]) -> Option<Value> {
+        let mut cards = Vec::with_capacity(picks.len());
+        for (hand, label) in picks {
+            let mut c = Map::new();
+            let mut label = label.clone();
+            if let Some(ei) = hand {
+                let card = (*self.hand_map.get(*ei)?)?;
+                c.insert("card_index".into(), card.into());
+                // The card as the player's hand names it.
+                let held = usize::try_from(card)
+                    .ok()
+                    .and_then(|i| py::list(&self.state, "hand").get(i));
+                if let Some(held) = held {
+                    label = name_or(held, &["name", "id"], || label.clone());
+                }
+            }
+            c.insert("label".into(), label.into());
+            cards.push(Value::Object(c));
+        }
+        let mut step = Map::new();
+        step.insert("action".into(), "choose".into());
+        step.insert("cards".into(), Value::Array(cards));
+        Some(Value::Object(step))
+    }
+
+    /// Account for an in-fight choice resolving, `before` (the fight on the
+    /// open choice) -> `after`; `picked_hand`: the engine hand indices it
+    /// picked from the hand. The walk goes on when the hand is the same
+    /// cards in the same order (a picked card may have changed in place:
+    /// upgraded, made free), or the same minus the picked hand cards (a
+    /// discard, an exhaust); a fight that ended, a roster that changed or a
+    /// hand that changed otherwise ends it.
+    pub fn advance_choice(&mut self, before: &Value, after: &Value, picked_hand: &[usize]) {
+        if roster_len(after) != roster_len(before) {
+            self.done = true;
+            return;
+        }
+        let was = hand_key(before);
+        let now = hand_key(after);
+        let in_place = was.len() == now.len()
+            && was.iter().zip(&now).enumerate().all(|(i, (x, y))| {
+                if picked_hand.contains(&i) {
+                    py::eq(&x[0], &y[0])
+                } else {
+                    x.iter().zip(y).all(|(l, r)| py::eq(l, r))
+                }
+            });
+        if in_place {
+            return;
+        }
+        let mut gone: Vec<usize> = picked_hand.to_vec();
+        gone.sort_unstable();
+        gone.dedup();
+        let kept: Vec<[Value; 4]> = was
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !gone.contains(i))
+            .map(|(_, k)| k.clone())
+            .collect();
+        if gone.iter().all(|&i| i < self.hand_map.len()) && same_hand(&now, &kept) {
+            for &i in gone.iter().rev() {
+                self.hand_map.remove(i);
+            }
+            return;
+        }
+        self.done = true;
     }
 
     /// Account for `action` having moved the fight `before` -> `after`
@@ -485,6 +575,54 @@ mod tests {
             None,
         );
         assert!(spawned.done);
+    }
+
+    #[test]
+    fn a_choice_names_its_cards_and_keeps_the_walk_when_the_hand_holds() {
+        let wire =
+            json!({"deck": {"hand": [{"stable_idx": 0}, {"stable_idx": 1}, {"stable_idx": 2}]}});
+        let mut walk = PlanWalk::new(&wire, &board());
+        let step = walk
+            .choice_step(&[(Some(1), String::new()), (None, "Coda".into())])
+            .expect("a mapped hand card");
+        assert_eq!(
+            step,
+            json!({"action": "choose", "cards": [
+                {"label": "DEFEND", "card_index": 1}, {"label": "Coda"}]})
+        );
+        assert_eq!(step_label(&board(), &step), "Choose DEFEND, Coda");
+        assert_eq!(
+            step_label(&board(), &json!({"action": "choose", "cards": []})),
+            "Choose nothing"
+        );
+        let hand = |h: Value| json!({"hand": h, "enemies": [{}]});
+        let before = hand(json!([{"id": "A"}, {"id": "B", "base_damage": 6}, {"id": "C"}]));
+        // Made free / upgraded in place: the walk goes on, the map unchanged.
+        walk.advance_choice(
+            &before,
+            &hand(json!([{"id": "A"}, {"id": "B", "base_damage": 9}, {"id": "C"}])),
+            &[1],
+        );
+        assert!(!walk.done);
+        assert_eq!(
+            walk.to_step(&json!({"action": "play", "card_index": 2})),
+            Some(json!({"action": "play", "card_index": 2}))
+        );
+        // Discarded: the rest of the hand shifts down.
+        walk.advance_choice(&before, &hand(json!([{"id": "A"}, {"id": "C"}])), &[1]);
+        assert!(!walk.done);
+        assert_eq!(
+            walk.to_step(&json!({"action": "play", "card_index": 1})),
+            Some(json!({"action": "play", "card_index": 2}))
+        );
+        // A card drawn by the choice: uncertain from here.
+        let mut drew = PlanWalk::new(&wire, &board());
+        drew.advance_choice(
+            &before,
+            &hand(json!([{"id": "A"}, {"id": "B", "base_damage": 6}, {"id": "C"}, {"id": "D"}])),
+            &[],
+        );
+        assert!(drew.done);
     }
 
     #[test]
