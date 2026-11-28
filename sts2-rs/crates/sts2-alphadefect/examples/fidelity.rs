@@ -28,7 +28,15 @@
 //! the reference's mass on candidates the brain lacks, and the value
 //! head's difference.
 //!
-//! Diagnostics: `FID_TOP=N` diff keys per surface, `FID_KEY=<prefix>`
+//! `--fight board` sends the fight as the LIVE path gets it: the mod's
+//! `combat_action` board (only the fields `SimCombatHandler` sends, built
+//! from the engine wire), through the board import, and with `--mirror` the
+//! advisor's fight mirror carried across each fight and following the
+//! reference's moves as the mod reports them (`human_action`). The frame
+//! diff then lists every model input the live path gets wrong.
+//!
+//! Diagnostics: `FID_TOP=N` diff keys per surface, `FID_BOARD_DUMP=1` each
+//! board and its engine wire's player, `FID_KEY=<prefix>`
 //! prints the frames whose diff starts so, `FID_KINDS=1` every decision's
 //! kind and candidates, `FID_VALUES=1` the reference's value head,
 //! `--dump F` (`FID_DUMP_N` per surface) the requests as the mod sends them.
@@ -70,6 +78,9 @@ struct Args {
     block: bool,
     /// Check the turn plans' choice steps against the reference's picks.
     plans: bool,
+    /// `--fight board`: carry the advisor's fight mirror across each fight,
+    /// following the reference's moves as the mod reports them.
+    mirror: bool,
 }
 
 fn parse_args() -> Args {
@@ -88,6 +99,7 @@ fn parse_args() -> Args {
         dump: None,
         block: false,
         plans: false,
+        mirror: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -109,6 +121,11 @@ fn parse_args() -> Args {
             }
             "--plans" => {
                 a.plans = true;
+                i += 1;
+                continue;
+            }
+            "--mirror" => {
+                a.mirror = true;
                 i += 1;
                 continue;
             }
@@ -515,6 +532,211 @@ fn card_select_message(rm: &RunManager, actions: &[RunAction], msg: &mut Value) 
     Some(())
 }
 
+/// A wire card as the mod's board serializes it (`SimStateExtractor.
+/// SerializeCard`): only the fields the mod sends.
+fn board_card(c: &Value, pile: &str) -> Value {
+    let id = c["id"].clone();
+    let cost = c
+        .get("cost_override")
+        .cloned()
+        .unwrap_or_else(|| c["base_cost"].clone());
+    let mut o = json!({
+        "id": id, "name": id, "pile": pile,
+        "upgrade_level": i64::from(c["upgraded"].as_bool().unwrap_or(false))
+            + c.get("extra_upgrades").and_then(Value::as_i64).unwrap_or(0),
+        "base_cost": c["base_cost"], "cost": cost, "effective_cost": cost,
+        "stats": {"damage": c["base_damage"], "block": c["base_block"]},
+    });
+    for k in [
+        "persistent_cost",
+        "played_cost",
+        "stable_cost",
+        "star_cost",
+        "persistent_star_cost",
+        "base_replay_count",
+        "affliction",
+        "affliction_stacks",
+    ] {
+        if let Some(v) = c.get(k).filter(|v| !v.is_null()) {
+            o[k] = v.clone();
+        }
+    }
+    if let Some(e) = c
+        .get("enchantments")
+        .and_then(Value::as_array)
+        .and_then(|e| e.first())
+    {
+        o["enchantment"] = e
+            .get(0)
+            .or_else(|| e.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        o["enchantment_amount"] = e
+            .get(1)
+            .or_else(|| e.get("amount"))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    if let Some(r) = c
+        .get("combat_vars")
+        .and_then(|v| v.get("return_if_played_round"))
+    {
+        o["combat_vars"] = json!({"return_if_played_round": r});
+    }
+    for k in ["retain", "ethereal", "innate"] {
+        if c.get(k).and_then(Value::as_bool) == Some(true) {
+            o[k] = json!(true);
+        }
+    }
+    o
+}
+
+/// A wire power as the board's (`SerializePower`): `NAME_POWER`, amount,
+/// what the game displays.
+fn board_power(p: &Value) -> Value {
+    let name = p["name"].as_str().unwrap_or("");
+    json!({"id": format!("{name}_POWER"), "name": name, "amount": p["amount"],
+           "display_amount": p.get("display_amount").cloned().unwrap_or(p["amount"].clone())})
+}
+
+/// The mod's `combat_action` board for the reference's fight, from the
+/// engine wire: what `SimCombatHandler.BuildCombatState` sends (piles,
+/// enemies with their move machine's `ai`, the player and the belt), and
+/// nothing the engine keeps that the game does not show (arrows, melodies,
+/// RNG cursors inside the fight, power counters, the draw order).
+fn mod_board(rm: &RunManager, msg: &Value) -> Option<Value> {
+    let c = rm.combat.as_ref()?;
+    let w = sts2_wire::emit::combat_state_to_value(c).ok()?;
+    let mut b = msg.clone();
+    b["type"] = json!("combat_action");
+    let deck = &w["deck"];
+    let pile = |k: &str, name: &str| -> Vec<Value> {
+        deck[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| board_card(x, name))
+            .collect()
+    };
+    b["hand"] = Value::Array(pile("hand", "Hand"));
+    for (k, name) in [
+        ("draw_pile", "Draw"),
+        ("discard_pile", "Discard"),
+        ("exhaust_pile", "Exhaust"),
+    ] {
+        let cards = pile(k, name);
+        b[k] = json!({"type": name, "count": cards.len(), "cards": cards});
+    }
+    b["play_pile"] = json!({"type": "Play", "count": 0, "cards": []});
+    let enemies: Vec<Value> = w["encounter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let id = entry_of(e["kind"].as_str().unwrap_or(""));
+            let intents: Vec<Value> = e["intents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    json!({"intent_type": i["kind"],
+                           "damage": i.get("effective_amount").cloned().unwrap_or(i["amount"].clone()),
+                           "hits": i.get("times").cloned().unwrap_or(json!(1))})
+                })
+                .collect();
+            let mut o = json!({
+                "id": id, "name": id, "hp": e["hp"], "max_hp": e["max_hp"], "block": e["block"],
+                "is_alive": !e["is_dead"].as_bool().unwrap_or(false),
+                "powers": e["powers"].as_array().into_iter().flatten().map(board_power).collect::<Vec<_>>(),
+                "next_move_id": e["move_state"], "intents": intents,
+            });
+            if let Some(ai) = e.get("ai").filter(|a| a.is_object()) {
+                let mut a = json!({"log": ai["log"]});
+                for k in ["performed_first_move", "performed", "forced_next"] {
+                    if let Some(v) = ai.get(k).filter(|v| !v.is_null()) {
+                        a[k] = v.clone();
+                    }
+                }
+                o["ai"] = a;
+            }
+            o
+        })
+        .collect();
+    b["enemies"] = Value::Array(enemies);
+    let p = &w["player"];
+    let mut player = json!({
+        "hp": p["hp"], "max_hp": p["max_hp"], "block": p["block"], "energy": p["energy"],
+        "max_energy": p["max_energy"],
+        "powers": p["powers"].as_array().into_iter().flatten().map(board_power).collect::<Vec<_>>(),
+    });
+    for k in [
+        "cards_played_this_turn",
+        "cards_drawn_this_combat",
+        "cards_exhausted_this_combat",
+        "unblocked_hits_this_combat",
+        "hp_lost_this_turn",
+        "bound_card_played_this_turn",
+    ] {
+        if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
+            player[k] = v.clone();
+        }
+    }
+    b["player"] = player;
+    b["potions"] = b["run_state"]["potions"].clone();
+    // The live relics' counters (the run's are synced when the fight ends).
+    if let Some(relics) = b["run_state"]["relics"].as_array_mut() {
+        for (r, live) in relics
+            .iter_mut()
+            .zip(p["relics"].as_array().into_iter().flatten())
+        {
+            let id = r["id"].as_str().unwrap_or("").to_string();
+            match live["counter"]
+                .as_i64()
+                .and_then(|c| sts2_e2e::snapshot::display_counter(&id, c))
+            {
+                Some(shown) => r["counter"] = json!(shown),
+                None => {
+                    if let Some(o) = r.as_object_mut() {
+                        o.remove("counter");
+                    }
+                }
+            }
+        }
+    }
+    b["orbs"] = json!([]);
+    b["orb_capacity"] = json!(0);
+    b["round"] = w["round"].clone();
+    Some(b)
+}
+
+/// The `human_action` the mod reports for the reference's move (the
+/// mirror follows it): a play names its card, a drink its potion.
+fn world_action(rm: &RunManager, a: Option<&RunAction>) -> Option<Value> {
+    let c = rm.combat.as_ref()?;
+    match *a? {
+        RunAction::PlayCard { hand_idx, target } => {
+            let card = c
+                .player
+                .hand
+                .get(hand_idx)
+                .and_then(|&u| sts2_core::card_by_uid(&c.cards, u))?;
+            Some(json!({"decision_type": "combat_action", "action": "play",
+                        "card": {"id": card.card_id.to_python_name(), "upgraded": card.upgraded},
+                        "target_index": target}))
+        }
+        RunAction::DrinkPotion {
+            potion_slot,
+            target,
+        } => {
+            let k = c.player.potions.get(potion_slot)?;
+            Some(json!({"decision_type": "combat_action", "action": "potion",
+                        "potion": {"id": k.python_name()}, "target_index": target}))
+        }
+        RunAction::EndTurn => Some(json!({"decision_type": "combat_action", "action": "end_turn"})),
+        _ => None,
+    }
+}
+
 /// An in-fight select the mod sends (`card_select` with its embedded
 /// board), on the first pick of the reference's choice: `(bucket, message)`
 /// by choice kind. The cards carry no names: the brain matches them to
@@ -821,6 +1043,8 @@ fn main() {
         .map(|p| std::fs::File::create(p).expect("dump file"));
     let mut request_id = 0;
     let mut interned: BTreeMap<String, &'static str> = BTreeMap::new();
+    let cfg = sts2_advisor::search::RecommendConfig::default();
+    let mut mirror = sts2_advisor::advisor_mirror::AdvisorMirror::new(true, false);
     let mut plan_tally = PlanTally::default();
     for s in args.start..args.start + args.count {
         let seed = format!("{}{s:05}", args.prefix);
@@ -921,6 +1145,16 @@ fn main() {
                         .collect();
                     msg["run_state"]["potions"] = Value::Array(belt);
                     msg["run_state"]["potion_slot_count"] = json!(slots);
+                }
+                // The board's enemies, as far as the block's arrows index them.
+                if let Some(c) = rm.combat.as_ref() {
+                    let enemies: Vec<Value> = c
+                        .enemy_uids
+                        .iter()
+                        .filter_map(|u| c.creatures.iter().find(|x| x.id == u.0))
+                        .map(|x| json!({"hp": x.current_hp, "max_hp": x.max_hp}))
+                        .collect();
+                    msg["enemies"] = Value::Array(enemies);
                 }
                 // The board's pets (`SimStateExtractor.SerializePets`).
                 if let Some(c) = rm.combat.as_ref() {
@@ -1116,61 +1350,86 @@ fn main() {
                 brain.clear_last();
                 let t0 = std::time::Instant::now();
                 let mut log = Vec::new();
-                let got: Result<Option<(Pick, Read)>, String> = if surface == "combat_action" {
-                    let c = rm.combat.as_ref().expect("fight").clone();
-                    let fight = if args.fight == "wire" {
-                        sts2_wire::emit::combat_state_to_value(&c)
-                            .map_err(|e| e.to_string())
-                            .and_then(|w| {
-                                sts2_advisor::combat_mirror::build_state(&w)
-                                    .map(|m| m.state)
-                                    .map_err(|e| e.to_string())
-                            })
-                    } else {
-                        Ok(c)
-                    };
-                    let read = fight.and_then(|fight| {
+                let got: Result<Option<(Pick, Read)>, String> =
+                    if surface == "combat_action" && args.fight == "board" {
+                        // The live path: the mod's board, through the board
+                        // import and the advisor's fight mirror.
+                        let board = mod_board(&rm, &msg).ok_or_else(|| "no board".to_string());
+                        if let (Ok(b), Ok(_)) = (&board, std::env::var("FID_BOARD_DUMP")) {
+                            let w = sts2_advisor::board::combat_wire(b, Some("Fool"), 10, 0, 0);
+                            eprintln!("BOARD {b}");
+                            eprintln!("WIRE {:?}", w.map(|(w, warn)| (w["player"].clone(), warn)));
+                        }
+                        board.and_then(|b| {
+                            let ctx = Context {
+                                names: &names,
+                                cfg: Some(&cfg),
+                                mirror: args.mirror.then_some(&mut mirror),
+                                session: None,
+                                sims: None,
+                            };
+                            let r = brain
+                                .advise(&b, "combat_action", ctx, &mut log)
+                                .map(|_| brain.last())
+                                .map_err(|e| e.to_string());
+                            let _ = mirror.take_log();
+                            r
+                        })
+                    } else if surface == "combat_action" {
+                        let c = rm.combat.as_ref().expect("fight").clone();
+                        let fight = if args.fight == "wire" {
+                            sts2_wire::emit::combat_state_to_value(&c)
+                                .map_err(|e| e.to_string())
+                                .and_then(|w| {
+                                    sts2_advisor::combat_mirror::build_state(&w)
+                                        .map(|m| m.state)
+                                        .map_err(|e| e.to_string())
+                                })
+                        } else {
+                            Ok(c)
+                        };
+                        let read = fight.and_then(|fight| {
+                            brain
+                                .read_fight_state(&msg, fight, &mut log)
+                                .map(Some)
+                                .map_err(|e| e.to_string())
+                        });
+                        if read.is_ok() && args.plans {
+                            plan_trace = brain
+                                .last_plan_trace()
+                                .map(|t| (keys[out.argmax()].clone(), t));
+                        }
+                        read
+                    } else if in_fight_select {
+                        // The reference's fight, off its choice: what the select's
+                        // embedded board says, for a turn hook's select.
+                        let mut c = rm.combat.as_ref().expect("fight").clone();
+                        c.pending_choice = None;
+                        let fight = if args.fight == "wire" {
+                            sts2_wire::emit::combat_state_to_value(&c)
+                                .ok()
+                                .and_then(|w| sts2_advisor::combat_mirror::build_state(&w).ok())
+                                .map(|m| m.state)
+                        } else {
+                            Some(c)
+                        };
                         brain
-                            .read_fight_state(&msg, fight, &mut log)
-                            .map(Some)
+                            .advise_fight_select(&msg, fight, &mut log)
+                            .map(|_| brain.last())
                             .map_err(|e| e.to_string())
-                    });
-                    if read.is_ok() && args.plans {
-                        plan_trace = brain
-                            .last_plan_trace()
-                            .map(|t| (keys[out.argmax()].clone(), t));
-                    }
-                    read
-                } else if in_fight_select {
-                    // The reference's fight, off its choice: what the select's
-                    // embedded board says, for a turn hook's select.
-                    let mut c = rm.combat.as_ref().expect("fight").clone();
-                    c.pending_choice = None;
-                    let fight = if args.fight == "wire" {
-                        sts2_wire::emit::combat_state_to_value(&c)
-                            .ok()
-                            .and_then(|w| sts2_advisor::combat_mirror::build_state(&w).ok())
-                            .map(|m| m.state)
                     } else {
-                        Some(c)
+                        let ctx = Context {
+                            names: &names,
+                            cfg: None,
+                            mirror: None,
+                            session: None,
+                            sims: None,
+                        };
+                        brain
+                            .advise(&msg, surface, ctx, &mut log)
+                            .map(|_| brain.last())
+                            .map_err(|e| e.to_string())
                     };
-                    brain
-                        .advise_fight_select(&msg, fight, &mut log)
-                        .map(|_| brain.last())
-                        .map_err(|e| e.to_string())
-                } else {
-                    let ctx = Context {
-                        names: &names,
-                        cfg: None,
-                        mirror: None,
-                        session: None,
-                        sims: None,
-                    };
-                    brain
-                        .advise(&msg, surface, ctx, &mut log)
-                        .map(|_| brain.last())
-                        .map_err(|e| e.to_string())
-                };
                 ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                 g_bk = Globals::save();
                 let t = tallies.entry(bucket.to_string()).or_default();
@@ -1276,6 +1535,12 @@ fn main() {
                     .filter(|k| *k != json!("confirm"))
                 {
                     got.push(k);
+                }
+            }
+            if args.mirror && fight_turn {
+                if let Some(follow) = world_action(&rm, host.actions().get(a)) {
+                    mirror.on_world_action(&follow);
+                    let _ = mirror.take_log();
                 }
             }
             if let Err(e) = host.step(&mut rm, a) {
