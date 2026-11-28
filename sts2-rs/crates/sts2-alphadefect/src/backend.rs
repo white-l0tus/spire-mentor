@@ -1080,11 +1080,21 @@ impl AlphaDefect {
         let mut advice = tag(advice, Some(&read), state, true);
         annotate_combat(&mut advice, &read, &pick.probs);
         let best = get(&advice, "best").clone();
+        let mut timing = json!({"model": py::round(read.ms_model, 1)});
         match combat_plan(model, &t.host, &rm, state, &wire, &pick, &best) {
-            Ok(plan) if !plan.is_empty() => advice["plan"] = Value::Array(plan),
+            Ok((plan, verdict)) if !plan.is_empty() => {
+                if let Some(v) = &verdict {
+                    timing["draw_first"] = json!(py::round(v.ms, 1));
+                    if v.moved_by > 0 {
+                        mark_draw_first(&mut advice, &plan, v);
+                    }
+                    advice["draw_first"] = draw_first_record(&plan, v);
+                }
+                advice["plan"] = Value::Array(plan);
+            }
             _ => {}
         }
-        advice["timing_ms"] = json!({"model": py::round(read.ms_model, 1)});
+        advice["timing_ms"] = timing;
         Ok(advice)
     }
 }
@@ -1153,32 +1163,7 @@ impl AlphaDefect {
         let t = lock(&self.run);
         let snap = t.fight.as_ref()?;
         let st = snap.rm.combat.as_ref()?;
-        let hand: Vec<Value> = st
-            .player
-            .hand
-            .iter()
-            .map(|&u| {
-                json!({"id": sts2_core::card_by_uid(&st.cards, u)
-                    .map_or("?", |c| c.card_id.to_python_name())})
-            })
-            .collect();
-        let wire = json!({"deck": {"hand": (0..hand.len()).map(|i| json!({"stable_idx": i})).collect::<Vec<_>>()}});
-        let potions: Vec<Value> = st
-            .player
-            .potions
-            .iter()
-            .enumerate()
-            .map(|(j, k)| {
-                let slot = st
-                    .player
-                    .potion_slot_indices
-                    .get(j)
-                    .map_or(j, |&s| usize::from(s));
-                json!({"slot": slot, "id": k.python_name()})
-            })
-            .collect();
-        let enemies: Vec<Value> = st.enemy_uids.iter().map(|_| json!({})).collect();
-        let state = json!({"hand": hand, "potions": potions, "enemies": enemies});
+        let (wire, state) = engine_board(st);
         let first = snap.host.actions().get(pick.best).copied()?;
         let best = sts2_advisor::turn_plan::PlanWalk::new(&wire, &state)
             .to_step(&combat_form(&sts2_wire::emit::run_action_to_value(&first)))?;
@@ -1224,6 +1209,72 @@ impl AlphaDefect {
         t.last_screen = Some("combat_action".into());
         out
     }
+}
+
+/// A fight's board named by its engine state, for a plan walk with no mod
+/// board behind it: the wire's hand map is the identity over the hand in
+/// engine order, the board's belt the held potions. `(wire, state)`.
+#[must_use]
+pub fn engine_board(st: &sts2_core::CombatState) -> (Value, Value) {
+    let hand: Vec<Value> = st
+        .player
+        .hand
+        .iter()
+        .map(|&u| {
+            json!({"id": sts2_core::card_by_uid(&st.cards, u)
+                .map_or("?", |c| c.card_id.to_python_name())})
+        })
+        .collect();
+    let wire = json!({"deck": {"hand": (0..hand.len()).map(|i| json!({"stable_idx": i})).collect::<Vec<_>>()}});
+    let potions: Vec<Value> = st
+        .player
+        .potions
+        .iter()
+        .enumerate()
+        .map(|(j, k)| {
+            let slot = st
+                .player
+                .potion_slot_indices
+                .get(j)
+                .map_or(j, |&s| usize::from(s));
+            json!({"slot": slot, "id": k.python_name()})
+        })
+        .collect();
+    let enemies: Vec<Value> = st.enemy_uids.iter().map(|_| json!({})).collect();
+    let state = json!({"hand": hand, "potions": potions, "enemies": enemies});
+    (wire, state)
+}
+
+/// The draw-first rule on the host's own run (`examples/run_eval`'s
+/// `--draw-first`): the model's greedy plan from candidate `first` at
+/// `rm`, and the check on it. `Some((pick, verdict))` when the plan has a
+/// draw card to move; `pick` is the host candidate of the draw card when
+/// it reached the front.
+#[must_use]
+pub fn draw_first_pick(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    first: usize,
+) -> Option<(Option<usize>, crate::draw_first::Verdict)> {
+    use crate::draw_first::Taken;
+    let st = rm.combat.as_ref()?;
+    let (wire, state) = engine_board(st);
+    let a = host.actions().get(first).copied()?;
+    let best = sts2_advisor::turn_plan::PlanWalk::new(&wire, &state)
+        .to_step(&combat_form(&sts2_wire::emit::run_action_to_value(&a)))?;
+    let out = plan_rollout(model, host, rm, &state, &wire, first, &best).ok()?;
+    let v = crate::draw_first::check(st, &out.line)?;
+    if v.moved_by < v.draw {
+        return Some((None, v));
+    }
+    let want = out.line.units[v.draw].actions[0];
+    let pick = host
+        .actions()
+        .iter()
+        .position(|&a| taken_of(rm, a) == Some(want))
+        .filter(|_| !matches!(want, Taken::Pick(_)));
+    Some((pick, v))
 }
 
 /// Pael's Legion's pet, from the board's `pets` (`PAELS_LEGION`): the fight
@@ -1412,6 +1463,7 @@ fn greedy_choice(
     model: &Model,
     h: &mut Host,
     sim: &mut RunManager,
+    taken: &mut Vec<crate::draw_first::Taken>,
 ) -> Result<Option<Vec<usize>>, String> {
     let mut picked = Vec::new();
     for _ in 0..MAX_CHOICE_PICKS {
@@ -1426,6 +1478,19 @@ fn greedy_choice(
         let RunAction::CombatResolveChoice { option } = a else {
             return Ok(None);
         };
+        let uid = option.and_then(|o| {
+            sim.combat
+                .as_ref()?
+                .pending_choice
+                .as_ref()?
+                .options
+                .get(o)?
+                .card_uid
+        });
+        if option.is_some() && uid.is_none() {
+            return Ok(None);
+        }
+        taken.push(crate::draw_first::Taken::Pick(uid));
         h.step(sim, i)?;
         if let Some(o) = option {
             picked.push(o);
@@ -1456,7 +1521,9 @@ fn board_view(st: &sts2_core::CombatState) -> Value {
 const MAX_CHOICE_PICKS: usize = 12;
 
 /// The model's greedy rollout through this turn, mapped onto the hand
-/// (`instinct_combat::combat_plan`'s walk, on the AlphaDefect host).
+/// (`instinct_combat::combat_plan`'s walk, on the AlphaDefect host), and
+/// the draw-first check on it ([`crate::draw_first`]): when it proves the
+/// plan's draw card can go earlier, the plan shows it there.
 fn combat_plan(
     model: &Model,
     host: &Host,
@@ -1465,8 +1532,80 @@ fn combat_plan(
     wire: &Value,
     pick: &Pick,
     best: &Value,
-) -> Result<Vec<Value>, String> {
-    Ok(plan_line(model, host, rm, state, wire, pick.best, best)?.0)
+) -> Result<(Vec<Value>, Option<crate::draw_first::Verdict>), String> {
+    let out = plan_rollout(model, host, rm, state, wire, pick.best, best)?;
+    let verdict = rm
+        .combat
+        .as_ref()
+        .and_then(|st| crate::draw_first::check(st, &out.line));
+    let steps = match &verdict {
+        Some(v) if v.moved_by > 0 => crate::draw_first::reorder(&out.steps, &out.line, v),
+        _ => out.steps,
+    };
+    Ok((steps, verdict))
+}
+
+/// The draw-first check's record on the advice (`advice.draw_first`): the
+/// draw card, how far it moved, and why it stopped there.
+fn draw_first_record(plan: &[Value], v: &crate::draw_first::Verdict) -> Value {
+    let card = plan
+        .iter()
+        .filter(|s| get(s, "action").as_str() != Some("choose"))
+        .nth(v.draw - v.moved_by)
+        .map_or(Value::Null, |s| get(s, "label").clone());
+    json!({
+        "card": card,
+        "moved_by": v.moved_by,
+        "stop": v.stop,
+        "outcomes": v.outcomes,
+        "ms": py::round(v.ms, 1),
+    })
+}
+
+/// The plan's draw card moved `v.moved_by` slots earlier: `advice.reordered`,
+/// the note, and when it reached the front, `best` (the option it is gets
+/// the crown; every option keeps the model's probability).
+fn mark_draw_first(advice: &mut Value, plan: &[Value], v: &crate::draw_first::Verdict) {
+    use sts2_advisor::turn_plan::same_move;
+    let Some(first) = plan.first() else {
+        return;
+    };
+    let card = draw_first_record(plan, v)["card"].clone();
+    if v.moved_by == v.draw {
+        let Some(options) = advice.get_mut("options").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let Some(at) = options.iter().position(|o| same_move(first, o)) else {
+            return;
+        };
+        for (i, o) in options.iter_mut().enumerate() {
+            o["is_best"] = json!(i == at);
+        }
+        let mut b = serde_json::Map::new();
+        for k in ["action", "card_index", "target_index", "ally_index", "slot"] {
+            if let Some(x) = first.get(k).filter(|x| !x.is_null()) {
+                b.insert(k.into(), x.clone());
+            }
+        }
+        b.insert("label".into(), get(first, "label").clone());
+        advice["best"] = Value::Object(b);
+    }
+    advice["reordered"] = json!({"card": card, "moved_by": v.moved_by});
+    if let Some(note) = advice.get("note").and_then(Value::as_str) {
+        advice["note"] = json!(format!(
+            "{note} · {}",
+            tr("draw first (order proven not to matter)")
+        ));
+    }
+}
+
+/// A plan rollout: its steps, their engine trace, and the line as engine
+/// moves ([`crate::draw_first::Line`], one unit per play or potion and
+/// the choice it opened; empty when the steps fell back to `best` alone).
+pub struct PlanOut {
+    pub steps: Vec<Value>,
+    pub trace: Vec<Value>,
+    pub line: crate::draw_first::Line,
 }
 
 /// [`combat_plan`], and per step what it does in the engine (the fidelity
@@ -1492,125 +1631,235 @@ pub fn plan_line(
     first: usize,
     best: &Value,
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
+    plan_rollout(model, host, rm, state, wire, first, best).map(|o| (o.steps, o.trace))
+}
+
+/// What host candidate `a` does, named by its card or belt slot, at `rm`.
+fn taken_of(rm: &RunManager, a: RunAction) -> Option<crate::draw_first::Taken> {
+    use crate::draw_first::Taken;
+    let st = rm.combat.as_ref()?;
+    let t8 = |t: Option<u32>| t.map(u8::try_from).transpose().ok();
+    match a {
+        RunAction::PlayCard { hand_idx, target } => {
+            let uid = *st.player.hand.get(hand_idx)?;
+            // The run loop aims an untargeted single-enemy card at the
+            // first living enemy (`do_combat_play_card`).
+            let target = match target {
+                Some(t) => Some(u8::try_from(t).ok()?),
+                None => {
+                    let card = sts2_core::card_by_uid(&st.cards, uid)?;
+                    if card.target_type == sts2_core::cards::TargetType::Enemy {
+                        let i = st.enemy_uids.iter().position(|u| {
+                            st.creatures
+                                .iter()
+                                .find(|c| c.id == u.0)
+                                .is_some_and(|c| c.current_hp > 0)
+                        })?;
+                        Some(u8::try_from(i).ok()?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            Some(Taken::Play { uid, target })
+        }
+        RunAction::DrinkPotion {
+            potion_slot,
+            target,
+        } => {
+            let belt = st
+                .player
+                .potion_slot_indices
+                .get(potion_slot)
+                .copied()
+                .filter(|_| st.player.potion_slot_indices.len() == st.player.potions.len())
+                .or_else(|| u8::try_from(potion_slot).ok())?;
+            Some(Taken::Potion {
+                belt,
+                target: t8(target)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn drawn(rm: &RunManager) -> u16 {
+    rm.combat.as_ref().map_or(0, |c| c.cards_drawn)
+}
+
+/// [`plan_line`] with the line's engine moves ([`PlanOut`]).
+///
+/// # Errors
+///
+/// As [`plan_line`].
+#[allow(clippy::too_many_lines)]
+pub fn plan_rollout(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    state: &Value,
+    wire: &Value,
+    first: usize,
+    best: &Value,
+) -> Result<PlanOut, String> {
+    use crate::draw_first::{Line, Unit};
     use sts2_advisor::turn_plan::{first_step, same_move, PlanWalk, MAX_PLAN_STEPS};
     use sts2_core::parity::combat_state_to_bridge_state;
+    let empty = |steps: Vec<Value>| PlanOut {
+        steps,
+        trace: Vec::new(),
+        line: Line::default(),
+    };
     if !best.is_object() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(empty(Vec::new()));
     }
     let lone = first_step(best, state);
     let alone = || lone.clone().into_iter().collect::<Vec<_>>();
     let saved = Globals::save();
-    let got = std::panic::catch_unwind(AssertUnwindSafe(
-        || -> Result<(Vec<Value>, Vec<Value>), String> {
-            let mut walk = PlanWalk::new(wire, state);
-            let mut trace = Vec::new();
-            let mut sim = rm.clone();
-            let mut h = host.clone();
-            let mut choice = first;
-            for ply in 0..MAX_PLAN_STEPS {
-                let Some(a) = h.actions().get(choice).cloned() else {
-                    break;
-                };
-                let action = combat_form(&sts2_wire::emit::run_action_to_value(&a));
-                let Some(step) = walk.to_step(&action) else {
-                    break;
-                };
-                if ply == 0 && !same_move(&step, best) {
+    let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<PlanOut, String> {
+        let mut walk = PlanWalk::new(wire, state);
+        let mut trace = Vec::new();
+        let mut line = Line::default();
+        let mut sim = rm.clone();
+        let mut h = host.clone();
+        let mut choice = first;
+        for ply in 0..MAX_PLAN_STEPS {
+            let Some(a) = h.actions().get(choice).cloned() else {
+                break;
+            };
+            let action = combat_form(&sts2_wire::emit::run_action_to_value(&a));
+            let Some(step) = walk.to_step(&action) else {
+                break;
+            };
+            if ply == 0 && !same_move(&step, best) {
+                break;
+            }
+            walk.push(step);
+            trace.push(action.clone());
+            if walk.done || a == RunAction::EndTurn {
+                break;
+            }
+            let before = sim
+                .combat
+                .as_ref()
+                .map_or_else(|| json!({}), combat_state_to_bridge_state);
+            let taken = taken_of(&sim, a);
+            let drawn0 = drawn(&sim);
+            if h.step(&mut sim, choice).is_err() {
+                walk.steps.pop();
+                trace.pop();
+                break;
+            }
+            // The unit stands for the step only while every move of it is
+            // named (a unit the check could not replay is no unit).
+            let mut unit = taken.map(|t| Unit {
+                actions: vec![t],
+                steps: 1,
+                drew: drawn(&sim).saturating_sub(drawn0),
+            });
+            let Some(after) = sim.combat.as_ref().filter(|s| !s.is_over) else {
+                line.units.extend(unit);
+                break;
+            };
+            let after_state = board_view(after);
+            if after.pending_choice.is_none() {
+                walk.advance(&action, &before, &after_state, None);
+                line.units.extend(unit.take());
+            } else if choice_is_certain(after) {
+                // The move itself, as any other; then its choice.
+                walk.advance(&action, &before, &after_state, None);
+                if walk.done {
+                    line.units.extend(unit);
                     break;
                 }
+                let open = after.clone();
+                let pc = open.pending_choice.clone().expect("an open choice");
+                let mut picks_taken = Vec::new();
+                let drawn1 = drawn(&sim);
+                let Some(picks) = greedy_choice(model, &mut h, &mut sim, &mut picks_taken)? else {
+                    break;
+                };
+                let mut named = Vec::new();
+                let mut keys = Vec::new();
+                let mut from_hand = Vec::new();
+                for &o in &picks {
+                    let Some(opt) = pc.options.get(o) else {
+                        break;
+                    };
+                    let ident = option_ident(&open, opt);
+                    keys.push(json!({"choose": [ident.0.to_python_name(), ident.1]}));
+                    let hand = opt
+                        .card_uid
+                        .and_then(|u| open.player.hand.iter().position(|&x| x == u));
+                    if let Some(ei) = hand {
+                        from_hand.push(ei);
+                    }
+                    let label = if hand.is_some() {
+                        String::new()
+                    } else {
+                        pile_card_label(state, ident)
+                    };
+                    named.push((hand, label));
+                }
+                if keys.is_empty() && !picks.is_empty() {
+                    break;
+                }
+                let Some(step) = walk.choice_step(&named) else {
+                    break;
+                };
                 walk.push(step);
-                trace.push(action.clone());
-                if walk.done || a == RunAction::EndTurn {
-                    break;
+                trace.push(json!({"choose": keys}));
+                if let Some(u) = unit.as_mut() {
+                    u.actions.extend(picks_taken);
+                    u.steps = 2;
+                    u.drew += drawn(&sim).saturating_sub(drawn1);
                 }
-                let before = sim
-                    .combat
-                    .as_ref()
-                    .map_or_else(|| json!({}), combat_state_to_bridge_state);
-                if h.step(&mut sim, choice).is_err() {
-                    walk.steps.pop();
-                    trace.pop();
-                    break;
-                }
-                let Some(after) = sim.combat.as_ref().filter(|s| !s.is_over) else {
-                    break;
-                };
-                let after_state = board_view(after);
-                if after.pending_choice.is_none() {
-                    walk.advance(&action, &before, &after_state, None);
-                } else if choice_is_certain(after) {
-                    // The move itself, as any other; then its choice.
-                    walk.advance(&action, &before, &after_state, None);
-                    if walk.done {
-                        break;
-                    }
-                    let open = after.clone();
-                    let pc = open.pending_choice.clone().expect("an open choice");
-                    let Some(picks) = greedy_choice(model, &mut h, &mut sim)? else {
-                        break;
-                    };
-                    let mut named = Vec::new();
-                    let mut keys = Vec::new();
-                    let mut from_hand = Vec::new();
-                    for &o in &picks {
-                        let Some(opt) = pc.options.get(o) else {
-                            break;
-                        };
-                        let ident = option_ident(&open, opt);
-                        keys.push(json!({"choose": [ident.0.to_python_name(), ident.1]}));
-                        let hand = opt
-                            .card_uid
-                            .and_then(|u| open.player.hand.iter().position(|&x| x == u));
-                        if let Some(ei) = hand {
-                            from_hand.push(ei);
-                        }
-                        let label = if hand.is_some() {
-                            String::new()
-                        } else {
-                            pile_card_label(state, ident)
-                        };
-                        named.push((hand, label));
-                    }
-                    if keys.is_empty() && !picks.is_empty() {
-                        break;
-                    }
-                    let Some(step) = walk.choice_step(&named) else {
-                        break;
-                    };
-                    walk.push(step);
-                    trace.push(json!({"choose": keys}));
-                    if walk.done {
-                        break;
-                    }
-                    let Some(now) = sim
-                        .combat
-                        .as_ref()
-                        .filter(|s| !s.is_over && s.pending_choice.is_none())
-                    else {
-                        break;
-                    };
-                    walk.advance_choice(&board_view(&open), &board_view(now), &from_hand);
-                } else {
-                    // A roll the rebuild cannot know: the move is the last
-                    // certain step.
-                    break;
-                }
+                line.units.extend(unit);
                 if walk.done {
                     break;
                 }
-                let f = h.observe(&mut sim, true)?;
-                if f.kind != "Combat" {
+                let Some(now) = sim
+                    .combat
+                    .as_ref()
+                    .filter(|s| !s.is_over && s.pending_choice.is_none())
+                else {
                     break;
-                }
-                choice = model.eval(&f.frame)?.argmax();
-            }
-            Ok(if walk.steps.is_empty() {
-                (alone(), Vec::new())
+                };
+                walk.advance_choice(&board_view(&open), &board_view(now), &from_hand);
             } else {
-                (walk.steps, trace)
-            })
-        },
-    ));
+                // A roll the rebuild cannot know: the move is the last
+                // certain step.
+                line.units.extend(unit);
+                break;
+            }
+            if walk.done {
+                break;
+            }
+            let f = h.observe(&mut sim, true)?;
+            if f.kind != "Combat" {
+                break;
+            }
+            choice = model.eval(&f.frame)?.argmax();
+        }
+        if walk.steps.is_empty() {
+            return Ok(empty(alone()));
+        }
+        // The line names every step, or the check has nothing to go on.
+        let named: usize = line.units.iter().map(|u| u.steps).sum();
+        let shown = walk
+            .steps
+            .iter()
+            .filter(|s| get(s, "action").as_str() != Some("end_turn"))
+            .count();
+        if named != shown || walk.steps.len() > named + 1 {
+            line = Line::default();
+        }
+        Ok(PlanOut {
+            steps: walk.steps,
+            trace,
+            line,
+        })
+    }));
     saved.restore();
     got.unwrap_or_else(|_| Err("the plan's rollout panicked".into()))
 }
@@ -1793,7 +2042,7 @@ impl AlphaDefect {
                     .as_ref()
                     .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
             if open {
-                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim) {
+                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim, &mut Vec::new()) {
                     picks.extend(more);
                 }
             }
@@ -2295,6 +2544,58 @@ mod tests {
 
     /// A pick-N grid asked again after a pick: the taken cards go first and
     /// count as the earlier picks; the answer's buttons are the rest.
+    #[test]
+    fn a_draw_card_moved_to_the_front_takes_the_crown_only() {
+        let opt = |i: i64, best: bool, p: f64| {
+            json!({"action": "play", "card_index": i, "stable_idx": i, "target_index": null,
+                   "label": format!("card {i}"), "prob": p, "pick_rank": i, "is_best": best})
+        };
+        let mut advice = json!({
+            "best": {"action": "play", "card_index": 0, "label": "card 0"},
+            "note": "AlphaDefect v32260 (no search) · combat turn",
+            "options": [opt(0, true, 0.6), opt(1, false, 0.3)],
+        });
+        let plan = vec![json!({"action": "play", "card_index": 1, "label": "Deep Stretch"})];
+        let v = crate::draw_first::Verdict {
+            draw: 1,
+            moved_by: 1,
+            stop: None,
+            outcomes: 4,
+            ms: 0.2,
+        };
+        mark_draw_first(&mut advice, &plan, &v);
+        assert_eq!(
+            advice["best"],
+            json!({"action": "play", "card_index": 1, "label": "Deep Stretch"})
+        );
+        assert_eq!(
+            advice["reordered"],
+            json!({"card": "Deep Stretch", "moved_by": 1})
+        );
+        assert_eq!(advice["options"][1]["is_best"], json!(true));
+        assert_eq!(advice["options"][0]["is_best"], json!(false));
+        // The model's own probabilities stay.
+        assert_eq!(advice["options"][0]["prob"], json!(0.6));
+        assert!(advice["note"]
+            .as_str()
+            .unwrap()
+            .ends_with("draw first (order proven not to matter)"));
+        // Moved but not to the front: best stays.
+        let mut part =
+            json!({"best": {"action": "play", "card_index": 0}, "options": [opt(0, true, 0.6)]});
+        let two = vec![
+            json!({"action": "play", "card_index": 0, "label": "A"}),
+            plan[0].clone(),
+        ];
+        mark_draw_first(
+            &mut part,
+            &two,
+            &crate::draw_first::Verdict { draw: 2, ..v },
+        );
+        assert_eq!(part["best"]["card_index"], json!(0));
+        assert_eq!(part["reordered"]["card"], json!("Deep Stretch"));
+    }
+
     #[test]
     fn a_grids_taken_cards_replay_first() {
         let state = json!({"cards": [{"id": "B", "index": 0}, {"id": "C", "index": 1}],
