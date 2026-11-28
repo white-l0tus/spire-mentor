@@ -521,6 +521,28 @@ public static class SimStateExtractor
             };
         }
 
+        // A card made mid-fight, no deck card behind it (CardModel.DeckVersion):
+        // the engine's generated_in_combat (2 for a clone, CardModel.IsClone),
+        // which AlphaDefect's observation marks CARDMOD:COPY when the deck
+        // holds the same card. A rebuilt fight otherwise takes every card for
+        // a deck card.
+        try
+        {
+            string? pile = card.Pile?.Type.ToString();
+            if (pile is "Hand" or "Draw" or "Discard" or "Exhaust" or "Play" && card.DeckVersion == null)
+            {
+                var vars = data.TryGetValue("combat_vars", out object? have) && have is Dictionary<string, object?> d
+                    ? d
+                    : new Dictionary<string, object?>();
+                vars["generated_in_combat"] = card.IsClone ? 2 : 1;
+                data["combat_vars"] = vars;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[SimStateExtractor] Could not read a card's deck version: {ex.Message}");
+        }
+
         // Extra plays the instance gained this combat (Soldier's Stew's +1 on
         // every Strike, Hidden Gem, Transfigure). A rebuilt board without it
         // played a Stewed Strike once where the game plays it twice.
