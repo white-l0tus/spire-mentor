@@ -996,6 +996,22 @@ no change:
   after it while the hand is still certain (the same cards, a picked card
   changed in place, or the picked cards gone), and ends after the opening move
   on a generated offer.
+- **Draw first:** when the plan ends on a move the engine saw draw cards and
+  that move is not first, the brain tries it one slot earlier at a time, and
+  keeps a slot only when the engine proves the order does not matter: the rest
+  of the model's line still plays in its order and the fight ends in the same
+  state (HP, block, energy, powers in order, enemies, piles in order, the
+  Fool's arrows and melodies, relic counters, the cards, the turn's counters,
+  the RNG), for every card the draw can bring (each forced on top of the draw
+  pile in both orders). The first swap that fails stops it; a reshuffling draw
+  or more than 256 draw outcomes counts as a failure. No value head is read.
+  When it moves, the plan shows the new order up to the draw card and stops
+  there, `advice.reordered = {"card": label, "moved_by": k}`, the `note` ends
+  "draw first (order proven not to matter)", and when it reached the front
+  `best` and `options[].is_best` name it (every `prob` stays the model's).
+  `advice.draw_first = {card, moved_by, stop, outcomes, ms}` records every
+  check (`stop`: why the next swap was refused, null at the front), and
+  `timing_ms.draw_first` its time.
 - A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
   multi-relic chest, co-op) is answered by the search with
   `advice.instinct_unavailable` set, as an Instinct fallback is.
