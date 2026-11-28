@@ -125,6 +125,10 @@ struct Args {
     rules_budget_ms: f64,
     veto: bool,
     overblock: bool,
+    /// `--ad`: AlphaDefect's tree search in the `--rooms` fights.
+    ad: bool,
+    ad_sims: usize,
+    ad_width: usize,
 }
 
 fn usage() -> ! {
@@ -132,7 +136,8 @@ fn usage() -> ! {
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
-         [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] [-v]"
+         [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
+         [--ad] [--ad-sims 32] [--ad-width 7] [-v]"
     );
     std::process::exit(2)
 }
@@ -166,6 +171,9 @@ fn parse_args() -> Args {
         rules_budget_ms: 300.0,
         veto: false,
         overblock: false,
+        ad: false,
+        ad_sims: 32,
+        ad_width: 7,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -275,6 +283,13 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--ad" => {
+                a.ad = true;
+                i += 1;
+                continue;
+            }
+            "--ad-sims" => a.ad_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-width" => a.ad_width = next().parse().unwrap_or_else(|_| usage()),
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -291,7 +306,7 @@ fn parse_args() -> Args {
         a.next_lethal = false;
     }
     let rules = a.draw_first || a.lethal || a.reorder || a.next_lethal || a.veto || a.overblock;
-    if a.seeds.as_os_str().is_empty() || (rules && a.mode != Mode::Greedy) {
+    if a.seeds.as_os_str().is_empty() || ((rules || a.ad) && a.mode != Mode::Greedy) {
         usage();
     }
     a
@@ -594,6 +609,12 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     // `--veto` / `--overblock`: positions checked, the rules' checks, the
     // plays changed, why a check was not proven, and the time.
     let mut r35 = Rules35::default();
+    let mut ad = AdStats::default();
+    let ad_cfg = sts2_alphadefect::ad_search::Cfg {
+        sims: args.ad_sims,
+        width: args.ad_width,
+        ..Default::default()
+    };
     loop {
         let f = match host.observe(&mut rm, stepped) {
             Ok(f) => f,
@@ -795,6 +816,44 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 }
             }
         }
+        // AD search: a decision in a `--rooms` fight (its in-fight selects
+        // too, as the original searched every in-combat frame) that no rule
+        // changed or settled.
+        if args.ad && header[11] != 0 && wanted && nc > 1 && act == greedy && !rule_fired {
+            if sts2_alphadefect::ad_search::gated(&probs, &ad_cfg) {
+                let fl = fights.last();
+                let act3 = fights.iter().filter(|x| x.room == "Boss" && x.act == 2).count();
+                let ctx = sts2_alphadefect::ad_search::FightCtx {
+                    boss3_first: fl.is_some_and(|x| x.room == "Boss" && x.act == 2) && act3 == 1,
+                    floor0: fl.map_or(0, |x| x.floor as i32),
+                };
+                let ts = Instant::now();
+                let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
+                let got = {
+                    let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+                    sts2_alphadefect::ad_search::search(&mut ws, model, &f.frame, &probs, dec, ctx, &ad_cfg)
+                };
+                let ms = ts.elapsed().as_secs_f64() * 1000.0;
+                search_ms += ms;
+                searched.push(ms);
+                match got {
+                    Ok(o) => {
+                        ad.note(&o);
+                        if let Some(fl) = fights.last_mut() {
+                            fl.searches += 1;
+                            fl.search_ms += ms;
+                            fl.changed += usize::from(o.changed);
+                        }
+                        if o.changed {
+                            act = o.best;
+                        }
+                    }
+                    Err(e) => {
+                        *errors.entry(format!("ad: {}", e.chars().take(60).collect::<String>())).or_default() += 1;
+                    }
+                }
+            }
+        }
         if let Err(e) = host.step(&mut rm, act) {
             err = Some(format!("step failed: {e}"));
             break;
@@ -938,11 +997,50 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "draw_first": draw_first,
         "rules": rules,
         "rules35": if args.veto || args.overblock { r35.to_value() } else { Value::Null },
+        "ad": if args.ad { ad.to_value() } else { Value::Null },
         "death": death,
         "bosses": bosses,
         "by_room": by_room,
         "fights": fights.iter().map(Fight::to_value).collect::<Vec<_>>(),
     })
+}
+
+/// The `--ad` record of a run: per-search sums, as the original's `tree`.
+#[derive(Default)]
+struct AdStats {
+    searches: usize,
+    changed: usize,
+    sims: usize,
+    evals: usize,
+    nodes: usize,
+    chance: usize,
+    term: usize,
+    post: usize,
+    errors: usize,
+    depth: usize,
+    max_depth: usize,
+}
+
+impl AdStats {
+    fn note(&mut self, o: &sts2_alphadefect::ad_search::Out) {
+        self.searches += 1;
+        self.changed += usize::from(o.changed);
+        self.sims += o.sims;
+        self.evals += o.evals;
+        self.nodes += o.nodes;
+        self.chance += o.chance;
+        self.term += o.term;
+        self.post += o.post;
+        self.errors += o.errors;
+        self.depth += o.depth;
+        self.max_depth = self.max_depth.max(o.max_depth);
+    }
+
+    fn to_value(&self) -> Value {
+        json!({"searches": self.searches, "changed": self.changed, "sims": self.sims, "evals": self.evals,
+               "nodes": self.nodes, "chance": self.chance, "term": self.term, "post": self.post,
+               "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth})
+    }
 }
 
 /// The `--veto` / `--overblock` record of a run.
