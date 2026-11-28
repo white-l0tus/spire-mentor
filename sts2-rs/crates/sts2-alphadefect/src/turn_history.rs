@@ -15,6 +15,9 @@
 //!   Choker's gates), which the wire seeds only while a Sloth discloses it;
 //! * the plays finished this turn (Pale Blue Dot).
 //!
+//! It also carries the Fool's arrows (`arrows`: `PlayerCombatState.Arrows`
+//! and the enemies' `ImpaledPower`s), which no board field shows.
+//!
 //! The request's `alphadefect` block carries the melodies and the finished
 //! plays (the C# encoder's own records: `combat_stats` subtype 4, features
 //! 7-9 and 11; subtype 0, feature 1), and the board's
@@ -25,19 +28,114 @@ use serde_json::Value;
 use sts2_core::fool::MelodyTurn;
 use sts2_core::{CombatState, Side};
 
-use crate::overrides::Block;
+use sts2_advisor::py::{self, get};
+use sts2_core::fool::{ArrowSlot, ArrowStatus};
+
+use crate::overrides::{Arrows, Block};
+
+/// The fight's creature for the board's `enemies[i]`: the roster's i-th
+/// when the two agree on its HP, else the one creature of the roster with
+/// the board enemy's HP and max HP.
+fn enemy_uid(fight: &CombatState, enemies: &[Value], i: usize) -> Option<sts2_core::CreatureUid> {
+    let e = enemies.get(i)?;
+    let hp = get(e, "hp").as_i64()?;
+    let max = get(e, "max_hp").as_i64();
+    let matches = |u: &sts2_core::CreatureUid| {
+        fight
+            .creatures
+            .iter()
+            .find(|c| c.id == u.0)
+            .is_some_and(|c| {
+                i64::from(c.current_hp) == hp && max.is_none_or(|m| i64::from(c.max_hp) == m)
+            })
+    };
+    if let Some(u) = fight.enemy_uids.get(i).filter(|u| matches(u)) {
+        return Some(*u);
+    }
+    let mut found = fight.enemy_uids.iter().filter(|u| matches(u));
+    let one = found.next().copied();
+    one.filter(|_| found.next().is_none())
+}
+
+/// The Fool's arrows as the game holds them (the board shows none of it:
+/// a fight rebuilt without them has no arrow to shoot, and a carried one
+/// drifts): every slot's status, and each impaled enemy's stuck slots and
+/// HitCounter (`ImpaledPower`; the power put on when the board lacks it).
+fn seed_arrows(fight: &mut CombatState, a: &Arrows, enemies: &[Value]) {
+    let n = a.slots.len();
+    let impaled: Vec<(sts2_core::CreatureUid, Vec<u8>, i32)> = a
+        .impaled
+        .iter()
+        .filter_map(|(i, stuck, hits)| {
+            let uid = enemy_uid(fight, enemies, *i)?;
+            let stuck = stuck
+                .iter()
+                .filter(|&&k| k < n)
+                .filter_map(|&k| u8::try_from(k).ok())
+                .collect();
+            Some((uid, stuck, *hits))
+        })
+        .collect();
+    {
+        let f = sts2_core::fool::fool_mut(fight);
+        f.arrows = a
+            .slots
+            .iter()
+            .map(|&(retrieved, destroy)| ArrowSlot {
+                status: if retrieved {
+                    ArrowStatus::Retrieved
+                } else {
+                    ArrowStatus::Away
+                },
+                destroy_after_impaled: destroy,
+            })
+            .collect();
+        f.impaled = impaled
+            .iter()
+            .map(|(u, s, _)| (*u, s.iter().copied().collect()))
+            .collect();
+    }
+    for (uid, _, hits) in impaled {
+        if sts2_core::fool::impaled_power_uid(fight, uid).is_none() {
+            let me = fight.player.creature_uid;
+            sts2_core::card_effects::apply_power_to_creature_with_applier(
+                fight,
+                uid,
+                sts2_core::PowerKind::Impaled,
+                1,
+                me,
+            );
+        }
+        if let Some(p) = sts2_core::fool::impaled_power_uid(fight, uid)
+            .and_then(|p| fight.powers.get_mut_by_id(p.0))
+        {
+            p.counter = hits;
+        }
+    }
+}
 
 /// Put this turn's play history from `state` (a `combat_action` board, or
 /// an in-fight screen with its `combat`) on `fight`.
 pub fn seed(fight: &mut CombatState, state: &Value) {
+    // `STS2_ALPHADEFECT_SEED=0`: the rebuild as it was without (the
+    // fidelity check's before/after).
+    if std::env::var("STS2_ALPHADEFECT_SEED").is_ok_and(|v| v == "0") {
+        return;
+    }
     let Some(block) = Block::of(state) else {
         return;
     };
-    seed_from(fight, &block);
+    let enemies = [state, get(state, "combat")]
+        .into_iter()
+        .map(|s| py::list(s, "enemies"))
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    seed_from(fight, &block, enemies);
 }
 
-/// [`seed`] from a parsed block.
-pub fn seed_from(fight: &mut CombatState, block: &Block) {
+/// [`seed`] from a parsed block; `enemies`: the board's (the block's
+/// impaled enemies index them).
+pub fn seed_from(fight: &mut CombatState, block: &Block, enemies: &[Value]) {
     let stat = |sub: i32, k: usize| {
         block
             .combat_stats
@@ -77,6 +175,9 @@ pub fn seed_from(fight: &mut CombatState, block: &Block) {
             f.melody.melody_cards_finished = cards;
         }
     }
+    if let Some(a) = &block.arrows {
+        seed_arrows(fight, a, enemies);
+    }
     let started: u32 = fight.player.cards_played_this_turn.iter().sum();
     fight.player.card_plays_started_this_turn =
         fight.player.card_plays_started_this_turn.max(started);
@@ -112,6 +213,29 @@ mod tests {
             json!({"alphadefect": {"v": 1, "combat_stats": {"4": {"7": 1, "8": 0, "9": 0}}}});
         seed(&mut fight, &state);
         assert_eq!(sts2_core::fool::melodies_this_turn(&fight), 1);
+        // The game's arrows replace the rebuild's (none).
+        let state = json!({"alphadefect": {"v": 1, "arrows": {
+            "slots": [{"status": "Retrieved"}, {"status": "Away"}, {"status": "Retrieved"}],
+            "impaled": [{"enemy": 0, "arrows": [1], "hit_counter": 2}]}}});
+        seed(&mut fight, &state);
+        let arrows: Vec<ArrowStatus> = sts2_core::fool::fool(&fight)
+            .expect("the Fool's state")
+            .arrows
+            .iter()
+            .map(|a| a.status)
+            .collect();
+        assert_eq!(
+            arrows,
+            [
+                ArrowStatus::Retrieved,
+                ArrowStatus::Away,
+                ArrowStatus::Retrieved
+            ]
+        );
+        assert!(
+            sts2_core::fool::fool(&fight).unwrap().impaled.is_empty(),
+            "no board enemy to stick it in"
+        );
         // No block: untouched.
         seed(&mut fight, &json!({}));
         assert_eq!(sts2_core::fool::melodies_this_turn(&fight), 1);

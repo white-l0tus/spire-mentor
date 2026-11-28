@@ -47,6 +47,19 @@ pub struct Block {
     pub unknown_odds: Vec<(RoomType, f32)>,
     /// The reward set behind an open card reward: `(card_slots, pending)`.
     pub rewards: Option<(Vec<usize>, Vec<Value>)>,
+    /// The Fool's arrows (`arrows`): the slots, and the impaled enemies.
+    pub arrows: Option<Arrows>,
+}
+
+/// The block's `arrows`: `PlayerCombatState.Arrows` and the enemies'
+/// `ImpaledPower`s, as the game holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Arrows {
+    /// Each slot in gain order: `(retrieved, destroy after impaled)`.
+    pub slots: Vec<(bool, bool)>,
+    /// `(index in the board's enemies, the slots stuck in it in dislodge
+    /// order, HitCounter)`.
+    pub impaled: Vec<(usize, Vec<usize>, i32)>,
 }
 
 /// A reward-set card as the engine builds it.
@@ -177,6 +190,41 @@ impl Block {
                 .cloned()
                 .unwrap_or_default();
             out.rewards = Some((slots, pending));
+        }
+        if let Some(a) = b.get("arrows") {
+            let mut arrows = Arrows::default();
+            for slot in a
+                .get("slots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let status = slot.get("status").and_then(Value::as_str).unwrap_or("");
+                arrows.slots.push((
+                    status.eq_ignore_ascii_case("retrieved"),
+                    slot.get("destroy_after_impaled").and_then(Value::as_bool) == Some(true),
+                ));
+            }
+            for e in a
+                .get("impaled")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(enemy) = e.get("enemy").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let stuck = e
+                    .get("arrows")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_u64().map(|u| u as usize))
+                    .collect();
+                let hits = e.get("hit_counter").and_then(num).map_or(3, |v| v as i32);
+                arrows.impaled.push((enemy as usize, stuck, hits));
+            }
+            out.arrows = Some(arrows);
         }
         Some(out)
     }
@@ -352,6 +400,35 @@ pub fn from_reference(f: &Frame, rm: &RunManager, in_fight: bool) -> Value {
     });
     if let Some(r) = rewards {
         block["rewards"] = r;
+    }
+    // The arrows, as `AlphaDefectBlock.Arrows` reads them off the game
+    // (enemies by their place in the roster, as the board lists them).
+    if let Some((c, fool)) = rm
+        .combat
+        .as_ref()
+        .filter(|_| in_fight)
+        .and_then(|c| Some((c, c.player.fool.as_deref()?)))
+        .filter(|(_, f)| !f.arrows.is_empty())
+    {
+        use sts2_core::fool::ArrowStatus;
+        let slots: Vec<Value> = fool
+            .arrows
+            .iter()
+            .map(|a| {
+                json!({"status": if a.status == ArrowStatus::Retrieved { "Retrieved" } else { "Away" },
+                       "destroy_after_impaled": a.destroy_after_impaled})
+            })
+            .collect();
+        let impaled: Vec<Value> = fool
+            .impaled
+            .iter()
+            .filter_map(|(u, stuck)| {
+                let i = c.enemy_uids.iter().position(|e| e == u)?;
+                Some(json!({"enemy": i, "arrows": stuck.to_vec(),
+                            "hit_counter": sts2_core::fool::impaled_hit_counter(c, *u).unwrap_or(3)}))
+            })
+            .collect();
+        block["arrows"] = json!({"slots": slots, "impaled": impaled});
     }
     block
 }
