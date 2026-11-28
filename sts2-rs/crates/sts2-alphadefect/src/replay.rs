@@ -248,13 +248,18 @@ pub fn canon(s: &CombatState, relax: bool) -> CombatState {
         .card_play_log
         .sort_by_cached_key(|e| format!("{e:?}"));
     if relax {
+        // No reader sees the order: sorted by card, then uid, so two
+        // copies of a card discarded in the other order are the same pile.
         let order = |u: &CardUid| {
-            sts2_core::card_by_uid(&s.cards, *u).map(|c| {
-                (
-                    c.card_id.to_python_name(),
-                    u32::from(c.upgraded) + u32::from(c.extra_upgrades),
-                )
-            })
+            (
+                sts2_core::card_by_uid(&s.cards, *u).map(|c| {
+                    (
+                        c.card_id.to_python_name(),
+                        u32::from(c.upgraded) + u32::from(c.extra_upgrades),
+                    )
+                }),
+                u.0,
+            )
         };
         c.player.discard.sort_by_cached_key(order);
         c.combat_log.last_attack_skill_played = None;
