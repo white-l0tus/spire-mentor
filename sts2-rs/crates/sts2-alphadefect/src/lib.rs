@@ -22,6 +22,8 @@ pub mod dominance;
 pub mod draw_first;
 pub mod model;
 pub mod overrides;
+#[cfg(unix)]
+pub mod remote;
 pub mod replay;
 pub mod turn_history;
 
