@@ -1174,6 +1174,17 @@ impl AlphaDefect {
         .map(|(_, trace)| trace)
     }
 
+    /// The fight the last fight read stood on: the grafted run and the host
+    /// as it observed it (the dominance check's debug entry,
+    /// [`crate::dominance::Ctx::with_model`]). The encoder's latches are the
+    /// process's own: call it right after the read.
+    #[must_use]
+    pub fn last_fight(&self) -> Option<(RunManager, Host)> {
+        let t = lock(&self.run);
+        let snap = t.fight.as_ref()?;
+        Some((snap.rm.clone(), snap.host.clone()))
+    }
+
     /// Forget the last read (before a request whose read is wanted).
     pub fn clear_last(&self) {
         *lock(&self.last) = None;
@@ -1635,7 +1646,7 @@ pub fn plan_line(
 }
 
 /// What host candidate `a` does, named by its card or belt slot, at `rm`.
-fn taken_of(rm: &RunManager, a: RunAction) -> Option<crate::draw_first::Taken> {
+pub(crate) fn taken_of(rm: &RunManager, a: RunAction) -> Option<crate::draw_first::Taken> {
     use crate::draw_first::Taken;
     let st = rm.combat.as_ref()?;
     let t8 = |t: Option<u32>| t.map(u8::try_from).transpose().ok();
