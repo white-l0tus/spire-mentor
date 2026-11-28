@@ -7,6 +7,8 @@
 #            | vo (--veto --overblock) | rules (--rules all: every rule, as the live advisor, card swaps too)
 #            | rules-noswap (--rules all --no-swap: every rule but rule 2's card swaps)
 #            | swap (--reorder --swap)
+#            | rules-nonext (--rules all --no-next-lethal: every rule but the next-turn lethal rule)
+#            | next-lethal (--next-lethal)
 #            | mcts-be | mcts-all                                       (default: greedy df)
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
@@ -106,6 +108,8 @@ for v in "${VARIANTS[@]}"; do
     rules) args=(--mode greedy --rules all) ;;
     rules-noswap) args=(--mode greedy --rules all --no-swap) ;;
     swap) args=(--mode greedy --swap) ;;
+    rules-nonext) args=(--mode greedy --rules all --no-next-lethal) ;;
+    next-lethal) args=(--mode greedy --next-lethal) ;;
     mcts-be) args=(--mode mcts --rooms boss,elite) ;;
     mcts-all) args=(--mode mcts --rooms all) ;;
     *) echo "unknown variant $v" >&2; exit 2 ;;

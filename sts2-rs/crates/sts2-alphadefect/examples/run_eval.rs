@@ -39,8 +39,10 @@
 //! played instead of the argmax. `--swap` turns on rule 2's card swaps
 //! (`rules::Cfg::swap`; it implies `--reorder`). `--rules all` turns on
 //! every rule, as the live advisor runs them: lethal, draw-first, reorder
-//! with its swaps, veto and overblock; `--no-swap` takes the swaps out
-//! again (the baseline before them). The record counts the checks, what fired, the moves
+//! with its swaps, the next-turn lethal rule, veto and overblock;
+//! `--no-swap` takes the swaps out again (the baseline before them), and
+//! `--no-next-lethal` the next-turn rule. `--next-lethal` turns on the
+//! next-turn lethal rule (`rule_next_lethal`, `rules::Cfg::next_lethal`). The record counts the checks, what fired, the moves
 //! changed, the stops, and the rules' time.
 //!
 //! `--veto` / `--overblock` (greedy mode, with or without `--draw-first`):
@@ -118,6 +120,8 @@ struct Args {
     reorder: bool,
     swap: bool,
     no_swap: bool,
+    next_lethal: bool,
+    no_next_lethal: bool,
     rules_budget_ms: f64,
     veto: bool,
     overblock: bool,
@@ -127,8 +131,8 @@ fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
-         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--rules all] \
-         [--no-swap] [--rules-budget-ms 300] [--veto] [--overblock] [-v]"
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
+         [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] [-v]"
     );
     std::process::exit(2)
 }
@@ -157,6 +161,8 @@ fn parse_args() -> Args {
         reorder: false,
         swap: false,
         no_swap: false,
+        next_lethal: false,
+        no_next_lethal: false,
         rules_budget_ms: 300.0,
         veto: false,
         overblock: false,
@@ -236,6 +242,16 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--next-lethal" => {
+                a.next_lethal = true;
+                i += 1;
+                continue;
+            }
+            "--no-next-lethal" => {
+                a.no_next_lethal = true;
+                i += 1;
+                continue;
+            }
             "--rules" => {
                 if next() != "all" {
                     usage();
@@ -243,6 +259,7 @@ fn parse_args() -> Args {
                 a.lethal = true;
                 a.reorder = true;
                 a.swap = true;
+                a.next_lethal = true;
                 a.draw_first = true;
                 a.veto = true;
                 a.overblock = true;
@@ -270,7 +287,10 @@ fn parse_args() -> Args {
     if a.no_swap {
         a.swap = false;
     }
-    let rules = a.draw_first || a.lethal || a.reorder || a.veto || a.overblock;
+    if a.no_next_lethal {
+        a.next_lethal = false;
+    }
+    let rules = a.draw_first || a.lethal || a.reorder || a.next_lethal || a.veto || a.overblock;
     if a.seeds.as_os_str().is_empty() || (rules && a.mode != Mode::Greedy) {
         usage();
     }
@@ -566,6 +586,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let mut rs_reorder = 0usize;
     let mut rs_retargets = 0usize;
     let mut rs_swaps = 0usize;
+    let mut rs_next_lethal = 0usize;
     let mut rs_taken = 0usize;
     let mut rs_potion_only = 0usize;
     let mut rs_ms: Vec<f64> = Vec::new();
@@ -672,12 +693,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         }
         // Rule 1 or 2 fired: rules 3 and 5 read the model's own move only.
         let mut rule_fired = false;
-        let rules_on = args.lethal || args.reorder;
+        let rules_on = args.lethal || args.reorder || args.next_lethal;
         if rules_on && fight_turn && nc > 1 {
             let cfg = sts2_alphadefect::rules::Cfg {
                 lethal: args.lethal,
                 reorder: args.reorder,
                 swap: args.swap,
+                next_lethal: args.next_lethal,
                 draw_first: args.draw_first,
                 budget_ms: args.rules_budget_ms,
                 ..sts2_alphadefect::rules::Cfg::default()
@@ -715,6 +737,16 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                     } else if let Some(k) = &x.stop {
                         *rs_skips
                             .entry(format!("reorder: {}", short(k)))
+                            .or_default() += 1;
+                    }
+                }
+                if let Some(x) = &r.next_lethal {
+                    if x.fired {
+                        rule_fired = true;
+                        rs_next_lethal += 1;
+                    } else if let Some(k) = &x.stop {
+                        *rs_skips
+                            .entry(format!("next_lethal: {}", short(k)))
                             .or_default() += 1;
                     }
                 }
@@ -854,9 +886,10 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
             json!((rs_ms[i] * 10.0).round() / 10.0)
         }
     };
-    let rules = if args.lethal || args.reorder {
+    let rules = if args.lethal || args.reorder || args.next_lethal {
         json!({"checks": rs_checks, "lethal": rs_lethal, "reorder": rs_reorder,
-               "retargets": rs_retargets, "swaps": rs_swaps, "swap": args.swap, "taken": rs_taken, "draw_first_moved": df_moved,
+               "retargets": rs_retargets, "swaps": rs_swaps, "swap": args.swap,
+               "next_lethal": rs_next_lethal, "next_lethal_on": args.next_lethal, "taken": rs_taken, "draw_first_moved": df_moved,
                "potion_only_skipped": rs_potion_only,
                "budget": rs_skips.iter().filter(|(k, _)| k.ends_with("budget")).map(|(_, v)| v).sum::<usize>(),
                "ms_p50": rs_pct(0.5), "ms_p90": rs_pct(0.9), "ms_p99": rs_pct(0.99), "ms_max": rs_pct(1.0),
