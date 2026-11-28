@@ -541,6 +541,58 @@ fn a_line_that_ends_the_fight_is_compared_on_what_outlives_it() {
     assert!(not_dominant(&v).contains("relic"), "{v:?}");
 }
 
+/// Sword of Stone counts the elites won (`Models.Relics/SwordOfStone.cs`
+/// `AfterCombatVictory`): the line that kills the elite is one elite
+/// further than the one still fighting, and that is no worse (Act-1 sim,
+/// run 1, floor 15 round 4: lethal was skipped on "a relic's run-long
+/// counter differs: SwordOfStone"). The board holds the Sword already.
+#[test]
+fn an_elite_kill_with_the_sword_of_stone_is_compared_on_the_rest() {
+    let mut board = request("cur a194");
+    assert!(board["run_state"]["relics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == json!("SWORD_OF_STONE")));
+    board["room_type"] = json!("Elite");
+    board["current_room"] = json!("Elite");
+    {
+        let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
+        assert!(fight(&board).is_elite, "an elite fight");
+    }
+    let rock = Taken::Potion {
+        belt: rock_slot(&board),
+        target: Some(0),
+    };
+    let v = check_on(&board, &[], &[rock]);
+    let Verdict::Dominant { margin } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(margin.contains("fight won"), "{margin}");
+    // The rest of what outlives the fight still counts: without the Toad
+    // the kill drinks a potion A keeps.
+    let v = check_on(&without_relic(&board, "PETRIFIED_TOAD"), &[], &[rock]);
+    assert!(not_dominant(&v).contains("lacks A's potion"), "{v:?}");
+    // Both end it: the Sword moves the same, equal.
+    let v = check_on(&board, &[rock], &[rock]);
+    assert!(not_dominant(&v).starts_with("equal"), "{v:?}");
+    // Another run-long counter is still compared as equal: Pen Nib counts
+    // the Strike, not the rock.
+    let mut board = request("cur a200");
+    board["room_type"] = json!("Elite");
+    board["current_room"] = json!("Elite");
+    let st = fight(&board);
+    let strike = line(&st, &json!([["STRIKE_FOOL", 0]]));
+    let rock = Taken::Potion {
+        belt: rock_slot(&board),
+        target: Some(0),
+    };
+    let v = check_on(&board, &strike, &[rock]);
+    assert!(not_dominant(&v).starts_with("equal"), "{v:?}");
+    let v = check_on(&with_relic(&board, "PEN_NIB"), &strike, &[rock]);
+    assert!(not_dominant(&v).contains("PenNib"), "{v:?}");
+}
+
 #[test]
 fn an_ethereal_card_played_or_exhausted_is_no_pile_difference() {
     use sts2_core::cards::VarKey;

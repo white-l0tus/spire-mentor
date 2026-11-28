@@ -392,3 +392,30 @@ fn ki_hop_then_wah_touch_is_not_proven_with_the_models_continuation() {
         "{re:?}"
     );
 }
+
+/// Rule 1 in an elite fight with Sword of Stone held (the Act-1 sim's run 1,
+/// floor 15 round 4 skipped every kill on "a relic's run-long counter
+/// differs: SwordOfStone"): the 15F R4 board, its Seapunk made an elite's,
+/// still plans the kill.
+#[test]
+fn lethal_fires_in_an_elite_fight_with_the_sword_of_stone() {
+    let Some(path) = model_path() else {
+        eprintln!("skipped: no model file");
+        return;
+    };
+    let mut request = case("cur a194");
+    assert!(request["run_state"]["relics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == json!("SWORD_OF_STONE")));
+    request["room_type"] = json!("Elite");
+    request["current_room"] = json!("Elite");
+    let a = advise(&path, &request, 20_000.0);
+    show("a194 as an elite", &a);
+    assert_eq!(rule_of(&a), "lethal", "{}", a["rules"]);
+    assert!(a["note"]
+        .as_str()
+        .unwrap()
+        .contains("lethal: ends the fight this turn"));
+}

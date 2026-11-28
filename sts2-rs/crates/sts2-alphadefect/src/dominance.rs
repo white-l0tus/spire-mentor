@@ -1199,9 +1199,41 @@ pub const PERSISTENT_RELICS: &[RelicKind] = &[
     RelicKind::Wuppy,
 ];
 
+/// A relic as the run keeps it: kind, wax, melted, a persistent counter.
+type RunRelic = (RelicKind, bool, bool, Option<i32>);
+
+/// The persistent relics whose counter moves only as a fight ends won, by
+/// one step, in that direction (decompiled v0.114.0 `Models.Relics/*.cs`):
+///
+/// - Sword of Stone, `ElitesDefeated++` in `AfterCombatVictory` in an elite
+///   room; the engine counts the elites left, down (`listener_sword_of_stone`).
+/// - Fishing Rod (`CombatsSeen`), Toy Box (`CombatsSeen`) and Wongo's
+///   Mystery Ticket (`CombatsFinished`), up in `AfterCombatEnd`; Lasting
+///   Candy (`CombatRewardsSeen`), up in `BeforeCombatRewardOffered`. The
+///   engine keeps these run-side, so a fight's mirror does not move them
+///   today; listed so that one that does is read the same way.
+///
+/// A line still fighting reaches the step only by ending the fight too, so
+/// a line that won it, one step ahead, is no worse. Every other persistent
+/// counter must be equal.
+const VICTORY_COUNTERS: &[(RelicKind, i32)] = &[
+    (RelicKind::SwordOfStone, -1),
+    (RelicKind::FishingRod, 1),
+    (RelicKind::ToyBox, 1),
+    (RelicKind::WongosMysteryTicket, 1),
+    (RelicKind::LastingCandy, 1),
+];
+
+/// B's counter `cb` is A's `ca` or one fight's win further ([`VICTORY_COUNTERS`]).
+fn victory_step(kind: RelicKind, ca: i32, cb: i32) -> bool {
+    VICTORY_COUNTERS
+        .iter()
+        .any(|&(k, step)| k == kind && (cb == ca || cb == ca + step))
+}
+
 /// The relics as the run keeps them: every relic's kind and wax / melted
 /// flags, and a persistent relic's counter.
-fn run_relics(st: &CombatState) -> Vec<(RelicKind, bool, bool, Option<i32>)> {
+fn run_relics(st: &CombatState) -> Vec<RunRelic> {
     st.relics
         .iter()
         .map(|r| {
@@ -1254,11 +1286,16 @@ fn persistent(a: &CombatState, b: &CombatState, a_ended: bool) -> Res<Vec<String
     ge("gold", gold(a, a_ended), gold(b, true))?;
     potions_superset(a, b, &mut better)?;
     let (ra, rb) = (run_relics(a), run_relics(b));
-    if ra != rb {
+    let same = |x: &RunRelic, y: &RunRelic| {
+        x == y
+            || (x.0, x.1, x.2) == (y.0, y.1, y.2)
+                && matches!((x.3, y.3), (Some(ca), Some(cb)) if victory_step(x.0, ca, cb))
+    };
+    if ra.len() != rb.len() || ra.iter().zip(&rb).any(|(x, y)| !same(x, y)) {
         let which = ra
             .iter()
             .zip(&rb)
-            .find(|(x, y)| x != y)
+            .find(|(x, y)| !same(x, y))
             .map_or_else(|| "?".to_string(), |(x, _)| format!("{:?}", x.0));
         return nd(format!("a relic's run-long counter differs: {which}"));
     }
