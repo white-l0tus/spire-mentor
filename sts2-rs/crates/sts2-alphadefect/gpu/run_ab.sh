@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Whole-run A/B of Fool v32260 with batched GPU inference: starts the inference servers (gpu/infer_server.py, one or
+# more per GPU), launches K run_eval shards per variant with --infer remote:SOCKET, waits, and stops the servers.
+#
+# usage: run_ab.sh [-o OUTDIR] [-s START] [-n COUNT] [-k SHARDS] [-g GPUS] [-m SERVERS_PER_GPU] [VARIANT ...]
+#   VARIANT: greedy | df (greedy --draw-first) | mcts-be | mcts-all       (default: greedy df)
+#   SHARDS:  run_eval processes per variant (default 200)
+#   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
+# Environment (defaults in brackets):
+#   BIN     run_eval binary              [$HERE/../../../../../target/release/examples/run_eval]
+#   CKPT    v32260 PyTorch checkpoint     [/root/mcts_eval/model/v32260_ema.pt]
+#   MODEL   v32260 ONNX (tract variants)  [/root/mcts_eval/model/fool_v32260.onnx]
+#   SEEDS   seed list                     [/root/mcts_eval/seeds/RV1.json]
+#   PY      python with torch             [python]
+#   SERVER_ARGS  extra infer_server.py flags (e.g. "--deadline-ms 3 --max-batch 256")
+#   INFER=tract  plays the variants on tract instead (no servers): the baseline
+#
+# Output: OUTDIR/<variant>/s<k>.jsonl (+ .log), OUTDIR/server_<gpu>_<m>.log (batch sizes, frames/s), OUTDIR/gpu.log
+# (nvidia-smi samples). Re-running the same command resumes (each shard skips the seeds its file holds).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="${BIN:-$HERE/../../../../../target/release/examples/run_eval}"
+CKPT="${CKPT:-/root/mcts_eval/model/v32260_ema.pt}"
+MODEL="${MODEL:-/root/mcts_eval/model/fool_v32260.onnx}"
+SEEDS="${SEEDS:-/root/mcts_eval/seeds/RV1.json}"
+PY="${PY:-python}"
+INFER="${INFER:-remote}"
+OUT="$PWD/ab_out"
+START=0
+COUNT=2000
+K=200
+M=1
+GPUS=""
+while getopts "o:s:n:k:g:m:" opt; do
+  case "$opt" in
+    o) OUT="$OPTARG" ;;
+    s) START="$OPTARG" ;;
+    n) COUNT="$OPTARG" ;;
+    k) K="$OPTARG" ;;
+    g) GPUS="$OPTARG" ;;
+    m) M="$OPTARG" ;;
+    *) sed -n '2,20p' "$0"; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+VARIANTS=("$@")
+[ ${#VARIANTS[@]} -eq 0 ] && VARIANTS=(greedy df)
+[ -z "$GPUS" ] && [ "$INFER" = remote ] && GPUS="$(nvidia-smi --query-gpu=index --format=csv,noheader | paste -sd, -)"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+SOCKDIR="$(mktemp -d /tmp/adinfer.XXXXXX)"
+
+servers=()
+workers=()
+monitor=""
+cleanup() {
+  trap - EXIT INT TERM
+  [ ${#workers[@]} -gt 0 ] && kill "${workers[@]}" 2>/dev/null || true
+  [ ${#servers[@]} -gt 0 ] && kill "${servers[@]}" 2>/dev/null || true
+  [ -n "$monitor" ] && kill "$monitor" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$SOCKDIR"
+}
+trap cleanup EXIT
+trap 'echo "interrupted"; exit 130' INT TERM
+
+socks=()
+if [ "$INFER" = remote ]; then
+  IFS=, read -ra gl <<< "$GPUS"
+  for g in "${gl[@]}"; do
+    for ((m = 0; m < M; m++)); do
+      s="$SOCKDIR/ad${g}_$m.sock"
+      # shellcheck disable=SC2086
+      "$PY" "$HERE/infer_server.py" --ckpt "$CKPT" --device "cuda:$g" --socket "$s" --log-every 30 ${SERVER_ARGS:-} \
+        > "$OUT/server_${g}_$m.log" 2>&1 &
+      servers+=($!)
+      socks+=("$s")
+    done
+  done
+  echo "starting ${#servers[@]} inference servers on GPUs $GPUS"
+  for i in "${!socks[@]}"; do
+    for ((t = 0; t < 300; t++)); do
+      [ -S "${socks[$i]}" ] && break
+      kill -0 "${servers[$i]}" 2>/dev/null || { echo "server ${socks[$i]} died:"; tail -5 "$OUT/server_"*.log; exit 1; }
+      sleep 1
+    done
+    [ -S "${socks[$i]}" ] || { echo "server ${socks[$i]} did not start"; exit 1; }
+  done
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv -l 10 > "$OUT/gpu.log" 2>&1 &
+  monitor=$!
+fi
+
+export RAYON_NUM_THREADS=1
+n=0
+for v in "${VARIANTS[@]}"; do
+  case "$v" in
+    greedy) args=(--mode greedy) ;;
+    df) args=(--mode greedy --draw-first) ;;
+    mcts-be) args=(--mode mcts --rooms boss,elite) ;;
+    mcts-all) args=(--mode mcts --rooms all) ;;
+    *) echo "unknown variant $v" >&2; exit 2 ;;
+  esac
+  mkdir -p "$OUT/$v"
+  for ((k = 0; k < K; k++)); do
+    if [ "$INFER" = remote ]; then
+      inf="remote:${socks[$((n % ${#socks[@]}))]}"
+    else
+      inf=tract
+    fi
+    "$BIN" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
+      "${args[@]}" --out "$OUT/$v/s$k.jsonl" -v 2>>"$OUT/$v/s$k.log" &
+    workers+=($!)
+    n=$((n + 1))
+  done
+  echo "$v: $K shards, seeds $START..$((START + COUNT - 1))"
+done
+echo "started ${#workers[@]} run_eval processes ($INFER); progress: cat $OUT/*/*.jsonl | wc -l"
+t0=$(date +%s)
+fail=0
+for p in "${workers[@]}"; do wait "$p" || fail=$((fail + 1)); done
+workers=()
+echo "finished in $(( $(date +%s) - t0 )) s ($fail processes exited non-zero; exit 75 = inference server lost)"
+for v in "${VARIANTS[@]}"; do
+  echo "$v: $(cat "$OUT/$v"/*.jsonl 2>/dev/null | wc -l) runs"
+done

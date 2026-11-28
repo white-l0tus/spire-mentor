@@ -1,0 +1,97 @@
+# Batched GPU inference for `run_eval`
+
+`run_eval` plays whole Fool A10 (v0.114.0) runs on the Rust engine. By default, every decision runs v32260 through tract on the process's own core. Plan rollouts (`--draw-first`, the dominance lines) run it many more times. With `--infer remote:SOCKET`, every one of those model calls goes to an inference server instead. The server batches the frames of many `run_eval` processes onto one GPU.
+
+| File | What |
+|---|---|
+| `infer_server.py` | The server. It listens on a Unix socket, gathers frames from all its clients and runs them as one batch on one GPU. |
+| `batchnet.py` | `BatchFrameNet`: the FrameNet graph (`experiments/advisor/framenet.py`, the graph the ONNX export and tract run) over a padded batch. It has no host syncs, so each padded shape is one CUDA graph. |
+| `run_ab.sh` | The launcher. It starts the servers, runs K shards per variant against them, waits, and stops the servers. |
+| `../src/remote.rs` | The client. `Model::open("remote:SOCKET")` gives the same `Model` / `Output` as tract. |
+| `../examples/infer_check.rs` | Compares a server with tract on saved frames and on live runs. |
+
+## How it works
+
+- **One server per GPU, or two.** It is written in Python and PyTorch, and loads `v32260_ema.pt` into the training stack's `PolicyValueNet`.
+- **When a batch is sent.** The server sends a batch when one of these holds:
+  - every connected client is waiting (pending or in flight);
+  - the batch reaches `--max-batch` (256);
+  - its oldest frame has waited `--deadline-ms` (2).
+- **Pipelining.** Up to `--inflight` (2) batches are queued on the GPU at once. The next batch is gathered while one runs.
+- **Padding and graphs.**
+  - A batch is sorted by token count. It is split where padding it all to the longest frame would cost more than one more graph replay.
+  - Each group is padded to a `(frames, tokens, candidates)` bucket and runs as that bucket's CUDA graph. Graphs are captured on first use, and all of them share one memory pool.
+  - A shape larger than every bucket runs eagerly.
+- **The `--impl ref` path.** It runs `PolicyValueNet.forward_all` over `features.Ragged` / `collate_ragged`. This is the reference: it is slower, because it syncs on data-dependent shapes.
+- **Precision.** fp32 by default, with TF32 off.
+  - `--dtype tf32` and `--dtype bf16` exist but are not exact.
+  - On the 377 saved frames, the worst logit difference is 0.13 with tf32 and 0.91 with bf16, against 1e-4 in fp32.
+- **Wire format.** Both ends document it (the server's docstring and `src/remote.rs`).
+  - A request is the frame's header, tokens and candidates as little-endian `i32` / `f32`. The privileged features are not sent: they are zero, as they are for tract.
+  - A reply is logits, value, aux and fh.
+- **No fallback.** If the server is gone, a read is short or a batch fails, the client prints the reason and the process exits with code 75.
+  - Records already written stay. Re-running the same command resumes past them.
+  - If no server answers at start, `run_eval` exits with code 2.
+
+## Launch
+
+On the Vast host, the tree is laid out as the crate's path dependencies expect. The adapter and `AlphaDefect-Public` (`python/` plus `engine/catalog`) sit beside `spire-mentor`:
+
+```text
+/root/sts2/sm-gpu/{spire-mentor, fool-cloud/alphadefect-rv1/rust-adapter, AlphaDefect-Public, target}
+cd /root/sts2/sm-gpu/spire-mentor/sts2-rs/crates/sts2-alphadefect
+CARGO_TARGET_DIR=/root/sts2/sm-gpu/target cargo build --release -j 64 --example run_eval --example infer_check
+
+cd /root/sts2/gpu
+PY=/usr/local/bin/python CKPT=/root/sts2/gpu/model/v32260_ema.pt \
+  /root/sts2/sm-gpu/spire-mentor/sts2-rs/crates/sts2-alphadefect/gpu/run_ab.sh \
+  -o ab_out -s 0 -n 2000 -k 300 -m 2 greedy df
+```
+
+- `-k` is the number of shards per variant. `-m` is the number of servers per GPU. `-g 0,1` restricts the run to some GPUs.
+- The variants are `greedy`, `df` (`--draw-first`), `mcts-be` and `mcts-all`.
+- `INFER=tract` plays the same shards on tract, with no servers. This is the baseline.
+- `SERVER_ARGS="--deadline-ms 3"` passes extra flags to every server.
+- If the tree is laid out differently, set these:
+  - `BIN`: the `run_eval` binary;
+  - `ALPHADEFECT_PY`: the `AlphaDefect-Public/python` directory;
+  - `MODEL`, `SEEDS`.
+- Outputs:
+  - `ab_out/<variant>/s<k>.jsonl`: one record per run. It includes `infer` and `model_calls`.
+  - `ab_out/server_<gpu>_<m>.log`: every 30 s, the frames/s, the batch-size histogram, how busy the device queue was, the graph count and the loop's time split.
+  - `ab_out/gpu.log`: nvidia-smi samples.
+- A single server, by hand:
+  - `python infer_server.py --ckpt v32260_ema.pt --device cuda:0 --socket /tmp/ad0.sock`
+  - then `run_eval ... --infer remote:/tmp/ad0.sock`.
+- A self-check and timing against `check_framenet.py`'s frames: `python infer_server.py --ckpt v32260_ema.pt --selftest frames.npy`.
+
+## Measured (2026-11-29, Vast 4×RTX 4090, EPYC 7663 224 vCPU)
+
+**Agreement with tract.**
+
+| Check | Result |
+|---|---|
+| `infer_check`, 377 saved frames | 100 % argmax agreement. Max abs diff: logits 1.2e-4, value 1.0e-5, aux 1.5e-5, fh 4e-6. |
+| `infer_check`, about 2,800 live frames per host | 100 % argmax agreement. Max abs diff: logits 1.4e-4, value 2.2e-5, aux 2.8e-5, fh 5e-6. |
+| Whole runs, RV1 0–1999, greedy | Win and floor equal on every seed (794 wins each). Seed 808 differs by one step: at step 85, tract's top-two gap is 2.9e-6, a tie between equal candidates. |
+| Whole runs, RV1 0–1999, `--draw-first` | Win and floor equal on every seed (781 wins each). Seeds 16 and 808 differ in steps. Seed 480 differs in one reorder taken. |
+| Whole runs, local, RV1 0–49 greedy and 0–27 `--draw-first` | Identical. |
+
+**Throughput (steady state).**
+
+| Setting | Greedy | Draw-first | Mixed A/B |
+|---|---|---|---|
+| tract, 220 processes | about 9,300 runs/h | about 5,800 runs/h¹ | 4,000 runs in 46 min |
+| remote, 2 servers/GPU, 600 workers | 40 runs/s, about 145,000 runs/h | 25 runs/s, about 90,000 runs/h | 6,000 runs in 227 s (32 runs/s) |
+
+¹ Scaled from the mixed job.
+
+- Each server handles about 3,800 frames/s, at a mean batch of 55–65. The GPUs show 75–80 % utilization.
+- With one server per GPU, the Python loop is the limit: about 4,800 frames/s per server.
+- With four servers per GPU, the GPU time-slices between processes, and the total is lower.
+
+## Limits
+
+- **The server's Python loop costs about 100 µs per frame** (read, pack, reply). One server tops out near 5,000 frames/s, which is why there are two per GPU. Going further would take a threaded or native I/O loop, or MPS.
+- **Graph capture.** It takes 8–15 s per server in the first minute (about 150 graphs).
+- **Unix only.** The remote backend is `cfg(unix)`. The in-game advisor (Windows) keeps tract, and `Model::load` is unchanged.
