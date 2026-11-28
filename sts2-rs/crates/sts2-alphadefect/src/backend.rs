@@ -73,6 +73,31 @@ struct RunTrack {
     map: Option<(i64, Value, i64)>,
     /// A shop's card removal screen was asked: `(floor, deck size, gold)` then.
     removal_screen: Option<(i64, usize, i64)>,
+    /// The fight as the last `combat_action` read it: an in-fight select
+    /// replays the move that opened it from here.
+    fight: Option<FightSnap>,
+    /// The picks the brain planned for the open in-fight select, for the
+    /// mod's asks after a pick (`selected_count`).
+    select_plan: Option<SelectPlan>,
+}
+
+/// The fight a `combat_action` read: the grafted run as the host observed
+/// it, the host, the encoder's latches then, and the mod's board.
+#[derive(Clone)]
+struct FightSnap {
+    rm: RunManager,
+    host: Host,
+    globals: Globals,
+    floor: i64,
+    board: Value,
+}
+
+/// The cards the brain picked on an in-fight select, in pick order.
+#[derive(Clone, Debug)]
+struct SelectPlan {
+    floor: i64,
+    picks: Vec<Ident>,
+    head: String,
 }
 
 /// `(floor, deck size, gold)` of a request.
@@ -313,6 +338,19 @@ impl RunTrack {
 }
 
 impl RunTrack {
+    /// Keep the fight a `combat_action` just read (its host and latches as
+    /// the read left them), for an in-fight select that follows.
+    fn snap_fight(&mut self, rm: &RunManager, state: &Value) {
+        self.fight = Some(FightSnap {
+            rm: rm.clone(),
+            host: self.host.clone(),
+            globals: Globals::save(),
+            floor: get(state, "floor").as_i64().unwrap_or(-1),
+            board: state.clone(),
+        });
+        self.select_plan = None;
+    }
+
     /// Start over: a fresh host and fresh encoder latches.
     fn restart(&mut self, key: Option<(Value, String)>) {
         *self = Self {
@@ -431,6 +469,9 @@ fn deck_card_key(c: &sts2_core::cards::Card) -> Value {
 /// through it.
 #[must_use]
 pub fn candidate_key(rm: &RunManager, a: &RunAction) -> Value {
+    if let Some(k) = choice_key(rm, a) {
+        return k;
+    }
     let v = sts2_wire::emit::run_action_to_value(a);
     let action = py::str_of(get(&v, "action"));
     let idx = get(&v, "idx").as_u64().map(|i| i as usize);
@@ -776,6 +817,7 @@ fn tag(mut advice: Value, read: Option<&Read>, state: &Value, in_fight: bool) ->
     if let Some(note) = advice.get("note").and_then(Value::as_str) {
         let note = match note.strip_prefix(INSTINCT_TAG) {
             Some(rest) => format!("{NOTE_TAG}{rest}"),
+            None if note.starts_with(NOTE_TAG) => note.to_string(),
             None => format!("{note} · {NOTE_TAG}"),
         };
         advice["note"] = json!(note);
@@ -882,14 +924,13 @@ impl AlphaDefect {
         match advice_for {
             "combat_action" => return self.combat(model, t, state, ctx),
             "card_select" if !get(state, "combat").is_null() => {
-                return Err(unavailable(tr(
-                    "AlphaDefect does not read in-fight choices yet",
-                )))
+                return self.fight_select(model, t, state, None);
             }
             "card_reward" if sts2_advisor::screen_advice::is_fight_offer(state) => {
-                return Err(unavailable(tr(
-                    "AlphaDefect does not read in-fight choices yet",
-                )))
+                // A card generated into the fight (a card potion's offer):
+                // the in-fight select it is.
+                let select = sts2_advisor::screen_advice::fight_offer_as_select(state);
+                return self.fight_select(model, t, &select, None);
             }
             "treasure" => {
                 let offered: Vec<&Value> = py::list(state, "options")
@@ -1029,9 +1070,11 @@ impl AlphaDefect {
         let (mut fight, wire, _remap) = combat_fight_remapped(state, cfg, ctx.mirror)
             .map_err(|e| InstinctError::Failed("ValueError".into(), e.to_string()))?;
         restore_pets(&mut fight, state);
+        crate::turn_history::seed(&mut fight, state);
         let room = room_kind(state);
         enter_live_combat(&mut rm, fight, state, room);
         let (pick, read) = self.read_fight(model, t, state, &mut rm, room)?;
+        t.snap_fight(&rm, state);
         let advice = sts2_advisor::combat_advice::instinct_combat_advice(&pick, state, &wire)
             .map_err(unavailable)?;
         let mut advice = tag(advice, Some(&read), state, true);
@@ -1096,6 +1139,56 @@ impl AlphaDefect {
         lock(&self.last).clone()
     }
 
+    /// The turn plan's engine trace ([`plan_line`]) from the fight the last
+    /// fight read stood on, its pick first (the fidelity check follows the
+    /// reference run along it). The fight's board is named by its engine
+    /// state: the hand in engine order, the belt's held potions.
+    #[must_use]
+    pub fn last_plan_trace(&self) -> Option<Vec<Value>> {
+        let model = self.model(&mut Vec::new()).ok()?;
+        let (pick, read) = self.last()?;
+        if read.kind != "Combat" {
+            return None;
+        }
+        let t = lock(&self.run);
+        let snap = t.fight.as_ref()?;
+        let st = snap.rm.combat.as_ref()?;
+        let hand: Vec<Value> = st
+            .player
+            .hand
+            .iter()
+            .map(|&u| {
+                json!({"id": sts2_core::card_by_uid(&st.cards, u)
+                    .map_or("?", |c| c.card_id.to_python_name())})
+            })
+            .collect();
+        let wire = json!({"deck": {"hand": (0..hand.len()).map(|i| json!({"stable_idx": i})).collect::<Vec<_>>()}});
+        let potions: Vec<Value> = st
+            .player
+            .potions
+            .iter()
+            .enumerate()
+            .map(|(j, k)| {
+                let slot = st
+                    .player
+                    .potion_slot_indices
+                    .get(j)
+                    .map_or(j, |&s| usize::from(s));
+                json!({"slot": slot, "id": k.python_name()})
+            })
+            .collect();
+        let enemies: Vec<Value> = st.enemy_uids.iter().map(|_| json!({})).collect();
+        let state = json!({"hand": hand, "potions": potions, "enemies": enemies});
+        let first = snap.host.actions().get(pick.best).copied()?;
+        let best = sts2_advisor::turn_plan::PlanWalk::new(&wire, &state)
+            .to_step(&combat_form(&sts2_wire::emit::run_action_to_value(&first)))?;
+        plan_line(
+            &model, &snap.host, &snap.rm, &state, &wire, pick.best, &best,
+        )
+        .ok()
+        .map(|(_, trace)| trace)
+    }
+
     /// Forget the last read (before a request whose read is wanted).
     pub fn clear_last(&self) {
         *lock(&self.last) = None;
@@ -1114,6 +1207,7 @@ impl AlphaDefect {
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<(Pick, Read), InstinctError> {
         restore_pets(&mut fight, state);
+        crate::turn_history::seed(&mut fight, state);
         let model = self.model(log).map_err(unavailable)?;
         let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
         let mut guard = lock(&self.run);
@@ -1124,6 +1218,9 @@ impl AlphaDefect {
         let room = sts2_advisor::instinct_combat::room_kind(state);
         sts2_advisor::instinct_combat::enter_live_combat(&mut rm, fight, state, room);
         let out = self.read_fight(&model, t, state, &mut rm, room);
+        if out.is_ok() {
+            t.snap_fight(&rm, state);
+        }
         t.last_screen = Some("combat_action".into());
         out
     }
@@ -1236,6 +1333,128 @@ fn annotate_screen(advice: &mut Value, read: &Read) {
     advice["timing_ms"] = Value::Object(timing);
 }
 
+/// A card's identity on a select: its id, and whether it is upgraded.
+pub type Ident = (sts2_core::cards::CardId, bool);
+
+/// The identity of option `o` of the fight's open choice (a card the
+/// option holds reads its own upgrade).
+fn option_ident(st: &sts2_core::CombatState, o: &sts2_core::ChoiceOption) -> Ident {
+    let card = o
+        .card_uid
+        .and_then(|u| sts2_core::card_by_uid(&st.cards, u));
+    card.map_or((o.card_id, o.upgraded), |c| {
+        (c.card_id, c.upgraded || c.extra_upgrades > 0)
+    })
+}
+
+/// The identity of a mod card (`id`, `upgrade_level` / `upgraded`).
+fn mod_ident(c: &Value) -> Option<Ident> {
+    let id = py::str_of(get(c, "id"));
+    let id = sts2_content::names::card_id_from_str(id.rsplit('.').next().unwrap_or(&id))?;
+    let up = py::int_of(get(c, "upgrade_level")) > 0 || truthy(get(c, "upgraded"));
+    Some((id, up))
+}
+
+/// What candidate `a` picks on the fight's open choice: the option's card
+/// identity, or `"confirm"`; `None` for anything else.
+#[must_use]
+pub fn choice_key(rm: &RunManager, a: &RunAction) -> Option<Value> {
+    let RunAction::CombatResolveChoice { option } = a else {
+        return None;
+    };
+    let Some(i) = option else {
+        return Some(json!("confirm"));
+    };
+    let st = rm.combat.as_ref()?;
+    let o = st.pending_choice.as_ref()?.options.get(*i)?;
+    let (id, up) = option_ident(st, o);
+    Some(json!({"choose": [id.to_python_name(), up]}))
+}
+
+/// The open choice's options are cards the fight already holds (a hand or
+/// pile select): its outcome does not hang on a roll the rebuild cannot
+/// know, so a plan may go through it.
+fn choice_is_certain(st: &sts2_core::CombatState) -> bool {
+    let Some(pc) = st.pending_choice.as_ref() else {
+        return false;
+    };
+    let p = &st.player;
+    !pc.options.is_empty()
+        && pc.options.iter().all(|o| {
+            o.card_uid.is_some_and(|u| {
+                p.hand.contains(&u)
+                    || p.draw.contains(&u)
+                    || p.discard.contains(&u)
+                    || p.exhaust.contains(&u)
+            })
+        })
+}
+
+/// A plan step's name for a card outside the hand: the mod board's own name
+/// for a card of that identity in its piles, else the id.
+fn pile_card_label(state: &Value, ident: Ident) -> String {
+    for pile in ["draw_pile", "discard_pile", "exhaust_pile"] {
+        let p = get(state, pile);
+        let cards = if p.is_array() { p } else { get(p, "cards") };
+        for c in py::as_list(cards) {
+            if mod_ident(c) == Some(ident) && truthy(get(c, "name")) {
+                return py::str_of(get(c, "name"));
+            }
+        }
+    }
+    ident.0.to_python_name().to_string()
+}
+
+/// The model's greedy picks through the choice `sim` stands on (the host has
+/// not observed it yet): the option indices picked, in order, or `None`
+/// when the host offers something other than the choice's picks.
+fn greedy_choice(
+    model: &Model,
+    h: &mut Host,
+    sim: &mut RunManager,
+) -> Result<Option<Vec<usize>>, String> {
+    let mut picked = Vec::new();
+    for _ in 0..MAX_CHOICE_PICKS {
+        let f = h.observe(sim, true)?;
+        if f.kind != "CardSelect" {
+            return Ok(None);
+        }
+        let i = model.eval(&f.frame)?.argmax();
+        let Some(&a) = h.actions().get(i) else {
+            return Ok(None);
+        };
+        let RunAction::CombatResolveChoice { option } = a else {
+            return Ok(None);
+        };
+        h.step(sim, i)?;
+        if let Some(o) = option {
+            picked.push(o);
+        }
+        let open = sim
+            .combat
+            .as_ref()
+            .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
+        if option.is_none() || !open {
+            return Ok(Some(picked));
+        }
+    }
+    Ok(None)
+}
+
+/// The fight's board as the plan walk compares it (`get_state`), on an
+/// open choice too: the bridge form of a fight on a choice is the choice.
+fn board_view(st: &sts2_core::CombatState) -> Value {
+    if st.pending_choice.is_none() {
+        return sts2_core::parity::combat_state_to_bridge_state(st);
+    }
+    let mut c = st.clone();
+    c.pending_choice = None;
+    sts2_core::parity::combat_state_to_bridge_state(&c)
+}
+
+/// A select's picks at most (a hand of 10, and its confirm).
+const MAX_CHOICE_PICKS: usize = 12;
+
 /// The model's greedy rollout through this turn, mapped onto the hand
 /// (`instinct_combat::combat_plan`'s walk, on the AlphaDefect host).
 fn combat_plan(
@@ -1247,69 +1466,677 @@ fn combat_plan(
     pick: &Pick,
     best: &Value,
 ) -> Result<Vec<Value>, String> {
+    Ok(plan_line(model, host, rm, state, wire, pick.best, best)?.0)
+}
+
+/// [`combat_plan`], and per step what it does in the engine (the fidelity
+/// check follows the reference run along it): a move's combat-form action,
+/// a choice's picks (`{"choose": [option keys]}`, as [`choice_key`]).
+///
+/// A move that opens an in-fight choice of cards the fight holds (a hand
+/// or pile select) is followed by the model's picks on the host's own
+/// select frames, as one `choose` step, and the line goes on when the hand
+/// after the choice is still certain ([`PlanWalk::advance_choice`]). A
+/// choice among generated cards (a roll the rebuild cannot know) ends the
+/// plan after the move that opened it.
+///
+/// # Errors
+///
+/// The host cannot encode a position on the line, or the model fails.
+pub fn plan_line(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    state: &Value,
+    wire: &Value,
+    first: usize,
+    best: &Value,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     use sts2_advisor::turn_plan::{first_step, same_move, PlanWalk, MAX_PLAN_STEPS};
     use sts2_core::parity::combat_state_to_bridge_state;
     if !best.is_object() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let lone = first_step(best, state);
     let alone = || lone.clone().into_iter().collect::<Vec<_>>();
     let saved = Globals::save();
-    let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<Vec<Value>, String> {
-        let mut walk = PlanWalk::new(wire, state);
-        let mut sim = rm.clone();
-        let mut h = host.clone();
-        let mut choice = pick.best;
-        for ply in 0..MAX_PLAN_STEPS {
-            let Some(a) = h.actions().get(choice).cloned() else {
-                break;
-            };
-            let action = combat_form(&sts2_wire::emit::run_action_to_value(&a));
-            let Some(step) = walk.to_step(&action) else {
-                break;
-            };
-            if ply == 0 && !same_move(&step, best) {
-                break;
+    let got = std::panic::catch_unwind(AssertUnwindSafe(
+        || -> Result<(Vec<Value>, Vec<Value>), String> {
+            let mut walk = PlanWalk::new(wire, state);
+            let mut trace = Vec::new();
+            let mut sim = rm.clone();
+            let mut h = host.clone();
+            let mut choice = first;
+            for ply in 0..MAX_PLAN_STEPS {
+                let Some(a) = h.actions().get(choice).cloned() else {
+                    break;
+                };
+                let action = combat_form(&sts2_wire::emit::run_action_to_value(&a));
+                let Some(step) = walk.to_step(&action) else {
+                    break;
+                };
+                if ply == 0 && !same_move(&step, best) {
+                    break;
+                }
+                walk.push(step);
+                trace.push(action.clone());
+                if walk.done || a == RunAction::EndTurn {
+                    break;
+                }
+                let before = sim
+                    .combat
+                    .as_ref()
+                    .map_or_else(|| json!({}), combat_state_to_bridge_state);
+                if h.step(&mut sim, choice).is_err() {
+                    walk.steps.pop();
+                    trace.pop();
+                    break;
+                }
+                let Some(after) = sim.combat.as_ref().filter(|s| !s.is_over) else {
+                    break;
+                };
+                let after_state = board_view(after);
+                if after.pending_choice.is_none() {
+                    walk.advance(&action, &before, &after_state, None);
+                } else if choice_is_certain(after) {
+                    // The move itself, as any other; then its choice.
+                    walk.advance(&action, &before, &after_state, None);
+                    if walk.done {
+                        break;
+                    }
+                    let open = after.clone();
+                    let pc = open.pending_choice.clone().expect("an open choice");
+                    let Some(picks) = greedy_choice(model, &mut h, &mut sim)? else {
+                        break;
+                    };
+                    let mut named = Vec::new();
+                    let mut keys = Vec::new();
+                    let mut from_hand = Vec::new();
+                    for &o in &picks {
+                        let Some(opt) = pc.options.get(o) else {
+                            break;
+                        };
+                        let ident = option_ident(&open, opt);
+                        keys.push(json!({"choose": [ident.0.to_python_name(), ident.1]}));
+                        let hand = opt
+                            .card_uid
+                            .and_then(|u| open.player.hand.iter().position(|&x| x == u));
+                        if let Some(ei) = hand {
+                            from_hand.push(ei);
+                        }
+                        let label = if hand.is_some() {
+                            String::new()
+                        } else {
+                            pile_card_label(state, ident)
+                        };
+                        named.push((hand, label));
+                    }
+                    if keys.is_empty() && !picks.is_empty() {
+                        break;
+                    }
+                    let Some(step) = walk.choice_step(&named) else {
+                        break;
+                    };
+                    walk.push(step);
+                    trace.push(json!({"choose": keys}));
+                    if walk.done {
+                        break;
+                    }
+                    let Some(now) = sim
+                        .combat
+                        .as_ref()
+                        .filter(|s| !s.is_over && s.pending_choice.is_none())
+                    else {
+                        break;
+                    };
+                    walk.advance_choice(&board_view(&open), &board_view(now), &from_hand);
+                } else {
+                    // A roll the rebuild cannot know: the move is the last
+                    // certain step.
+                    break;
+                }
+                if walk.done {
+                    break;
+                }
+                let f = h.observe(&mut sim, true)?;
+                if f.kind != "Combat" {
+                    break;
+                }
+                choice = model.eval(&f.frame)?.argmax();
             }
-            walk.push(step);
-            if walk.done || a == RunAction::EndTurn {
-                break;
-            }
-            let before = sim
-                .combat
-                .as_ref()
-                .map_or_else(|| json!({}), combat_state_to_bridge_state);
-            if h.step(&mut sim, choice).is_err() {
-                walk.steps.pop();
-                break;
-            }
-            let Some(after) = sim.combat.as_ref().filter(|s| !s.is_over) else {
-                break;
-            };
-            let result = sts2_wire::emit::pending_choice(after).map(|_| "pending_choice");
-            walk.advance(
-                &action,
-                &before,
-                &combat_state_to_bridge_state(after),
-                result,
-            );
-            if walk.done {
-                break;
-            }
-            let f = h.observe(&mut sim, true)?;
-            if f.kind != "Combat" {
-                break;
-            }
-            choice = model.eval(&f.frame)?.argmax();
-        }
-        Ok(if walk.steps.is_empty() {
-            alone()
-        } else {
-            walk.steps
-        })
-    }));
+            Ok(if walk.steps.is_empty() {
+                (alone(), Vec::new())
+            } else {
+                (walk.steps, trace)
+            })
+        },
+    ));
     saved.restore();
     got.unwrap_or_else(|_| Err("the plan's rollout panicked".into()))
+}
+
+/// The engine option -> mod card position map of the open choice in `st`,
+/// matching each option to the next unused offered card of its identity;
+/// `None` unless the two sides offer the same cards. A choice among
+/// generated cards (no option holds a card of the fight) takes the mod's
+/// offered cards in place of the rebuild's roll.
+fn match_options(st: &mut sts2_core::CombatState, want: &[Ident]) -> Option<Vec<usize>> {
+    let pc = st.pending_choice.as_ref()?;
+    if pc.options.len() != want.len() || !pc.picked.is_empty() {
+        return None;
+    }
+    if pc.options.iter().all(|o| o.card_uid.is_none()) {
+        let pc = st.pending_choice.as_mut()?;
+        for (o, &(id, up)) in pc.options.iter_mut().zip(want) {
+            o.card_id = id;
+            o.upgraded = up;
+        }
+        return Some((0..want.len()).collect());
+    }
+    let mut used = vec![false; want.len()];
+    let mut out = Vec::with_capacity(want.len());
+    for o in &pc.options {
+        let k = option_ident(st, o);
+        let j = (0..want.len()).find(|&j| !used[j] && want[j] == k)?;
+        used[j] = true;
+        out.push(j);
+    }
+    Some(out)
+}
+
+/// The id a select's `source_model` and an opener share (`TOUCH_OF_INSANITY`,
+/// `TouchOfInsanity`).
+fn source_norm(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// A move of the last board that opened the mod's select, replayed.
+struct Opened {
+    host: Host,
+    rm: RunManager,
+    /// Engine option -> position in the request's `cards`.
+    map: Vec<usize>,
+    /// What opened it (`card:ID` / `potion:ID`, `hook:ID`).
+    opener: String,
+    /// The encoder's latches the choice is encoded with.
+    globals: Globals,
+}
+
+impl AlphaDefect {
+    /// An in-fight `card_select` (a hand select, a pile grid, a generated
+    /// offer): the move that opened it is replayed from the fight's last
+    /// board ([`RunTrack::snap_fight`]) on the host, which stands on the
+    /// engine's own choice as AlphaDefect saw such choices in training; the
+    /// model picks greedily through it and the picks are mapped onto the
+    /// offered cards. A pick-N select asked again after a pick continues
+    /// the planned set.
+    fn fight_select(
+        &self,
+        model: &Model,
+        t: &mut RunTrack,
+        state: &Value,
+        fight: Option<sts2_core::CombatState>,
+    ) -> Result<Value, InstinctError> {
+        use sts2_advisor::advisor_mirror::{confirm_selection_answer, selected_count};
+        let t0 = Instant::now();
+        let cards: Vec<Value> = py::list(state, "cards").to_vec();
+        let floor = get(state, "floor").as_i64().unwrap_or(-1);
+        if selected_count(state) > 0 {
+            let Some(plan) = t.select_plan.clone().filter(|p| p.floor == floor) else {
+                return Err(unavailable(tr(
+                    "AlphaDefect did not plan this select's earlier picks",
+                )));
+            };
+            let taken = usize::try_from(selected_count(state)).unwrap_or(0);
+            let next = plan.picks.iter().skip(taken).find_map(|want| {
+                cards
+                    .iter()
+                    .position(|c| mod_ident(c).as_ref() == Some(want))
+            });
+            let mut advice = match next {
+                Some(j) => {
+                    let labels: Vec<String> = cards.iter().map(card_label).collect();
+                    let rows: Vec<Value> = cards
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            json!({"action": "choose", "index": c.get("index").cloned().unwrap_or(json!(i)),
+                                   "label": labels[i], "is_best": i == j})
+                        })
+                        .collect();
+                    json!({"note": trf("{head} · pick {k} of {total}", &[
+                                ("head", &plan.head), ("k", &(taken + 1)), ("total", &plan.picks.len())]),
+                           "options": rows,
+                           "best": {"action": "choose",
+                                    "index": cards[j].get("index").cloned().unwrap_or(json!(j)),
+                                    "label": labels[j]}})
+                }
+                None => confirm_selection_answer(state),
+            };
+            advice = tag(advice, None, state, true);
+            return Ok(advice);
+        }
+        let want: Vec<Ident> = cards
+            .iter()
+            .map(mod_ident)
+            .collect::<Option<_>>()
+            .ok_or_else(|| unavailable(tr("an offered card AlphaDefect's engine does not know")))?;
+        let source = source_norm(&py::str_of(get(state, "source_model")));
+        let source = (!source.is_empty() && source != "NULL").then_some(source);
+        let opened = match source.as_deref().and_then(turn_start_choice) {
+            // A turn's hook opened it: no move to replay; the fight as the
+            // select shows it, on the hook's choice.
+            Some(kind) => self.inject_select(t, state, &want, kind, fight)?,
+            None => Self::replay_select(t, state, &want, source.as_deref(), floor)?,
+        };
+        let Opened {
+            mut host,
+            mut rm,
+            map,
+            opener,
+            globals,
+        } = opened;
+        // The choice's frame, as the host encodes it (the step counters move:
+        // the opener was a decision of the run).
+        globals.restore();
+        // The block describes the game at the choice (its fight counts).
+        let block = crate::overrides::Block::of(state);
+        if let Some(b) = &block {
+            b.apply_run(&mut rm);
+        }
+        let mut f = host.observe(&mut rm, true).map_err(unavailable)?;
+        if let Some(b) = &block {
+            b.apply_frame(&mut f.frame);
+        }
+        if f.kind != "CardSelect" {
+            globals.restore();
+            return Err(unavailable(trf(
+                "the rebuilt run stands at {dtype}, not this screen",
+                &[("dtype", &decision_type(&f.kind))],
+            )));
+        }
+        let out = model.eval(&f.frame).map_err(unavailable)?;
+        let ms_model = t0.elapsed().as_secs_f64() * 1000.0;
+        let pick = pick_of(&host, &f.kind, &out, ms_model).map_err(unavailable)?;
+        let actions = host.actions().to_vec();
+        let keys = if self.keyed {
+            actions
+                .iter()
+                .map(|a| choice_key(&rm, a).unwrap_or_else(|| candidate_key(&rm, a)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let read = Read {
+            keys,
+            frame: FrameCopy::of(&f.frame),
+            out: out.clone(),
+            kind: f.kind.clone(),
+            next_value: None,
+            ms_model,
+            ms_lookahead: 0.0,
+        };
+        let after_first = (host.clone(), Globals::save());
+        // The rest of the set: the model's greedy picks on the host.
+        let first_action = actions[out.argmax()];
+        let mut picks: Vec<usize> = Vec::new();
+        if let RunAction::CombatResolveChoice { option: Some(o) } = first_action {
+            picks.push(o);
+            let mut h = host.clone();
+            let mut sim = rm.clone();
+            let open = h.step(&mut sim, out.argmax()).is_ok()
+                && sim
+                    .combat
+                    .as_ref()
+                    .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
+            if open {
+                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim) {
+                    picks.extend(more);
+                }
+            }
+        }
+        // The run's host and latches stand on the choice, as after a frame
+        // the run encoded.
+        after_first.1.restore();
+        t.host = after_first.0;
+        t.observed = true;
+        let picked: Vec<usize> = picks.iter().filter_map(|&o| map.get(o).copied()).collect();
+        let probs = &pick.probs;
+        let labels: Vec<String> = cards.iter().map(card_label).collect();
+        let value = f64::from(out.value);
+        let mut rows: Vec<Value> = Vec::new();
+        for (j, c) in cards.iter().enumerate() {
+            let cands: Vec<usize> = actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    matches!(a, RunAction::CombatResolveChoice { option: Some(o) } if map.get(*o) == Some(&j))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let p: f64 = cands.iter().map(|&i| probs[i]).sum();
+            let mut row = json!({"action": "choose",
+                                 "index": c.get("index").cloned().unwrap_or(json!(j)),
+                                 "label": labels[j], "is_best": picked.contains(&j),
+                                 "prob": py::round(p, 4), "visit_share": py::round(p, 4)});
+            if let Some(fh) = cands.first().and_then(|&i| out.fh.get(i)) {
+                row["dv"] = r4(f64::from(fh[0]));
+                row["ev"] = r4(value + f64::from(fh[0]));
+            }
+            rows.push(row);
+        }
+        if let Some(i) = actions
+            .iter()
+            .position(|a| *a == RunAction::CombatResolveChoice { option: None })
+        {
+            let p = probs[i];
+            rows.push(json!({"action": "skip", "label": tr("select none"),
+                             "is_best": picked.is_empty(),
+                             "prob": py::round(p, 4), "visit_share": py::round(p, 4)}));
+        }
+        rows.sort_by(|a, b| {
+            let p = |r: &Value| r["prob"].as_f64().unwrap_or(0.0);
+            p(b).total_cmp(&p(a))
+        });
+        let best = match picked.first() {
+            Some(&j) => json!({"action": "choose",
+                               "index": cards[j].get("index").cloned().unwrap_or(json!(j)),
+                               "label": labels[j]}),
+            None => json!({"action": "skip", "label": tr("select none")}),
+        };
+        let top = picked
+            .first()
+            .and_then(|&j| rows.iter().find(|r| r["label"] == json!(labels[j])))
+            .and_then(|r| r["prob"].as_f64())
+            .unwrap_or_else(|| probs.get(out.argmax()).copied().unwrap_or(0.0));
+        let head = format!("{NOTE_TAG} · {}", tr("in-fight select"));
+        let mut note = format!(
+            "{head} · {:.0}% · {:.0} ms",
+            100.0 * top,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        if picked.len() > 1 {
+            let set: Vec<&str> = picked.iter().map(|&j| labels[j].as_str()).collect();
+            note.push_str(" · ");
+            note.push_str(&trf("picks {cards}", &[("cards", &set.join(" + "))]));
+        }
+        let mut advice = json!({"note": note, "options": rows, "best": best,
+                                "opened_by": opener});
+        advice = tag(advice, Some(&read), state, true);
+        advice["timing_ms"] = json!({"model": py::round(ms_model, 1)});
+        t.select_plan = Some(SelectPlan {
+            floor,
+            picks: picked.iter().map(|&j| want[j]).collect(),
+            head,
+        });
+        *lock(&self.last) = Some((pick, read));
+        Ok(advice)
+    }
+
+    /// The select replayed from the fight's last board ([`Self::replay_opener`]).
+    fn replay_select(
+        t: &RunTrack,
+        state: &Value,
+        want: &[Ident],
+        source: Option<&str>,
+        floor: i64,
+    ) -> Result<Opened, InstinctError> {
+        let Some(snap) = t.fight.as_ref().filter(|s| s.floor == floor) else {
+            return Err(unavailable(tr(
+                "AlphaDefect has no board of this fight to replay the choice from",
+            )));
+        };
+        let embedded = get(state, "combat");
+        if let (Some(a), Some(b)) = (
+            get(embedded, "round").as_i64(),
+            get(&snap.board, "round").as_i64(),
+        ) {
+            if a != b {
+                return Err(unavailable(tr(
+                    "the choice opened on another turn than the fight's last board",
+                )));
+            }
+        }
+        let source_target = get(state, "source_target_index").as_u64();
+        Self::replay_opener(snap, want, source, source_target)
+    }
+
+    /// A select a turn's hook opened (Toasty Mittens', Tyranny's exhaust,
+    /// Tools of the Trade's discard, Gambling Chip's mulligan, Entropy's
+    /// transform): the fight as the select's embedded board shows it (or
+    /// `fight`, the fidelity check's engine state), rebuilt as a fight
+    /// request is, with the hook's choice open over the offered hand cards.
+    fn inject_select(
+        &self,
+        t: &mut RunTrack,
+        state: &Value,
+        want: &[Ident],
+        kind: sts2_core::ChoiceKind,
+        fight: Option<sts2_core::CombatState>,
+    ) -> Result<Opened, InstinctError> {
+        use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
+        let mut board = get(state, "combat").clone();
+        if let Some(b) = board.as_object_mut() {
+            for k in ["run_state", "seed", "act", "floor", "game_version"] {
+                if let Some(v) = state.get(k) {
+                    b.entry(k).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
+        configure(&mut rm);
+        let mut fight = match fight {
+            Some(f) => f,
+            None => {
+                let cfg = RecommendConfig::default();
+                combat_fight_remapped(&board, &cfg, None)
+                    .map_err(|e| unavailable(e.to_string()))?
+                    .0
+            }
+        };
+        restore_pets(&mut fight, &board);
+        crate::turn_history::seed(&mut fight, state);
+        fight.pending_choice = None;
+        // The offered cards, as the hand holds them (hand order).
+        let mut used = vec![false; want.len()];
+        let mut options = Vec::new();
+        for &u in &fight.player.hand {
+            let Some(c) = sts2_core::card_by_uid(&fight.cards, u) else {
+                continue;
+            };
+            let k = (c.card_id, c.upgraded || c.extra_upgrades > 0);
+            if let Some(j) = (0..want.len()).find(|&j| !used[j] && want[j] == k) {
+                used[j] = true;
+                options.push(sts2_core::ChoiceOption {
+                    card_id: k.0,
+                    upgraded: k.1,
+                    card_uid: Some(u),
+                    source_pile: Some(sts2_core::cards::PileKind::Hand),
+                });
+            }
+        }
+        if used.iter().any(|u| !u) {
+            return Err(unavailable(tr(
+                "the offered cards are not in the fight's hand",
+            )));
+        }
+        let n = options.len();
+        let count = |k: &str, d: usize| {
+            get(state, k)
+                .as_u64()
+                .map_or(d, |v| usize::try_from(v).unwrap_or(d))
+                .min(n)
+        };
+        let max_select = count("max_select", 1).max(1);
+        let min_select = count("min_select", 1).min(max_select);
+        fight.pending_choice = Some(sts2_core::PendingChoice {
+            kind,
+            options,
+            min_select: u8::try_from(min_select).unwrap_or(u8::MAX),
+            max_select: u8::try_from(max_select).unwrap_or(u8::MAX),
+            can_skip: min_select == 0,
+            ..Default::default()
+        });
+        let room = room_kind(&board);
+        enter_live_combat(&mut rm, fight, &board, room);
+        t.history(state).apply(&mut rm);
+        let Some(map) = rm.combat.as_mut().and_then(|c| match_options(c, want)) else {
+            return Err(unavailable(tr(
+                "the offered cards are not in the fight's hand",
+            )));
+        };
+        Ok(Opened {
+            host: t.host.clone(),
+            rm,
+            map,
+            opener: format!("hook:{kind:?}"),
+            globals: Globals::save(),
+        })
+    }
+
+    /// An in-fight `card_select` with the fight given as an engine state
+    /// (the fidelity check): `fight` stands in for the select's embedded
+    /// board where the select is a turn hook's, rebuilt rather than replayed.
+    ///
+    /// # Errors
+    ///
+    /// As [`ExternalBrain::advise`].
+    pub fn advise_fight_select(
+        &self,
+        state: &Value,
+        fight: Option<sts2_core::CombatState>,
+        log: &mut Vec<(&'static str, String)>,
+    ) -> Result<Value, InstinctError> {
+        let model = self.model(log).map_err(unavailable)?;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let mut guard = lock(&self.run);
+        let t = Self::track_for(&mut guard, state);
+        t.note_request(state, "card_select");
+        let out = self.fight_select(&model, t, state, fight);
+        t.last_screen = Some("card_select".into());
+        out
+    }
+
+    /// The move of `snap`'s board that opens the select offering `want`:
+    /// each play and potion the host offers there (those `source` names,
+    /// at `target`, when the mod names them) replayed on a copy; the one
+    /// whose engine choice offers the same cards. Several different moves
+    /// that open the same choice are a guess, not an answer.
+    fn replay_opener(
+        snap: &FightSnap,
+        want: &[Ident],
+        source: Option<&str>,
+        target: Option<u64>,
+    ) -> Result<Opened, InstinctError> {
+        let Some(st) = snap.rm.combat.as_ref() else {
+            return Err(unavailable(tr(
+                "AlphaDefect has no board of this fight to replay the choice from",
+            )));
+        };
+        let mut found: Vec<Opened> = Vec::new();
+        // The mod's target first (its index may frame the roster otherwise
+        // than the engine's): the first replay of an opener stands for it.
+        let aimed_at = |a: &RunAction| match *a {
+            RunAction::PlayCard {
+                target: Some(t), ..
+            }
+            | RunAction::DrinkPotion {
+                target: Some(t), ..
+            } => Some(u64::from(t)),
+            _ => None,
+        };
+        let mut order: Vec<usize> = (0..snap.host.actions().len()).collect();
+        order.sort_by_key(|&i| target.is_some() && aimed_at(&snap.host.actions()[i]) != target);
+        for i in order {
+            let a = &snap.host.actions()[i];
+            let opener = match *a {
+                RunAction::PlayCard { hand_idx, .. } => {
+                    let Some(c) = st
+                        .player
+                        .hand
+                        .get(hand_idx)
+                        .and_then(|&u| sts2_core::card_by_uid(&st.cards, u))
+                    else {
+                        continue;
+                    };
+                    format!("card:{}", c.card_id.to_python_name())
+                }
+                RunAction::DrinkPotion { potion_slot, .. } => {
+                    let Some(k) = st.player.potions.get(potion_slot) else {
+                        continue;
+                    };
+                    format!("potion:{}", k.python_name())
+                }
+                _ => continue,
+            };
+            let id = opener.split(':').nth(1).unwrap_or("");
+            if source.is_some_and(|s| source_norm(id) != s) {
+                continue;
+            }
+            snap.globals.restore();
+            let mut host = snap.host.clone();
+            let mut rm = snap.rm.clone();
+            let stepped = std::panic::catch_unwind(AssertUnwindSafe(|| host.step(&mut rm, i)));
+            if !matches!(stepped, Ok(Ok(()))) {
+                continue;
+            }
+            let Some(map) = rm
+                .combat
+                .as_mut()
+                .filter(|c| !c.is_over)
+                .and_then(|c| match_options(c, want))
+            else {
+                continue;
+            };
+            if found.iter().any(|f| f.opener == opener) {
+                continue;
+            }
+            found.push(Opened {
+                host,
+                rm,
+                map,
+                opener,
+                globals: snap.globals.clone(),
+            });
+        }
+        snap.globals.restore();
+        match found.len() {
+            0 => Err(unavailable(tr(
+                "no move of the fight's last board opens this choice",
+            ))),
+            1 => Ok(found.pop().expect("one")),
+            _ => Err(unavailable(tr(
+                "several moves of the fight's last board open this choice",
+            ))),
+        }
+    }
+}
+
+/// The choice a turn's hook opens, by the select's `source_model`
+/// ([`source_norm`]ed): the hand selects the engine's turn-start hooks park
+/// (`card_select::TURN_START_*_SOURCES`, the encoder's `add_select_prompt`).
+fn turn_start_choice(source: &str) -> Option<sts2_core::ChoiceKind> {
+    use sts2_core::ChoiceKind as K;
+    Some(match source {
+        "TOASTYMITTENS" | "TYRANNY" | "TYRANNYPOWER" => K::ExhaustFromHand,
+        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => K::DiscardFromHand,
+        "GAMBLINGCHIP" => K::DiscardFromHandAndDraw,
+        "ENTROPY" | "ENTROPYPOWER" => K::EntropyTransformInHand,
+        _ => return None,
+    })
+}
+
+/// A select card's label: its name, else its id.
+fn card_label(c: &Value) -> String {
+    for k in ["name", "id"] {
+        if truthy(get(c, k)) {
+            return py::str_of(get(c, k));
+        }
+    }
+    "?".into()
 }
 
 impl ExternalBrain for AlphaDefect {
@@ -1387,6 +2214,84 @@ impl ExternalBrain for AlphaDefect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn choice(options: &[(sts2_core::cards::CardId, bool, bool)]) -> sts2_core::CombatState {
+        sts2_core::CombatState {
+            pending_choice: Some(sts2_core::PendingChoice {
+                kind: sts2_core::ChoiceKind::CardSelect,
+                options: options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(card_id, upgraded, held))| sts2_core::ChoiceOption {
+                        card_id,
+                        upgraded,
+                        card_uid: held.then(|| {
+                            sts2_core::CardUid::new(u32::try_from(i).unwrap() + 40).unwrap()
+                        }),
+                        source_pile: None,
+                    })
+                    .collect(),
+                min_select: 1,
+                max_select: 1,
+                can_skip: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The engine's options meet the offered cards by identity, in order;
+    /// a generated offer takes the mod's cards; another offer is no match.
+    #[test]
+    fn a_choices_options_map_onto_the_offered_cards() {
+        use sts2_core::cards::CardId as C;
+        let want: Vec<Ident> = [
+            json!({"id": "CODA", "upgrade_level": 0}),
+            json!({"id": "STRIKE_FOOL", "upgrade_level": 0}),
+            json!({"id": "STRIKE_FOOL", "upgrade_level": 1}),
+        ]
+        .iter()
+        .map(|c| mod_ident(c).expect("a known card"))
+        .collect();
+        let mut held = choice(&[
+            (C::StrikeFool, true, true),
+            (C::Coda, false, true),
+            (C::StrikeFool, false, true),
+        ]);
+        assert_eq!(match_options(&mut held, &want), Some(vec![2, 0, 1]));
+        let mut other = choice(&[
+            (C::Coda, false, true),
+            (C::Coda, false, true),
+            (C::StrikeFool, false, true),
+        ]);
+        assert_eq!(match_options(&mut other, &want), None);
+        let mut short = choice(&[(C::Coda, false, true)]);
+        assert_eq!(match_options(&mut short, &want), None);
+        let mut rolled = choice(&[
+            (C::Coda, true, false),
+            (C::Coda, true, false),
+            (C::Coda, true, false),
+        ]);
+        assert_eq!(match_options(&mut rolled, &want), Some(vec![0, 1, 2]));
+        let ids: Vec<Ident> = rolled
+            .pending_choice
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .map(|o| (o.card_id, o.upgraded))
+            .collect();
+        assert_eq!(ids, want, "the offer replaces the rebuild's roll");
+    }
+
+    #[test]
+    fn a_select_source_names_its_opener_either_way() {
+        assert_eq!(
+            source_norm("TOUCH_OF_INSANITY"),
+            source_norm("TouchOfInsanity")
+        );
+        assert_eq!(source_norm("potion:x"), "POTIONX");
+    }
 
     /// A pick-N grid asked again after a pick: the taken cards go first and
     /// count as the earlier picks; the answer's buttons are the rest.
