@@ -21,6 +21,7 @@ pub mod backend;
 pub mod draw_first;
 pub mod model;
 pub mod overrides;
+pub mod replay;
 pub mod turn_history;
 
 use std::path::Path;
