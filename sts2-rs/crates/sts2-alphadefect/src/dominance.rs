@@ -55,7 +55,8 @@
 //!    [`Opts::max_enemy_seeds`] at most).
 //! 5. **Two checkpoints**, for every world and enemy seed (table below).
 //!    Dominant: every comparison passes everywhere and one is strictly
-//!    better somewhere. Equal everywhere is not dominant.
+//!    better somewhere. Equal everywhere is not dominant ([`EQUAL`]; one
+//!    rule takes it as a tie-break, [`crate::rule_noop_select`]).
 //! 6. **Threshold guard** (below): what the simulated enemy turn cannot
 //!    show is not proven.
 //!
@@ -162,6 +163,8 @@
 //! * A copied move of a card B already played in its own line (B is a
 //!   reorder that takes a later move earlier) is skipped, with the choice
 //!   it opened; so is a potion B already drank from that slot.
+//! * A copied play of a card in [`Opts::b_skip`] is skipped the same way
+//!   (a card only A's line took into its hand).
 //! * A copied play aimed at an enemy B has already killed is aimed where
 //!   the model aims that card on B's own fight (B's line replayed on the
 //!   host, the model's best-scored candidate playing that card), when the
@@ -233,6 +236,10 @@ pub struct Opts {
     pub energy_always: bool,
     /// Stop "not proven: budget" past this instant.
     pub deadline: Option<Instant>,
+    /// Cards whose plays in A's continuation B's copy leaves out (with the
+    /// choice each opened), as it does a card B already played: the cards
+    /// only A took into its hand ([`crate::rule_noop_select`]).
+    pub b_skip: Vec<CardUid>,
 }
 
 impl Default for Opts {
@@ -250,6 +257,7 @@ impl Default for Opts {
             seed: 0x5EED_D0D0,
             energy_always: false,
             deadline: None,
+            b_skip: Vec::new(),
         }
     }
 }
@@ -304,7 +312,18 @@ impl Verdict {
     pub fn is_dominant(&self) -> bool {
         matches!(self, Self::Dominant { .. })
     }
+
+    /// Every comparison passed everywhere and none was strictly better:
+    /// "not dominant" for every rule but the one tie-break that takes it
+    /// ([`crate::rule_noop_select`]).
+    #[must_use]
+    pub fn is_equal(&self) -> bool {
+        matches!(self, Self::NotDominant { reason } if reason == EQUAL)
+    }
 }
+
+/// [`Verdict::NotDominant`]'s reason when the lines are equal everywhere.
+pub const EQUAL: &str = "equal: nothing is strictly better";
 
 /// What the check cost.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -466,7 +485,7 @@ fn check(
     }
     stats.outcomes = tally.outcomes;
     if tally.better.is_empty() {
-        return nd("equal: nothing is strictly better");
+        return nd(EQUAL);
     }
     let margin = tally
         .better
@@ -670,6 +689,10 @@ fn play_world(
                 match c.t {
                     Taken::Play { uid, .. } if cards.contains(&uid) => {
                         cards.retain(|&u| u != uid);
+                        skipping = true;
+                        continue;
+                    }
+                    Taken::Play { uid, .. } if opts.b_skip.contains(&uid) => {
                         skipping = true;
                         continue;
                     }
