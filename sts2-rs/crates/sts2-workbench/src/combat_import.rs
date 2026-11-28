@@ -129,6 +129,7 @@ fn registry(kind: &str) -> &'static BTreeSet<String> {
             "card",
             "card_any",
             "relic",
+            "relic_any",
             "power",
             "power_any",
             "potion",
@@ -607,7 +608,10 @@ fn translate_relic(relic: &Value, path: &str) -> Result<Value, UnsupportedState>
     let mut relic_id: Option<String> = get(relic, "id")
         .and_then(str_of)
         .map(|s| s.trim().to_uppercase())
-        .filter(|s| !s.is_empty() && registry("relic").contains(s));
+        // Every build's relics: "relic" leaves out the v0.113.0-only ones (its
+        // order is an embedding row), and the Fool's Song Bow, whose title
+        // is localized on the board, was dropped from every Fool fight.
+        .filter(|s| !s.is_empty() && registry("relic_any").contains(s));
     if relic_id.is_none() {
         let name = get(relic, "name")
             .and_then(str_of)
@@ -1688,6 +1692,13 @@ mod tests {
         assert_eq!(infer_character(&board), Some("Silent"));
         assert_eq!(infer_character(&json!({"hand": [{"id": "BASH"}]})), None);
         assert_eq!(infer_character(&json!({})), None);
+    }
+
+    /// The Fool's starter relic (v0.113.0-only) by id, its title localized.
+    #[test]
+    fn a_later_builds_relic_is_kept_by_id() {
+        let r = translate_relic(&json!({"id": "SONG_BOW", "name": "노래의 활"}), "$").unwrap();
+        assert_eq!(r["id"], "SONG_BOW");
     }
 
     #[test]
