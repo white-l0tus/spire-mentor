@@ -1012,6 +1012,31 @@ no change:
   `advice.draw_first = {card, moved_by, stop, outcomes, ms}` records every
   check (`stop`: why the next swap was refused, null at the front), and
   `timing_ms.draw_first` its time.
+- **Lethal (rule 1):** before the pick is returned, the brain searches this
+  turn's lines of the cards in hand, the potions (Potion-Shaped Rock too) and
+  the choices they open for one that wins the fight before the turn ends, in
+  every draw and roll it makes. When one exists, the model's own line does not
+  already win, and the engine proves it no worse on what outlives the fight
+  (HP, max HP, potions as a multiset with the rock left out while Petrified
+  Toad is held, gold, the deck, run-long relic counters) against the model's
+  line after the enemy turn, the plan is that line, `best` its first move,
+  `advice.dominance = {"rule": "lethal", "line": [labels], "margin", "potions",
+  "rock"}` and the `note` ends "lethal: ends the fight this turn". A line that
+  drinks another potion is never advised over one that keeps it.
+- **Reorder (rule 2):** otherwise, after draw first, the model's line (its
+  draw-first order) is tried in other orders and with other targets; one the
+  engine proves dominant (every outcome at least as good: HP, enemies' HP and
+  block, potions, melodies, everything else equal; better in one) becomes the
+  plan, `best` its first move, `advice.dominance = {"rule": "reorder", "line",
+  "margin", "retargets", "order"}`, and the `note` ends "order improved
+  (proven no worse)". Both notes stay when draw first moved too.
+- `advice.rules = {"lethal": {found, nodes, complete, fired, skip, potions,
+  rock, potion_only, margin, search_ms, ms}, "reorder": {units, tail,
+  candidates, distinct, screened, checked, dominant, fired, retargets, stop,
+  margin, ms}}` records every check; `timing_ms.lethal`, `timing_ms.reorder`
+  and `timing_ms.rules` (both rules and draw first) their times. One 300 ms
+  budget covers them; a check past it stops with `skip`/`stop` "budget" and the
+  model's pick stands. Every `prob` stays the model's.
 - A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
   multi-relic chest, co-op) is answered by the search with
   `advice.instinct_unavailable` set, as an Instinct fallback is.
