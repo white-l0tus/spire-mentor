@@ -20,6 +20,7 @@
 //! `SimAdvisor`: the same command line, plus the brain.
 
 pub mod ad_search;
+pub mod ad_world;
 pub mod backend;
 pub mod dominance;
 pub mod draw_first;
