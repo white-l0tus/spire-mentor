@@ -71,6 +71,18 @@ struct RunTrack {
     rooms: std::collections::BTreeMap<i64, (String, Option<String>, i64)>,
     /// The last act map a request carried: `(act, map, floor of row 0)`.
     map: Option<(i64, Value, i64)>,
+    /// A shop's card removal screen was asked: `(floor, deck size, gold)` then.
+    removal_screen: Option<(i64, usize, i64)>,
+}
+
+/// `(floor, deck size, gold)` of a request.
+fn shop_mark(state: &Value) -> (i64, usize, i64) {
+    let run = get(state, "run_state");
+    (
+        get(state, "floor").as_i64().unwrap_or(-1),
+        py::list(run, "master_deck").len(),
+        get(run, "gold").as_i64().unwrap_or(-1),
+    )
 }
 
 /// What the rebuild cannot read off the screen and the requests restore:
@@ -84,6 +96,13 @@ pub struct History {
     /// them; the encoder reads each potion's slot).
     pub potion_slots: Option<Vec<u8>>,
     pub odds: Option<sts2_core::unknown_room_odds::UnknownMapPointOdds>,
+    /// Toy Box's wax relics and the melted ones, as the board's relics show
+    /// them (`is_wax`, `is_melted`): the graft does not carry them, and the
+    /// encoder reads both on every relic record.
+    pub wax: Option<(
+        std::collections::BTreeSet<sts2_core::RelicId>,
+        std::collections::BTreeSet<sts2_core::RelicId>,
+    )>,
 }
 
 impl History {
@@ -106,7 +125,39 @@ impl History {
         if let Some(o) = &self.odds {
             rm.run_state.unknown_map_point_odds = o.clone();
         }
+        if let Some((wax, melted)) = &self.wax {
+            rm.run_state.wax_relics.clone_from(wax);
+            rm.run_state.melted_relics.clone_from(melted);
+        }
     }
+}
+
+/// The board's wax and melted relics (`run_state.relics[].is_wax` /
+/// `is_melted`); `None` when the board names no relics.
+fn wax_relics(
+    state: &Value,
+) -> Option<(
+    std::collections::BTreeSet<sts2_core::RelicId>,
+    std::collections::BTreeSet<sts2_core::RelicId>,
+)> {
+    let relics = get(get(state, "run_state"), "relics").as_array()?;
+    let mut wax = std::collections::BTreeSet::new();
+    let mut melted = std::collections::BTreeSet::new();
+    for r in relics {
+        let id = py::str_of(get(r, "id"));
+        let Some(rid) = sts2_content::names::relic_id_from_str_any_build(
+            id.strip_prefix("RELIC.").unwrap_or(&id),
+        ) else {
+            continue;
+        };
+        if truthy(get(r, "is_wax")) {
+            wax.insert(rid);
+        }
+        if truthy(get(r, "is_melted")) {
+            melted.insert(rid);
+        }
+    }
+    Some((wax, melted))
 }
 
 /// The belt slots of the held potions the board shows (`run_state.potions`,
@@ -183,6 +234,7 @@ impl RunTrack {
         let floor = get(state, "floor").as_i64().unwrap_or(0);
         let mut h = History {
             potion_slots: potion_slots(state),
+            wax: wax_relics(state),
             ..History::default()
         };
         let Some((_, map, offset)) = self.map.as_ref().filter(|m| m.0 == act) else {
@@ -281,6 +333,8 @@ pub struct AlphaDefect {
     run: Mutex<RunTrack>,
     /// The last request's first read and pick (diagnostics, the fidelity check).
     last: Mutex<Option<(Pick, Read)>>,
+    /// Record the candidates' [`candidate_key`]s on each read.
+    keyed: bool,
 }
 
 impl std::fmt::Debug for AlphaDefect {
@@ -355,6 +409,105 @@ pub struct Read {
     pub ms_lookahead: f64,
     /// The encoded frame's arrays (diagnostics).
     pub frame: FrameCopy,
+    /// Per candidate, what it does in the rebuilt run ([`candidate_key`]);
+    /// empty unless the brain was asked for them ([`AlphaDefect::with_keys`]).
+    pub keys: Vec<Value>,
+}
+
+/// A deck card's identity: id, upgrades, enchantment.
+fn deck_card_key(c: &sts2_core::cards::Card) -> Value {
+    json!([
+        c.card_id.to_python_name(),
+        i64::from(u8::from(c.upgraded)) + i64::from(c.extra_upgrades),
+        sts2_wire::emit::run_manager::card_enchantment(&c.enchantments)
+            .map(|(id, n)| json!([id, n])),
+    ])
+}
+
+/// What candidate `a` does at `rm`, in terms two runs that index their
+/// options differently share: a shop buy names its ware, a deck pick the
+/// card it takes or adds; anything else is the action itself. The fidelity
+/// check compares the brain's rebuilt candidates with the reference's
+/// through it.
+#[must_use]
+pub fn candidate_key(rm: &RunManager, a: &RunAction) -> Value {
+    let v = sts2_wire::emit::run_action_to_value(a);
+    let action = py::str_of(get(&v, "action"));
+    let idx = get(&v, "idx").as_u64().map(|i| i as usize);
+    if let (Some(inv), Some(i)) = (rm.shop_inventory(), idx) {
+        let cards: Vec<_> = inv.cards.iter().chain(&inv.colorless_cards).collect();
+        match action.as_str() {
+            "shop_buy_card" => {
+                if let Some(c) = cards.get(i).and_then(|e| e.card.as_ref()) {
+                    return json!({"buy_card": deck_card_key(c)});
+                }
+            }
+            "shop_buy_relic" => {
+                if let Some(r) = inv.relics.get(i).and_then(|e| e.relic_id) {
+                    return json!({"buy_relic": r.to_python_name()});
+                }
+            }
+            "shop_buy_potion" => {
+                if let Some(k) = inv.potions.get(i).and_then(|e| e.potion_kind) {
+                    return json!({"buy_potion": k.python_name()});
+                }
+            }
+            _ => {}
+        }
+    }
+    if action == "pick_boss_relic" {
+        if let Some(r) = idx.and_then(|i| rm.boss_relic_options().get(i)) {
+            return json!({"relic": r.to_python_name()});
+        }
+    }
+    if action == "grant_deck_card" {
+        if let Some(c) = idx.and_then(|i| {
+            rm.run_state
+                .pending_card_grants
+                .first()
+                .and_then(|g| g.options.get(i))
+        }) {
+            return json!({"grant": deck_card_key(c)});
+        }
+        return v;
+    }
+    // The shop's removal takes its card at once in the engine (the host
+    // shows one opener on the shop, then the deck).
+    let deck_pick =
+        action.ends_with("_deck_card") || action == "smith_card" || action == "shop_remove_card";
+    if deck_pick {
+        let before: Vec<Value> = rm.run_state.master_deck.iter().map(deck_card_key).collect();
+        let mut probe = rm.clone();
+        let _ = probe.take_action(a.clone());
+        let mut after: Vec<Value> = probe
+            .run_state
+            .master_deck
+            .iter()
+            .map(deck_card_key)
+            .collect();
+        let mut gone = Vec::new();
+        for k in before {
+            match after.iter().position(|x| *x == k) {
+                Some(i) => {
+                    after.remove(i);
+                }
+                None => gone.push(k),
+            }
+        }
+        if let [g] = gone.as_slice() {
+            return json!({"deck_gone": g, "verb": action});
+        }
+        if let [n] = after.as_slice() {
+            return json!({"deck_new": n, "verb": action});
+        }
+        // A grant's pick waits on the grid until it closes.
+        if let Some(g) = probe.run_state.pending_card_grants.first() {
+            if let Some(c) = g.picked.last() {
+                return json!({"deck_new": deck_card_key(c), "verb": action});
+            }
+        }
+    }
+    v
 }
 
 /// A copy of an encoded frame's arrays.
@@ -401,6 +554,8 @@ pub struct AdEvaluator<'a> {
     /// The request's `alphadefect` block (the first evaluation only: it
     /// describes the request's own position).
     pub block: Option<crate::overrides::Block>,
+    /// Record each candidate's [`candidate_key`] on the first read.
+    pub keyed: bool,
 }
 
 impl<'a> AdEvaluator<'a> {
@@ -417,6 +572,7 @@ impl<'a> AdEvaluator<'a> {
             pick: None,
             history: History::default(),
             block: None,
+            keyed: false,
         }
     }
 }
@@ -489,6 +645,12 @@ fn next_value(model: &Model, host: &Host, rm: &RunManager, i: usize) -> Option<(
 }
 
 impl Evaluator for AdEvaluator<'_> {
+    fn full_stock(&self) -> bool {
+        // The host encodes the whole shopfront (unaffordable wares as locked
+        // records), as the AlphaDefect model saw it in training.
+        true
+    }
+
     fn evaluate(&mut self, rm: &mut RunManager, expect: &[&str]) -> Result<Pick, String> {
         let t0 = Instant::now();
         configure(rm);
@@ -546,7 +708,13 @@ impl Evaluator for AdEvaluator<'_> {
                 })
                 .collect();
         }
+        let keys = if self.keyed {
+            self.actions.iter().map(|a| candidate_key(rm, a)).collect()
+        } else {
+            Vec::new()
+        };
         self.first = Some(Read {
+            keys,
             frame: FrameCopy::of(&f.frame),
             out,
             kind: f.kind,
@@ -630,7 +798,15 @@ impl AlphaDefect {
             slot: Mutex::new(Slot::default()),
             run: Mutex::new(RunTrack::default()),
             last: Mutex::new(None),
+            keyed: false,
         }
+    }
+
+    /// Record each read's [`candidate_key`]s (the fidelity check).
+    #[must_use]
+    pub fn with_keys(mut self, on: bool) -> Self {
+        self.keyed = on;
+        self
     }
 
     /// Turn the per-option screen lookahead on or off.
@@ -757,9 +933,30 @@ impl AlphaDefect {
         let shop_removal = t.shop_removal.clone();
         let track_in = t.event_track.clone();
         let history = t.history(state);
+        match advice_for {
+            // The removal screen opened off the shop.
+            "card_select"
+                if last_screen.as_deref() == Some("shop")
+                    && get(state, "prompt_key").as_str() == Some("TO_REMOVE") =>
+            {
+                t.removal_screen = Some(shop_mark(state));
+            }
+            // Back in the shop with the deck and gold as they were: the
+            // removal was closed unused, and the reference host offers it no
+            // more until a purchase (which moves the gold).
+            "shop" => {
+                let cancelled = t.removal_screen == Some(shop_mark(state));
+                if !cancelled {
+                    t.removal_screen = None;
+                }
+                t.host.set_removal_cancelled(cancelled);
+            }
+            _ => t.removal_screen = None,
+        }
         let mut ev = AdEvaluator::new(model, &mut t.host, stepped, self.lookahead);
         ev.history = history;
         ev.block = crate::overrides::Block::of(state);
+        ev.keyed = self.keyed;
         let out: Result<Value, GraftError> = match advice_for {
             "card_reward" => screens::card_reward(&mut ev, state, version, last_room.as_deref()),
             "card_bundle" => screens::card_bundle(&mut ev, state, version),
@@ -768,7 +965,7 @@ impl AlphaDefect {
             "boss_relic" => screens::boss_relic(&mut ev, state, version),
             "potion_swap" => screens::potion_swap(&mut ev, state, version, ctx.names),
             "card_select" => {
-                let mut with_event = state.clone();
+                let mut with_event = with_selected_cards(state);
                 if let (Some(id), Some(obj)) = (
                     screen_event(last_screen.as_deref(), track_in.as_ref(), state),
                     with_event.as_object_mut(),
@@ -829,8 +1026,9 @@ impl AlphaDefect {
         configure(&mut rm);
         let default_cfg = RecommendConfig::default();
         let cfg = ctx.cfg.unwrap_or(&default_cfg);
-        let (fight, wire, _remap) = combat_fight_remapped(state, cfg, ctx.mirror)
+        let (mut fight, wire, _remap) = combat_fight_remapped(state, cfg, ctx.mirror)
             .map_err(|e| InstinctError::Failed("ValueError".into(), e.to_string()))?;
+        restore_pets(&mut fight, state);
         let room = room_kind(state);
         enter_live_combat(&mut rm, fight, state, room);
         let (pick, read) = self.read_fight(model, t, state, &mut rm, room)?;
@@ -871,6 +1069,7 @@ impl AlphaDefect {
         let mut ev = AdEvaluator::new(model, &mut t.host, stepped, false);
         ev.history = history;
         ev.block = crate::overrides::Block::of(state);
+        ev.keyed = self.keyed;
         let pick = ev.evaluate(rm, &[]).map_err(unavailable)?;
         t.observed = true;
         let read = ev.first.take().expect("the first evaluation reads");
@@ -911,9 +1110,10 @@ impl AlphaDefect {
     pub fn read_fight_state(
         &self,
         state: &Value,
-        fight: sts2_core::CombatState,
+        mut fight: sts2_core::CombatState,
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<(Pick, Read), InstinctError> {
+        restore_pets(&mut fight, state);
         let model = self.model(log).map_err(unavailable)?;
         let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
         let mut guard = lock(&self.run);
@@ -927,6 +1127,74 @@ impl AlphaDefect {
         t.last_screen = Some("combat_action".into());
         out
     }
+}
+
+/// Pael's Legion's pet, from the board's `pets` (`PAELS_LEGION`): the fight
+/// the wire rebuilds has no such creature, while the game (and the encoder:
+/// an ally record after the player's) has it from the fight's start. Put on
+/// `fight` as the board shows it, unless the fight already holds one.
+pub fn restore_pets(fight: &mut sts2_core::CombatState, state: &Value) {
+    use sts2_core::MonsterKind;
+    for p in py::list(state, "pets") {
+        if sts2_advisor::instinct_screens::norm_id(get(p, "id")) != "PAELSLEGION" {
+            continue;
+        }
+        if fight
+            .creatures
+            .iter()
+            .any(|c| c.species == Some(MonsterKind::PaelsLegion))
+        {
+            continue;
+        }
+        let num = |k: &str, d: i64| get(p, k).as_i64().unwrap_or(d);
+        let max_hp = i32::try_from(num("max_hp", 9999)).unwrap_or(9999).max(1);
+        let alive = get(p, "is_alive").as_bool().unwrap_or(true);
+        let hp = if alive {
+            i32::try_from(num("hp", i64::from(max_hp))).unwrap_or(max_hp)
+        } else {
+            0
+        };
+        let block = i32::try_from(num("block", 0)).unwrap_or(0);
+        let ids: std::collections::BTreeSet<u32> =
+            fight.creatures.iter().map(|c| c.id.get()).collect();
+        let uid = fight.summon_pet(MonsterKind::PaelsLegion, max_hp);
+        if ids.contains(&uid.0.get()) {
+            // The arena's next id is taken (a sparse arena): leave the
+            // fight as the wire built it rather than alias a creature.
+            fight.creatures.pop();
+            continue;
+        }
+        if let Some(c) = fight.creatures.iter_mut().find(|c| c.id == uid.0) {
+            c.current_hp = hp.clamp(0, max_hp);
+            c.block = block.max(0);
+        }
+    }
+}
+
+/// A pick-N grid asked again after a pick (`selected_count`): the mod lists
+/// the cards still to pick (`cards`) and those taken (`selected_cards`); the
+/// deck screen replays the taken ones first (`picked_indices`), so the
+/// rebuilt grid stands where the game's does (its picked count, its lowered
+/// minimum).
+fn with_selected_cards(state: &Value) -> Value {
+    let mut out = state.clone();
+    let taken = py::list(state, "selected_cards");
+    if taken.is_empty() || state.get("picked_indices").is_some() {
+        return out;
+    }
+    let mut cards: Vec<Value> = taken
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            // Not a button: the answer never names it.
+            c["index"] = json!(-1);
+            c
+        })
+        .collect();
+    cards.extend(py::list(state, "cards").iter().cloned());
+    out["cards"] = Value::Array(cards);
+    out["picked_indices"] = json!((0..taken.len()).collect::<Vec<_>>());
+    out
 }
 
 fn t_set_track(slot: &mut Option<Value>, track: Option<Value>) {
@@ -1113,5 +1381,30 @@ impl ExternalBrain for AlphaDefect {
         if let Some(track) = &t.event_track {
             t.event_track = Some(screens::note_event_choice(track, msg));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pick-N grid asked again after a pick: the taken cards go first and
+    /// count as the earlier picks; the answer's buttons are the rest.
+    #[test]
+    fn a_grids_taken_cards_replay_first() {
+        let state = json!({"cards": [{"id": "B", "index": 0}, {"id": "C", "index": 1}],
+                           "selected_count": 1, "selected_cards": [{"id": "A"}]});
+        let out = with_selected_cards(&state);
+        let ids: Vec<&Value> = py::list(&out, "cards").iter().map(|c| &c["id"]).collect();
+        assert_eq!(ids, [&json!("A"), &json!("B"), &json!("C")]);
+        assert_eq!(out["picked_indices"], json!([0]));
+        assert_eq!(
+            out["cards"][1]["index"],
+            json!(0),
+            "the buttons keep their index"
+        );
+        // Nothing taken, or picks already given: as sent.
+        let plain = json!({"cards": [{"id": "B"}]});
+        assert_eq!(with_selected_cards(&plain), plain);
     }
 }
