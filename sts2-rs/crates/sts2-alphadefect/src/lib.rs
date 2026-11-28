@@ -23,6 +23,9 @@ pub mod draw_first;
 pub mod model;
 pub mod overrides;
 pub mod replay;
+pub mod rule_overblock;
+pub mod rule_veto;
+pub mod rules35;
 pub mod symmetry;
 pub mod turn_history;
 

@@ -1094,6 +1094,18 @@ impl AlphaDefect {
             }
             _ => {}
         }
+        // Rules 3 and 5 (veto, overblock) after the rules before them.
+        crate::rules35::apply(
+            &mut advice,
+            &mut timing,
+            model,
+            &t.host,
+            &rm,
+            state,
+            &wire,
+            &pick,
+            ctx.names,
+        );
         advice["timing_ms"] = timing;
         Ok(advice)
     }
