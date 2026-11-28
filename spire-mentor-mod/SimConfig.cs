@@ -89,6 +89,14 @@ public sealed class SimConfig
     public bool AdvisorAutoplay { get; private set; } = false;
 
     /// <summary>
+    /// `record_requests`: the advisor appends every raw message the mod sends
+    /// to %LOCALAPPDATA%\SpireMentor\logs\requests\requests-&lt;time&gt;.jsonl
+    /// (`--record-requests`), so a live decision can be replayed exactly
+    /// (`SimAdvisor --replay`). Off unless the config turns it on.
+    /// </summary>
+    public bool RecordRequests { get; private set; } = false;
+
+    /// <summary>
     /// Where F7 autoplay stops and hands the decision back to the player
     /// (GH #874; see AutoplayPause.cs). `"unsupported"` = every decision the
     /// advisor flags as not really its own (`advice.hand_back`: the unranked
@@ -381,6 +389,7 @@ public sealed class SimConfig
                 AgentTimeoutSeconds = ReadInt(root, "agent_timeout_seconds", defaults.AgentTimeoutSeconds),
                 AutoStart = ReadBool(root, "auto_start", defaults.AutoStart),
                 AdvisorAutoplay = ReadBool(root, "advisor_autoplay", defaults.AdvisorAutoplay),
+                RecordRequests = ReadBool(root, "record_requests", defaults.RecordRequests),
                 PauseOn = AutoplayPause.FromJson(root, "pause_on", defaults.PauseOn),
                 ResumeRun = ReadBool(root, "resume_run", defaults.ResumeRun),
                 GameMode = ReadString(root, "game_mode", defaults.GameMode),

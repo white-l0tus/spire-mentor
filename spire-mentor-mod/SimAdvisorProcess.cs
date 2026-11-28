@@ -122,6 +122,11 @@ internal static class SimAdvisorProcess
             {
                 advisorArgs += $" --bug-report-site {bugSite}";
             }
+            if (SimConfig.Instance.RecordRequests)
+            {
+                // Every raw message, for an exact replay of a live decision.
+                advisorArgs += $" --record-requests \"{Path.Combine(AppDataDir(), "logs", "requests")}\"";
+            }
             if (SimConfig.Instance.AdvisorAutoplay)
             {
                 // Unattended lane (climb / F7 harness): never auto-spawn the

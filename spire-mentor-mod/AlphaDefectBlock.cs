@@ -215,6 +215,51 @@ internal static class AlphaDefectBlock
         };
     }
 
+    /// <summary>The Fool's arrows, which no board field shows: each slot of
+    /// PlayerCombatState.Arrows (ArrowSlot.Status, in gain order), and per enemy of
+    /// CombatState.Enemies (the board's `enemies` order) its ImpaledPower: the slots stuck
+    /// in it (`Arrows`, first to dislodge first) and its HitCounter (ImpaledPower.cs).
+    /// Absent without arrow slots.</summary>
+    private static void Arrows(Player me, object cs, Dictionary<string, object> block)
+    {
+        if (P(P(me, "PlayerCombatState"), "Arrows") is not IList arrows || arrows.Count == 0) return;
+        var slots = new List<object>();
+        foreach (object? a in arrows)
+        {
+            object? flag = P(a, "DestroyAfterImpaled") ?? P(a, "destroyAfterImpaled");
+            slots.Add(new Dictionary<string, object>
+            {
+                ["status"] = P(a, "Status")?.ToString() ?? "",
+                ["destroy_after_impaled"] = flag is true,
+            });
+        }
+        var impaled = new List<object>();
+        int index = 0;
+        foreach (object? enemy in P(cs, "Enemies") as IEnumerable ?? Array.Empty<object>())
+        {
+            foreach (object? power in P(enemy, "Powers") as IEnumerable ?? Array.Empty<object>())
+            {
+                if (power?.GetType().Name != "ImpaledPower") continue;
+                var stuck = new List<object>();
+                foreach (object? a in P(power, "Arrows") as IEnumerable ?? Array.Empty<object>())
+                {
+                    int k = -1;
+                    for (int i = 0; i < arrows.Count; i++)
+                        if (ReferenceEquals(arrows[i], a)) { k = i; break; }
+                    stuck.Add(k);
+                }
+                impaled.Add(new Dictionary<string, object>
+                {
+                    ["enemy"] = index,
+                    ["arrows"] = stuck,
+                    ["hit_counter"] = Num(P(power, "HitCounter")),
+                });
+            }
+            index++;
+        }
+        block["arrows"] = new Dictionary<string, object> { ["slots"] = slots, ["impaled"] = impaled };
+    }
+
     /// <summary>The fight's history counts, as AlphaDefect's CombatStats.cs, Silent.cs, Fool.cs and
     /// Regent.cs count them from CombatManager.Instance.History.Entries.</summary>
     private static void Combat(Player me, Dictionary<string, object> block)
@@ -330,6 +375,8 @@ internal static class AlphaDefectBlock
         fool[8] = Call("PlayedChoThisTurn") is true ? 1 : 0;
         fool[9] = Call("PlayedKiThisTurn") is true ? 1 : 0;
         fool[10] = Num(Call("MelodiesThisTurn"));
+
+        Arrows(me, cs, block);
 
         static Dictionary<string, object> Feats(double[] f, params int[] keys)
         {
