@@ -499,9 +499,10 @@ fn overblock_replaces_defend_when_the_attack_does_not_kill() {
 #[test]
 fn overblock_replaces_defend_on_the_non_attacking_turns() {
     // 2F R5 (Toadpole's Spiken) and 3F R3 (Seapunk's Bubble Burp): an
-    // attack in Defend's place kills, and the fight-ending comparator
-    // proves the kill dominant (the fight won, nothing that outlives it
-    // worse). Rule 5 on its own takes the attack.
+    // attack in Defend's place kills (2F: Foolish Shot; 3F: a third Strike,
+    // a copy the model's continuation does not play), and the fight-ending
+    // comparator proves it (the fight won, nothing that outlives it
+    // worse). Rule 5 on its own takes it.
     for prefix in ["a29", "a48"] {
         let Some((r, o)) = overblock(prefix) else {
             return;
@@ -528,10 +529,11 @@ fn overblock_replaces_defend_on_the_non_attacking_turns() {
 #[test]
 fn the_advice_on_the_non_attacking_turns_ends_the_fight() {
     // The same boards end to end: rule 1 (lethal) runs first and finds the
-    // kill, so it is the rule that fires (rule 5 skips once
-    // `advice.dominance` is set). Either way the advice is no longer
-    // Defend but the kill.
-    for prefix in ["a29", "a48"] {
+    // kill the model's line misses (2F: Defend, Strike, Foolish Shot, the
+    // model's Defend kept first; 3F: three Strikes), so it is the rule that
+    // fires and rule 5 skips (`advice.dominance` is set). Either way the
+    // plan now ends the fight this turn.
+    for (prefix, kill) in [("a29", "얼빠진 사격"), ("a48", "타격")] {
         let Some(a) = advise(&board("rules35", prefix)) else {
             return;
         };
@@ -541,8 +543,8 @@ fn the_advice_on_the_non_attacking_turns_ends_the_fight() {
             "{prefix}: {}",
             a["dominance"]
         );
-        let best = a["best"]["label"].as_str().unwrap();
-        assert!(!best.starts_with("수비"), "{prefix}: {best}");
+        let plan = labels(&a["plan"]);
+        assert!(plan.last().unwrap().starts_with(kill), "{prefix}: {plan:?}");
         assert!(
             a["note"].as_str().unwrap().contains("lethal"),
             "{prefix}: {}",
