@@ -122,7 +122,10 @@ internal static class SimAdvisorProcess
             {
                 advisorArgs += $" --bug-report-site {bugSite}";
             }
-            if (SimConfig.Instance.RecordRequests)
+            string? here = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            bool testInstall = here != null &&
+                File.Exists(Path.Combine(here, "SimAdvisor", "data", "alphadefect", "fool_v32260.onnx"));
+            if (SimConfig.Instance.RecordRequests ?? testInstall)
             {
                 // Every raw message, for an exact replay of a live decision.
                 advisorArgs += $" --record-requests \"{Path.Combine(AppDataDir(), "logs", "requests")}\"";

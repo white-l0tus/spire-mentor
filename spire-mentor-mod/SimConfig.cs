@@ -92,9 +92,11 @@ public sealed class SimConfig
     /// `record_requests`: the advisor appends every raw message the mod sends
     /// to %LOCALAPPDATA%\SpireMentor\logs\requests\requests-&lt;time&gt;.jsonl
     /// (`--record-requests`), so a live decision can be replayed exactly
-    /// (`SimAdvisor --replay`). Off unless the config turns it on.
+    /// (`SimAdvisor --replay`). Unset (null): on only in an AlphaDefect test
+    /// install (the advisor beside the mod carries
+    /// `data/alphadefect/fool_v32260.onnx`), off in the Workshop build.
     /// </summary>
-    public bool RecordRequests { get; private set; } = false;
+    public bool? RecordRequests { get; private set; } = null;
 
     /// <summary>
     /// Where F7 autoplay stops and hands the decision back to the player
@@ -389,7 +391,10 @@ public sealed class SimConfig
                 AgentTimeoutSeconds = ReadInt(root, "agent_timeout_seconds", defaults.AgentTimeoutSeconds),
                 AutoStart = ReadBool(root, "auto_start", defaults.AutoStart),
                 AdvisorAutoplay = ReadBool(root, "advisor_autoplay", defaults.AdvisorAutoplay),
-                RecordRequests = ReadBool(root, "record_requests", defaults.RecordRequests),
+                RecordRequests = root.TryGetProperty("record_requests", out JsonElement rr) &&
+                    (rr.ValueKind == JsonValueKind.True || rr.ValueKind == JsonValueKind.False)
+                        ? rr.GetBoolean()
+                        : defaults.RecordRequests,
                 PauseOn = AutoplayPause.FromJson(root, "pause_on", defaults.PauseOn),
                 ResumeRun = ReadBool(root, "resume_run", defaults.ResumeRun),
                 GameMode = ReadString(root, "game_mode", defaults.GameMode),
