@@ -36,9 +36,11 @@
 //! runs them (`backend::rules_pick`: rule 1 lethal; unless it fires,
 //! draw-first, then rule 2 reorder / retarget; one 300 ms budget,
 //! `--rules-budget-ms` to change it), and the fired rule's first move is
-//! played instead of the argmax. `--rules all` turns on every rule, as
-//! the live advisor runs them: lethal, draw-first, reorder, veto and
-//! overblock. The record counts the checks, what fired, the moves
+//! played instead of the argmax. `--swap` turns on rule 2's card swaps
+//! (`rules::Cfg::swap`; it implies `--reorder`). `--rules all` turns on
+//! every rule, as the live advisor runs them: lethal, draw-first, reorder
+//! with its swaps, veto and overblock; `--no-swap` takes the swaps out
+//! again (the baseline before them). The record counts the checks, what fired, the moves
 //! changed, the stops, and the rules' time.
 //!
 //! `--veto` / `--overblock` (greedy mode, with or without `--draw-first`):
@@ -114,6 +116,8 @@ struct Args {
     draw_first: bool,
     lethal: bool,
     reorder: bool,
+    swap: bool,
+    no_swap: bool,
     rules_budget_ms: f64,
     veto: bool,
     overblock: bool,
@@ -123,8 +127,8 @@ fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
-         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--rules all] \
-         [--rules-budget-ms 300] [--veto] [--overblock] [-v]"
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--rules all] \
+         [--no-swap] [--rules-budget-ms 300] [--veto] [--overblock] [-v]"
     );
     std::process::exit(2)
 }
@@ -151,6 +155,8 @@ fn parse_args() -> Args {
         draw_first: false,
         lethal: false,
         reorder: false,
+        swap: false,
+        no_swap: false,
         rules_budget_ms: 300.0,
         veto: false,
         overblock: false,
@@ -219,12 +225,24 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--swap" => {
+                a.reorder = true;
+                a.swap = true;
+                i += 1;
+                continue;
+            }
+            "--no-swap" => {
+                a.no_swap = true;
+                i += 1;
+                continue;
+            }
             "--rules" => {
                 if next() != "all" {
                     usage();
                 }
                 a.lethal = true;
                 a.reorder = true;
+                a.swap = true;
                 a.draw_first = true;
                 a.veto = true;
                 a.overblock = true;
@@ -248,6 +266,9 @@ fn parse_args() -> Args {
             _ => usage(),
         }
         i += 2;
+    }
+    if a.no_swap {
+        a.swap = false;
     }
     let rules = a.draw_first || a.lethal || a.reorder || a.veto || a.overblock;
     if a.seeds.as_os_str().is_empty() || (rules && a.mode != Mode::Greedy) {
@@ -544,6 +565,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let mut rs_lethal = 0usize;
     let mut rs_reorder = 0usize;
     let mut rs_retargets = 0usize;
+    let mut rs_swaps = 0usize;
     let mut rs_taken = 0usize;
     let mut rs_potion_only = 0usize;
     let mut rs_ms: Vec<f64> = Vec::new();
@@ -655,6 +677,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
             let cfg = sts2_alphadefect::rules::Cfg {
                 lethal: args.lethal,
                 reorder: args.reorder,
+                swap: args.swap,
                 draw_first: args.draw_first,
                 budget_ms: args.rules_budget_ms,
                 ..sts2_alphadefect::rules::Cfg::default()
@@ -688,6 +711,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                         rule_fired = true;
                         rs_reorder += 1;
                         rs_retargets += usize::from(x.retargets > 0);
+                        rs_swaps += usize::from(x.swap.is_some());
                     } else if let Some(k) = &x.stop {
                         *rs_skips
                             .entry(format!("reorder: {}", short(k)))
@@ -832,7 +856,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     };
     let rules = if args.lethal || args.reorder {
         json!({"checks": rs_checks, "lethal": rs_lethal, "reorder": rs_reorder,
-               "retargets": rs_retargets, "taken": rs_taken, "draw_first_moved": df_moved,
+               "retargets": rs_retargets, "swaps": rs_swaps, "swap": args.swap, "taken": rs_taken, "draw_first_moved": df_moved,
                "potion_only_skipped": rs_potion_only,
                "budget": rs_skips.iter().filter(|(k, _)| k.ends_with("budget")).map(|(_, v)| v).sum::<usize>(),
                "ms_p50": rs_pct(0.5), "ms_p90": rs_pct(0.9), "ms_p99": rs_pct(0.99), "ms_max": rs_pct(1.0),

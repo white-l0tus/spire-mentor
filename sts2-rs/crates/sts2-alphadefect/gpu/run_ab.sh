@@ -4,7 +4,9 @@
 #
 # usage: run_ab.sh [-o OUTDIR] [-s START] [-n COUNT] [-k SHARDS] [-g GPUS] [-m SERVERS_PER_GPU] [VARIANT ...]
 #   VARIANT: greedy | df (greedy --draw-first) | lethal (--lethal) | reorder (--reorder)
-#            | vo (--veto --overblock) | rules (--rules all: every rule, as the live advisor)
+#            | vo (--veto --overblock) | rules (--rules all: every rule, as the live advisor, card swaps too)
+#            | rules-noswap (--rules all --no-swap: every rule but rule 2's card swaps)
+#            | swap (--reorder --swap)
 #            | mcts-be | mcts-all                                       (default: greedy df)
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
@@ -41,7 +43,7 @@ while getopts "o:s:n:k:g:m:" opt; do
     k) K="$OPTARG" ;;
     g) GPUS="$OPTARG" ;;
     m) M="$OPTARG" ;;
-    *) sed -n '2,20p' "$0"; exit 2 ;;
+    *) sed -n '2,22p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
@@ -102,6 +104,8 @@ for v in "${VARIANTS[@]}"; do
     reorder) args=(--mode greedy --reorder) ;;
     vo) args=(--mode greedy --veto --overblock) ;;
     rules) args=(--mode greedy --rules all) ;;
+    rules-noswap) args=(--mode greedy --rules all --no-swap) ;;
+    swap) args=(--mode greedy --swap) ;;
     mcts-be) args=(--mode mcts --rooms boss,elite) ;;
     mcts-all) args=(--mode mcts --rooms all) ;;
     *) echo "unknown variant $v" >&2; exit 2 ;;
