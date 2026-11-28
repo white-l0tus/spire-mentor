@@ -31,6 +31,13 @@
 //! The record counts the checks, the moves and the reorders taken, and
 //! the check's time.
 //!
+//! `--infer remote:SOCKET`: every model call (the greedy pick, the plan
+//! rollouts, the draw-first continuation) goes to a batched GPU inference
+//! server (`gpu/infer_server.py`, the v32260 PolicyValueNet in fp32)
+//! instead of tract on this process's core (`--infer tract`, the default).
+//! Many processes share one server, which batches their frames; a lost
+//! server ends the process (no fallback). See `gpu/README.md`.
+//!
 //! One run at a time per process (the encoder's per-run state is process-
 //! wide): shard seeds over processes with `--shard K/N`.
 //!
@@ -77,6 +84,7 @@ struct Args {
     mode: Mode,
     rooms: Rooms,
     model: PathBuf,
+    infer: String,
     out: Option<PathBuf>,
     sims: u32,
     boss_sims: u32,
@@ -91,7 +99,7 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss,elite|all] [--model ONNX] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [-v]"
     );
     std::process::exit(2)
@@ -106,6 +114,7 @@ fn parse_args() -> Args {
         mode: Mode::Greedy,
         rooms: Rooms::BossElite,
         model: PathBuf::from("fool_v32260.onnx"),
+        infer: "tract".into(),
         out: None,
         // The live advisor's budgets (`serve::Settings`, SimAdvisor's flags).
         sims: 4000,
@@ -158,6 +167,7 @@ fn parse_args() -> Args {
                 }
             }
             "--model" => a.model = PathBuf::from(next()),
+            "--infer" => a.infer = next(),
             "--out" => a.out = Some(PathBuf::from(next())),
             "--sims" => a.sims = next().parse().unwrap_or_else(|_| usage()),
             "--boss-sims" => a.boss_sims = next().parse().unwrap_or_else(|_| usage()),
@@ -440,6 +450,7 @@ fn search_pick(
 #[allow(clippy::too_many_lines)]
 fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let t0 = Instant::now();
+    let calls0 = model.calls();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let mut fights: Vec<Fight> = Vec::new();
     let (mut host, mut rm) = match Host::new_run(&RunConfig {
@@ -693,6 +704,8 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
             .sum::<usize>(),
         "errors": errors,
         "s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "infer": model.backend(),
+        "model_calls": model.calls() - calls0,
         "s_search": (search_ms / 100.0).round() / 10.0,
         "search_ms_p50": pct(0.5),
         "search_ms_p90": pct(0.9),
@@ -734,7 +747,10 @@ fn main() {
             .map(str::to_string)
             .collect(),
     };
-    let model = Model::load(&args.model).expect("model");
+    let model = Model::open(&args.infer, &args.model).unwrap_or_else(|e| {
+        eprintln!("run_eval: model: {e}");
+        std::process::exit(2)
+    });
     // A restarted shard resumes: the seeds its output already holds are done.
     let done: std::collections::BTreeSet<String> = args
         .out
