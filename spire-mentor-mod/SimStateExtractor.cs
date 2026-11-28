@@ -529,7 +529,9 @@ public static class SimStateExtractor
         try
         {
             string? pile = card.Pile?.Type.ToString();
-            if (pile is "Hand" or "Draw" or "Discard" or "Exhaust" or "Play" && card.DeckVersion == null)
+            // The Fool only (the AlphaDefect brain): every other board as before.
+            bool fool = card.Owner?.Character?.Id.Entry == "FOOL";
+            if (fool && pile is "Hand" or "Draw" or "Discard" or "Exhaust" or "Play" && card.DeckVersion == null)
             {
                 var vars = data.TryGetValue("combat_vars", out object? have) && have is Dictionary<string, object?> d
                     ? d
