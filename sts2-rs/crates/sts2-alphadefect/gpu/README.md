@@ -35,7 +35,11 @@
 
 ## Launch
 
-On the Vast host, the tree is laid out as the crate's path dependencies expect. The adapter and `AlphaDefect-Public` (`python/` plus `engine/catalog`) sit beside `spire-mentor`:
+On the Vast host, the tree is laid out as the crate's path dependencies expect. The adapter and `AlphaDefect-Public` (`python/`, `engine/catalog` and `engine/game_version.txt`) sit beside `spire-mentor`.
+
+**`engine/game_version.txt` (`v0.114.0`) must be there.** Without it the server's Python stack picks another content catalog and remaps the checkpoint's content prior (its log prints `内容先验按特征名对齐：1196 列 → 1072 列…`). The server still answers, but its policy is wrong: greedy won 0 of RV1 0–47 that way, against 18 on tract. If the server's log shows that line, stop the run.
+
+The layout:
 
 ```text
 /root/sts2/sm-gpu/{spire-mentor, fool-cloud/alphadefect-rv1/rust-adapter, AlphaDefect-Public, target}
