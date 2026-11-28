@@ -18,6 +18,7 @@
 //! `SimAdvisor`: the same command line, plus the brain.
 
 pub mod backend;
+pub mod draw_first;
 pub mod model;
 pub mod overrides;
 pub mod turn_history;

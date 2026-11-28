@@ -32,6 +32,8 @@ sts2-content = { path = "../sts2-content" }
 sts2-wire = { path = "../sts2-wire" }
 sts2-e2e = { path = "../sts2-e2e" }
 sts2-advisor = { path = "../sts2-advisor" }
+sts2-mcts = { path = "../sts2-mcts" }
+smallvec = "1"
 sim-advisor = { path = "../sim-advisor" }
 # The AlphaDefect host and encoder (a separate git repository; its own path
 # dependencies are this checkout's engine crates, so the graph has one sts2-core).

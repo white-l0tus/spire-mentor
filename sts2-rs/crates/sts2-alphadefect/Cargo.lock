@@ -1434,10 +1434,12 @@ dependencies = [
  "mimalloc",
  "serde_json",
  "sim-advisor",
+ "smallvec",
  "sts2-advisor",
  "sts2-content",
  "sts2-core",
  "sts2-e2e",
+ "sts2-mcts",
  "sts2-wire",
  "tract-onnx",
 ]
