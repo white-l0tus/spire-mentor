@@ -259,6 +259,13 @@ pub fn canon(s: &CombatState, relax: bool) -> CombatState {
         c.player.discard.sort_by_cached_key(order);
         c.combat_log.last_attack_skill_played = None;
     }
+    // A non-X card's paid cost of its latest play (`energy_spent`, C#
+    // `ResourceInfo.EnergyValue`): overwritten at the start of every play
+    // before anything reads it, so a card played earlier is the same card
+    // as one that was not (`cards::observational_energy_spent`, GH #741).
+    for k in &mut c.cards {
+        k.energy_spent = sts2_core::cards::observational_energy_spent(k);
+    }
     // Per-play scratch the engine sets when a play starts, before any read
     // (`PlayerCombatState::powered_hits_at_card_play_start` and its two
     // siblings; not hashed): the last play's leftovers.

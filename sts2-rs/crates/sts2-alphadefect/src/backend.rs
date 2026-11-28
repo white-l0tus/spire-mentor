@@ -1098,6 +1098,18 @@ impl AlphaDefect {
             }
             _ => {}
         }
+        // Rules 3 and 5 (veto, overblock) after the rules before them.
+        crate::rules35::apply(
+            &mut advice,
+            &mut timing,
+            model,
+            &t.host,
+            &rm,
+            state,
+            &wire,
+            &pick,
+            ctx.names,
+        );
         advice["timing_ms"] = timing;
         Ok(advice)
     }
@@ -2017,6 +2029,7 @@ pub fn plan_rollout(
                 .map_or_else(|| json!({}), combat_state_to_bridge_state);
             let taken = taken_of(&sim, a);
             let drawn0 = drawn(&sim);
+            let prev = sim.combat.clone();
             if h.step(&mut sim, choice).is_err() {
                 walk.steps.pop();
                 trace.pop();
@@ -2035,7 +2048,18 @@ pub fn plan_rollout(
             };
             let after_state = board_view(after);
             if after.pending_choice.is_none() {
+                let walk0 = walk.clone();
                 walk.advance(&action, &before, &after_state, None);
+                if walk.done {
+                    // A random outcome that does not matter (Punch of Joy's
+                    // pick among identical Sadness): the walk goes on.
+                    let sym = (&walk0, &action, &before, &after_state, state);
+                    if let Some(w) =
+                        crate::symmetry::continue_walk(sym, prev.as_ref(), taken, after)
+                    {
+                        walk = w;
+                    }
+                }
                 line.units.extend(unit.take());
             } else if choice_is_certain(after) {
                 // The move itself, as any other; then its choice.

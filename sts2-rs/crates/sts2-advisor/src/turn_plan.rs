@@ -22,6 +22,12 @@
 //!   that can pick on the choice itself may instead add a `choose` step
 //!   ([`PlanWalk::choice_step`]) and go on past it
 //!   ([`PlanWalk::advance_choice`]);
+//! * a move whose random outcome is proven not to matter (the hand after
+//!   it is the same multiset of cards in every outcome: a transform of one
+//!   of several identical cards) may go on past itself
+//!   ([`PlanWalk::advance_carried`]); a card whose place in the player's
+//!   hand that leaves uncertain (or a card the move made) is then named,
+//!   not indexed: its later step has `card_name` and no `card_index`;
 //! * `end_turn` is the last step when the line reaches it;
 //! * the enemy roster must keep its length (`target_index` addresses it).
 //!
@@ -127,7 +133,13 @@ pub fn step_label(state: &Value, step: &Value) -> String {
             let hand = py::list(state, "hand");
             let card = index_in(py::get(step, "card_index"), hand.len())
                 .map_or(&Value::Null, |i| &hand[i]);
-            name_or(card, &["name", "id"], || "?".into())
+            // A card the walk knows by identity only ([`PlanWalk::advance_carried`]).
+            let named = py::get(step, "card_name");
+            if card.is_null() && py::truthy(named) {
+                py::str_of(named)
+            } else {
+                name_or(card, &["name", "id"], || "?".into())
+            }
         }
         Some("potion") => {
             let slot = py::get(step, "slot");
@@ -202,6 +214,10 @@ pub struct PlanWalk {
     hand_map: Vec<Option<i64>>,
     /// Engine (dense) potion slot -> the mod's belt slot.
     potion_map: Vec<i64>,
+    /// Per engine hand index (beside [`Self::hand_map`]): the name of a card
+    /// the walk knows by identity only, with no mod index (`None`
+    /// elsewhere). Set by [`Self::advance_carried`].
+    named: Vec<Option<String>>,
     pub steps: Vec<Value>,
     pub done: bool,
 }
@@ -211,10 +227,11 @@ impl PlanWalk {
     /// mod's `combat_action` payload.
     #[must_use]
     pub fn new(wire: &Value, state: &Value) -> Self {
-        let hand_map = py::list(py::get(wire, "deck"), "hand")
+        let hand_map: Vec<Option<i64>> = py::list(py::get(wire, "deck"), "hand")
             .iter()
             .map(|c| py::get(c, "stable_idx").as_i64())
             .collect();
+        let named = vec![None; hand_map.len()];
         let potion_map = py::list(state, "potions")
             .iter()
             .filter(|p| p.is_object() && !py::truthy(py::get(p, "empty")))
@@ -224,6 +241,7 @@ impl PlanWalk {
             state: state.clone(),
             hand_map,
             potion_map,
+            named,
             steps: Vec::new(),
             done: false,
         }
@@ -240,9 +258,14 @@ impl PlanWalk {
             }
             Some("play") => {
                 let ei = index_in(py::get(action, "card_index"), self.hand_map.len())?;
-                let card = self.hand_map[ei]?;
                 step.insert("action".into(), "play".into());
-                step.insert("card_index".into(), card.into());
+                if let Some(card) = self.hand_map[ei] {
+                    step.insert("card_index".into(), card.into());
+                } else {
+                    // Known by identity only: named, never indexed.
+                    let name = self.named.get(ei)?.clone()?;
+                    step.insert("card_name".into(), name.into());
+                }
             }
             Some("potion" | "drink_potion") => {
                 let d = index_in(py::get(action, "slot"), self.potion_map.len())?;
@@ -339,7 +362,7 @@ impl PlanWalk {
             .collect();
         if gone.iter().all(|&i| i < self.hand_map.len()) && same_hand(&now, &kept) {
             for &i in gone.iter().rev() {
-                self.hand_map.remove(i);
+                self.remove_card(i);
             }
             return;
         }
@@ -369,7 +392,7 @@ impl PlanWalk {
                             self.done = true;
                             return;
                         }
-                        self.hand_map.remove(ei);
+                        self.remove_card(ei);
                     }
                     _ => self.done = true,
                 }
@@ -389,6 +412,92 @@ impl PlanWalk {
             }
             _ => self.done = true,
         }
+    }
+
+    fn remove_card(&mut self, ei: usize) {
+        self.hand_map.remove(ei);
+        if ei < self.named.len() {
+            self.named.remove(ei);
+        }
+    }
+
+    /// Account for `action` having moved the fight `before` -> `after` with
+    /// a random outcome the caller proved does not matter: in every outcome
+    /// the hand after it is the same multiset of cards (by identity, its
+    /// uids and order aside) and the rest of the fight the same. `carried`
+    /// (one per card of the hand after, in engine order) is the engine hand
+    /// index BEFORE the move of the card it certainly is, in every outcome
+    /// (`None`: a card the move made, or one whose fate differs between
+    /// outcomes); `names` names each card of the hand after. A carried card
+    /// keeps its place in the player's hand; any other is named only (its
+    /// later step has `card_name` and no `card_index`). Ends the walk
+    /// when the mapping does not fit.
+    pub fn advance_carried(
+        &mut self,
+        action: &Value,
+        before: &Value,
+        after: &Value,
+        carried: &[Option<usize>],
+        names: &[String],
+    ) {
+        let n = hand_key(after).len();
+        if roster_len(after) != roster_len(before)
+            || carried.len() != n
+            || names.len() != n
+            || self.named.len() != self.hand_map.len()
+        {
+            self.done = true;
+            return;
+        }
+        let played = match py::get(action, "action").as_str() {
+            Some("play") => {
+                let ei = usize::try_from(py::int_of(py::get(action, "card_index"))).ok();
+                match ei {
+                    Some(ei) if ei < self.hand_map.len() => Some(ei),
+                    _ => {
+                        self.done = true;
+                        return;
+                    }
+                }
+            }
+            Some("potion" | "drink_potion") => {
+                let slot = usize::try_from(py::int_of(py::get(action, "slot"))).ok();
+                match slot {
+                    Some(s) if s < self.potion_map.len() => {
+                        self.potion_map.remove(s);
+                    }
+                    _ => {
+                        self.done = true;
+                        return;
+                    }
+                }
+                None
+            }
+            _ => {
+                self.done = true;
+                return;
+            }
+        };
+        let mut map = Vec::with_capacity(n);
+        let mut named = Vec::with_capacity(n);
+        for (c, name) in carried.iter().zip(names) {
+            match *c {
+                Some(i) if i < self.hand_map.len() && Some(i) != played => {
+                    map.push(self.hand_map[i]);
+                    named.push(self.named[i].clone());
+                }
+                Some(_) => {
+                    self.done = true;
+                    return;
+                }
+                None => {
+                    map.push(None);
+                    named.push(Some(name.clone()));
+                }
+            }
+        }
+        self.hand_map = map;
+        self.named = named;
     }
 }
 
@@ -623,6 +732,67 @@ mod tests {
             &[],
         );
         assert!(drew.done);
+    }
+
+    #[test]
+    fn a_carried_hand_keeps_the_certain_cards_and_names_the_rest() {
+        let wire =
+            json!({"deck": {"hand": [{"stable_idx": 0}, {"stable_idx": 1}, {"stable_idx": 2}]}});
+        let mut walk = PlanWalk::new(&wire, &board());
+        let hand = |h: Value| json!({"hand": h, "enemies": [{}]});
+        let before = hand(json!([{"id": "PUNCH"}, {"id": "SAD"}, {"id": "STRIKE"}]));
+        let after = hand(json!([{"id": "JOY"}, {"id": "STRIKE"}]));
+        let play0 = json!({"action": "play", "card_index": 0, "target_index": 0});
+        walk.advance(&play0, &before, &after, None);
+        assert!(walk.done, "the plain walk stops on the transform");
+        let mut walk = PlanWalk::new(&wire, &board());
+        // The Joy is new (no place in the player's hand); the Strike was
+        // engine card 2 in every outcome.
+        walk.advance_carried(
+            &play0,
+            &before,
+            &after,
+            &[None, Some(2)],
+            &["Joy".into(), "Strike".into()],
+        );
+        assert!(!walk.done);
+        let joy = walk
+            .to_step(&json!({"action": "play", "card_index": 0, "target_index": 1}))
+            .expect("named");
+        assert_eq!(
+            joy,
+            json!({"action": "play", "card_name": "Joy", "target_index": 1})
+        );
+        assert_eq!(step_label(&board(), &joy), "Joy → Rat #2");
+        assert_eq!(
+            walk.to_step(&json!({"action": "play", "card_index": 1})),
+            Some(json!({"action": "play", "card_index": 2}))
+        );
+        // Playing the named card keeps the map aligned.
+        walk.advance(
+            &json!({"action": "play", "card_index": 0}),
+            &after,
+            &hand(json!([{"id": "STRIKE"}])),
+            None,
+        );
+        assert!(!walk.done);
+        assert_eq!(
+            walk.to_step(&json!({"action": "play", "card_index": 0})),
+            Some(json!({"action": "play", "card_index": 2}))
+        );
+        // The played card cannot be carried; a length mismatch ends it.
+        let mut bad = PlanWalk::new(&wire, &board());
+        bad.advance_carried(
+            &play0,
+            &before,
+            &after,
+            &[Some(0), Some(2)],
+            &["a".into(), "b".into()],
+        );
+        assert!(bad.done);
+        let mut short = PlanWalk::new(&wire, &board());
+        short.advance_carried(&play0, &before, &after, &[None], &["a".into()]);
+        assert!(short.done);
     }
 
     #[test]

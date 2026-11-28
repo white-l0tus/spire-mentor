@@ -1037,6 +1037,33 @@ no change:
   and `timing_ms.rules` (both rules and draw first) their times. One 300 ms
   budget covers them; a check past it stops with `skip`/`stop` "budget" and the
   model's pick stands. Every `prob` stays the model's.
+- **A plan past a random pick that does not matter:** a move whose random
+  outcome leaves the same hand as a multiset of cards in every outcome (Punch
+  of Joy transforming one of several identical Sadness, or the only one) no
+  longer ends the plan: the brain replays the move under every RNG stream
+  reseeded (48 worlds and the rebuild's own) and goes on when every outcome
+  is the same fight up to which identical card is which. A later step that
+  plays a card the move made, or one whose place in the hand the roll left
+  uncertain, names it instead of indexing it:
+  `{"action": "play", "card_name": "기쁨", "label": "기쁨 → …", "target_index"?}`,
+  with no `card_index` (it marks nothing on the board, like a `choose`
+  step).
+- **Veto a wasted move (rule 3):** when the engine proves that not making
+  the model's move dominates making it (the same turn without it, the
+  model's continuation copied, compared through the enemy turn: a potion
+  kept whose effect was lost, a play that only hurts), the move is vetoed
+  and the next-ranked move that is not takes the crown.
+  `advice.dominance = {"rule": "veto", "vetoed": [labels], "margin", "line"}`,
+  the `note` ends "vetoed: <move> (no effect)".
+- **Overblock (rule 5):** when the model's move is a block card the turn
+  does not need (ending the turn now loses no HP) and a card of equal or
+  lower cost in its place (Attacks first) is proven dominant through the
+  enemy turn, that card takes the crown:
+  `advice.dominance = {"rule": "overblock", "replaced", "with", "margin", "line"}`,
+  the `note` ends "overblock: <card> instead of <card> (proven no worse)".
+  Both rules keep every `prob` the model's; the plan is the model's greedy
+  plan from the new move. `advice.rules.veto` / `advice.rules.overblock`
+  record every check, `timing_ms.veto` / `timing_ms.overblock` their time.
 - A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
   multi-relic chest, co-op) is answered by the search with
   `advice.instinct_unavailable` set, as an Instinct fallback is.

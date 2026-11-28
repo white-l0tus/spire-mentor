@@ -24,6 +24,10 @@ pub mod model;
 pub mod overrides;
 pub mod replay;
 pub mod rules;
+pub mod rule_overblock;
+pub mod rule_veto;
+pub mod rules35;
+pub mod symmetry;
 pub mod turn_history;
 
 use std::path::Path;

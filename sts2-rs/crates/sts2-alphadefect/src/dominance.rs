@@ -1531,7 +1531,7 @@ fn stream_index(name: &str) -> usize {
     STREAMS.iter().position(|s| *s == name).expect("a stream")
 }
 
-fn streams(st: &mut CombatState) -> [&mut Rng; 18] {
+pub(crate) fn streams(st: &mut CombatState) -> [&mut Rng; 18] {
     let r = &mut st.run_rng;
     [
         &mut st.rng,
@@ -1561,31 +1561,26 @@ fn counters(st: &CombatState) -> Vec<u32> {
 }
 
 /// Every stream of `st` reseeded from `seed`, each its own.
-fn reseed(st: &mut CombatState, seed: u64) {
+pub(crate) fn reseed(st: &mut CombatState, seed: u64) {
     for (i, r) in streams(st).into_iter().enumerate() {
         *r = Rng::from_search_seed(mix(seed, i as u64 + 1));
     }
 }
 
-fn mix(seed: u64, n: u64) -> u64 {
+pub(crate) fn mix(seed: u64, n: u64) -> u64 {
     sts2_core::run_rng_set::splitmix64(seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 /// The pair of states as the class search tells worlds apart: the
-/// comparison's normalization, the RNG cursors left out.
+/// comparison's normalization, the RNG cursors left out, the card uids
+/// relabelled.
 fn pair_key(a: &CombatState, b: &CombatState, relax: bool) -> u64 {
-    let key = |s: &CombatState| {
-        let mut c = replay::canon(s, relax);
-        c.combat_log.card_play_log.clear();
-        let _ = streams(&mut c)
-            .into_iter()
-            .map(|r| *r = Rng::placeholder())
-            .count();
-        format!("{c:?}{}", replay::power_view(s))
-    };
+    // Up to which identical card is which ([`crate::symmetry::key`]): worlds
+    // whose random pick fell on another of several identical cards are one
+    // class.
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    key(a).hash(&mut h);
-    key(b).hash(&mut h);
+    crate::symmetry::key(a, relax, false).hash(&mut h);
+    crate::symmetry::key(b, relax, false).hash(&mut h);
     h.finish()
 }
 
