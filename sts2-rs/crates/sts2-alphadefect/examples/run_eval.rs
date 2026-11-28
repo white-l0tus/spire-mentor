@@ -31,6 +31,14 @@
 //! The record counts the checks, the moves and the reorders taken, and
 //! the check's time.
 //!
+//! `--veto` / `--overblock` (greedy mode, with or without `--draw-first`):
+//! at a fight turn whose move is still the model's argmax (draw-first did
+//! not change it), rules 3 and 5 run (`rules35::pick`: veto a move
+//! dominated by not making it, else replace an unneeded block card with a
+//! dominating attack); a move they take is played instead. The record
+//! (`rules35`) counts the positions, the checks, the moves changed, the
+//! "not proven" reasons and the rules' time.
+//!
 //! One run at a time per process (the encoder's per-run state is process-
 //! wide): shard seeds over processes with `--shard K/N`.
 //!
@@ -86,13 +94,15 @@ struct Args {
     max_run_secs: f64,
     verbose: bool,
     draw_first: bool,
+    veto: bool,
+    overblock: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
-         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [-v]"
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--veto] [--overblock] [-v]"
     );
     std::process::exit(2)
 }
@@ -116,6 +126,8 @@ fn parse_args() -> Args {
         max_run_secs: 7200.0,
         verbose: false,
         draw_first: false,
+        veto: false,
+        overblock: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -170,6 +182,16 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--veto" => {
+                a.veto = true;
+                i += 1;
+                continue;
+            }
+            "--overblock" => {
+                a.overblock = true;
+                i += 1;
+                continue;
+            }
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -179,7 +201,9 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    if a.seeds.as_os_str().is_empty() || (a.draw_first && a.mode != Mode::Greedy) {
+    if a.seeds.as_os_str().is_empty()
+        || ((a.draw_first || a.veto || a.overblock) && a.mode != Mode::Greedy)
+    {
         usage();
     }
     a
@@ -466,6 +490,9 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let mut df_taken = 0usize;
     let mut df_ms: Vec<f64> = Vec::new();
     let mut df_stops: BTreeMap<String, usize> = BTreeMap::new();
+    // `--veto` / `--overblock`: positions checked, the rules' checks, the
+    // plays changed, why a check was not proven, and the time.
+    let mut r35 = Rules35::default();
     loop {
         let f = match host.observe(&mut rm, stepped) {
             Ok(f) => f,
@@ -510,9 +537,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         }
         in_fight = fighting;
         let nc = f.choices.len();
+        let mut probs: Vec<f64> = Vec::new();
         let greedy = if nc > 1 {
             match model.eval(&f.frame) {
-                Ok(o) => o.argmax(),
+                Ok(o) => {
+                    probs = o.probs();
+                    o.argmax()
+                }
                 Err(e) => {
                     err = Some(format!("model: {e}"));
                     break;
@@ -576,6 +607,21 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                         df_taken += 1;
                         act = p;
                     }
+                }
+            }
+        }
+        if (args.veto || args.overblock) && fight_turn && nc > 1 && act == greedy {
+            let cfg = sts2_alphadefect::rules35::Cfg {
+                veto: args.veto,
+                overblock: args.overblock,
+                ..Default::default()
+            };
+            let (pick, out) =
+                sts2_alphadefect::rules35::pick(model, &host, &rm, &probs, greedy, &cfg);
+            r35.note(&out);
+            if let Some(p) = pick {
+                if p != greedy {
+                    act = p;
                 }
             }
         }
@@ -698,11 +744,88 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "search_ms_p90": pct(0.9),
         "search_ms_max": pct(1.0),
         "draw_first": draw_first,
+        "rules35": if args.veto || args.overblock { r35.to_value() } else { Value::Null },
         "death": death,
         "bosses": bosses,
         "by_room": by_room,
         "fights": fights.iter().map(Fight::to_value).collect::<Vec<_>>(),
     })
+}
+
+/// The `--veto` / `--overblock` record of a run.
+#[derive(Default)]
+struct Rules35 {
+    positions: usize,
+    veto_screens: usize,
+    veto_full: usize,
+    vetoed: usize,
+    veto_fired: usize,
+    ob_gated: usize,
+    ob_tried: usize,
+    ob_fired: usize,
+    /// Verdicts that were "not proven", by reason (first two `:` parts).
+    not_proven: BTreeMap<String, usize>,
+    ms: Vec<f64>,
+}
+
+impl Rules35 {
+    fn note(&mut self, out: &sts2_alphadefect::rules35::Out) {
+        use sts2_alphadefect::dominance::Verdict;
+        let mut np = |v: &Verdict| {
+            if let Verdict::NotProven { reason } = v {
+                let r = reason.split(':').take(2).collect::<Vec<_>>().join(":");
+                *self.not_proven.entry(r).or_default() += 1;
+            }
+        };
+        if let Some(v) = &out.veto {
+            for c in &v.checked {
+                np(&c.screen);
+                if let Some(f) = &c.full {
+                    np(f);
+                }
+            }
+        }
+        if let Some(o) = &out.overblock {
+            for t in &o.tried {
+                np(&t.verdict);
+            }
+        }
+        self.positions += 1;
+        if let Some(v) = &out.veto {
+            self.veto_screens += v.checked.len();
+            self.veto_full += v.checked.iter().filter(|c| c.full.is_some()).count();
+            self.vetoed += v.vetoed.len();
+            self.veto_fired += usize::from(v.pick.is_some());
+        }
+        if let Some(o) = &out.overblock {
+            self.ob_gated += usize::from(o.gated);
+            self.ob_tried += o.tried.len();
+            self.ob_fired += usize::from(o.pick.is_some());
+        }
+        self.ms.push(out.ms());
+    }
+
+    fn to_value(&self) -> Value {
+        let mut ms = self.ms.clone();
+        ms.sort_by(f64::total_cmp);
+        let pct = |q: f64| -> Value {
+            if ms.is_empty() {
+                Value::Null
+            } else {
+                let i = ((ms.len() - 1) as f64 * q).round() as usize;
+                json!((ms[i] * 10.0).round() / 10.0)
+            }
+        };
+        json!({
+            "positions": self.positions,
+            "veto": {"screens": self.veto_screens, "full": self.veto_full,
+                     "vetoed": self.vetoed, "fired": self.veto_fired},
+            "overblock": {"gated": self.ob_gated, "tried": self.ob_tried, "fired": self.ob_fired},
+            "not_proven": self.not_proven,
+            "ms_sum": (ms.iter().sum::<f64>()).round(),
+            "ms_p50": pct(0.5), "ms_p90": pct(0.9), "ms_p99": pct(0.99), "ms_max": pct(1.0),
+        })
+    }
 }
 
 fn main() {
