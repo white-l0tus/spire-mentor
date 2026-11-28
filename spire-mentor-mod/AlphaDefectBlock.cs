@@ -15,6 +15,8 @@
 //   run.potion_odds    Observation.cs (_f[19] = PlayerOdds.PotionReward.CurrentValue)
 //   run.unknown_odds   Observation.cs (_f[16-18] = Odds.UnknownMapPoint.*Odds)
 //   run.card_shop_removals_used  Header.cs (Header[28] = ExtraFields.CardShopRemovalsUsed)
+//   rewards            RunSession.cs CardRewardDecision (RewardsFlow.Unclaimed): on a
+//                      card_reward opened off a reward screen, the set's other rewards
 //
 // Everything is read by reflection, by member name: the DLL binds against every
 // supported game build, and several of these entry types (ArrowShotEntry,
@@ -24,6 +26,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -67,10 +70,17 @@ internal static class AlphaDefectBlock
     };
 
     /// <summary>The block for a message, or null when there is nothing to send.</summary>
-    public static Dictionary<string, object>? Build(RunState? runState, Player? me)
+    public static Dictionary<string, object>? Build(RunState? runState, Player? me,
+        Dictionary<string, object>? msg = null)
     {
         if (runState == null || me == null) return null;
         var block = new Dictionary<string, object> { ["v"] = 1 };
+        try
+        {
+            var rewards = msg != null ? Rewards(msg) : null;
+            if (rewards != null) block["rewards"] = rewards;
+        }
+        catch { }
         try { block["run"] = Run(runState, me); } catch { }
         try
         {
@@ -80,6 +90,83 @@ internal static class AlphaDefectBlock
         catch { }
         try { Combat(me, block); } catch { }
         return block;
+    }
+
+    /// <summary>
+    /// The reward set behind a card reward opened off the reward screen, as C#
+    /// CardRewardDecision shows it (RewardsFlow.Unclaimed): every reward of the set not yet
+    /// taken, not the open one and not a card reward opened and skipped before
+    /// (`pending`, each with its position in the set), and the positions of all the set's
+    /// card rewards (`card_slots`: a card reward's group counts the taken ones too,
+    /// RunInfo.RewardZone). Null on any other message, or with no reward screen open.
+    /// </summary>
+    private static Dictionary<string, object>? Rewards(Dictionary<string, object> msg)
+    {
+        if (!msg.TryGetValue(NonCombatBridgeProtocol.TypeField, out object? type)
+            || type as string != NonCombatBridgeProtocol.CardRewardState)
+            return null;
+        if (msg.ContainsKey("surface")) return null; // a choose-a-card screen, no reward set
+        if (P(MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance, "_overlays") is not IEnumerable overlays)
+            return null;
+        object? screen = null;
+        foreach (object? o in overlays)
+            if (o?.GetType().Name == "NRewardsScreen") screen = o;
+        if (P(screen, "_rewardsSet") is not MegaCrit.Sts2.Core.Rewards.RewardsSet set) return null;
+        var skipped = new HashSet<object>();
+        if (P(screen, "_skippedRewardButtons") is IEnumerable buttons)
+            foreach (object? b in buttons)
+                if (P(b, "Reward") is { } r) skipped.Add(r);
+        var offered = new List<string>();
+        if (msg.TryGetValue("cards", out object? cards) && cards is IEnumerable list)
+            foreach (object? c in list)
+                if (c is IDictionary<string, object?> d && d.TryGetValue("id", out object? id))
+                    offered.Add(id?.ToString() ?? "");
+        var slots = new List<object>();
+        var pending = new List<object>();
+        bool openFound = false;
+        for (int i = 0; i < set.Rewards.Count; i++)
+        {
+            var r = set.Rewards[i];
+            if (r is MegaCrit.Sts2.Core.Rewards.CardReward) slots.Add(i);
+            if (r.SuccessfullySelected) continue;
+            if (!openFound && r is MegaCrit.Sts2.Core.Rewards.CardReward open
+                && open.Cards.Select(c => c.Id.Entry).SequenceEqual(offered))
+            {
+                openFound = true;
+                continue;
+            }
+            if (skipped.Contains(r)) continue;
+            Dictionary<string, object?>? row = r switch
+            {
+                MegaCrit.Sts2.Core.Rewards.CardReward cr => new()
+                {
+                    ["kind"] = "card",
+                    ["cards"] = cr.Cards.Select(c => (object?)SimStateExtractor.SerializeCard(c)).ToList(),
+                },
+                MegaCrit.Sts2.Core.Rewards.PotionReward { Potion: not null } pr => new()
+                {
+                    ["kind"] = "potion", ["id"] = pr.Potion.Id.Entry,
+                },
+                MegaCrit.Sts2.Core.Rewards.RelicReward { Relic: not null } rr => new()
+                {
+                    ["kind"] = "relic", ["id"] = rr.Relic.Id.Entry, ["is_wax"] = rr.Relic.IsWax,
+                },
+                MegaCrit.Sts2.Core.Rewards.SpecialCardReward sr when P(sr, "_card") is MegaCrit.Sts2.Core.Models.CardModel card => new()
+                {
+                    ["kind"] = "special_card", ["card"] = SimStateExtractor.SerializeCard(card),
+                },
+                MegaCrit.Sts2.Core.Rewards.GoldReward gr => new()
+                {
+                    ["kind"] = "gold", ["amount"] = gr.Amount,
+                },
+                _ => null,
+            };
+            if (row == null) continue;
+            row["slot"] = i;
+            pending.Add(row);
+        }
+        if (!openFound) return null;
+        return new Dictionary<string, object> { ["card_slots"] = slots, ["pending"] = pending };
     }
 
     /// <summary>The run's odds and shop removals (Observation.cs _f[16-19], Header.cs 28).</summary>

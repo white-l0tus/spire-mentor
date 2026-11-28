@@ -581,7 +581,7 @@ public class SimShopRoomHandler : IRoomHandler, IHandler
         List<Dictionary<string, object>> stock = room.Inventory.GetAllSlots()
             .Select(slot =>
             {
-                Dictionary<string, object> row = ShopStockRow(slot);
+                Dictionary<string, object> row = ShopStockRow(slot, room.Inventory.Inventory);
                 int at = purchasable.IndexOf(slot);
                 if (at >= 0)
                     row["option"] = at + 1;
@@ -642,7 +642,7 @@ public class SimShopRoomHandler : IRoomHandler, IHandler
     /// The workbench mirror renders the whole shopfront from these; the
     /// advice ``options`` stay purchasable-only (see ShopOption callers).
     /// </summary>
-    internal static Dictionary<string, object> ShopStockRow(NMerchantSlot slot)
+    internal static Dictionary<string, object> ShopStockRow(NMerchantSlot slot, MerchantInventory? inventory = null)
     {
         var row = new Dictionary<string, object>
         {
@@ -653,7 +653,13 @@ public class SimShopRoomHandler : IRoomHandler, IHandler
             ["affordable"] = slot.Entry.EnoughGold,
         };
         if (slot.Entry is MerchantCardEntry saleCard)
+        {
             row["on_sale"] = saleCard.IsOnSale;
+            // A colorless-row slot (MerchantInventory.ColorlessCardEntries), sold out or
+            // not: a mirror that restocks the whole shopfront needs the two rows apart.
+            if (inventory != null)
+                row["is_colorless"] = inventory.ColorlessCardEntries.Contains(saleCard);
+        }
         Dictionary<string, object?>? detail = ShopEntryDetail(slot);
         if (detail != null)
             row["item"] = detail;

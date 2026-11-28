@@ -168,7 +168,7 @@ public static class SimStateExtractor
         // the envelope down.
         try
         {
-            var ad = AlphaDefectBlock.Build(runState, player);
+            var ad = AlphaDefectBlock.Build(runState, player, msg);
             if (ad != null)
                 msg["alphadefect"] = ad;
         }

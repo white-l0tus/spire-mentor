@@ -1498,7 +1498,7 @@ internal static class SimScreenAdvice
         try
         {
             state["stock"] = room.Inventory.GetAllSlots()
-                .Select(SimShopRoomHandler.ShopStockRow)
+                .Select(slot => SimShopRoomHandler.ShopStockRow(slot, room.Inventory.Inventory))
                 .ToList();
         }
         catch (Exception ex)
@@ -2980,6 +2980,12 @@ internal static class SimScreenAdvice
             ["selected_count"] = Math.Max(0, selected),
             ["combat"] = (object?)SimCombatHandler.BuildEmbeddedCombatState(me)!,
         };
+        if (selected > 0 && SelectedCards(screen) is { } taken)
+        {
+            // The cards already taken (`cards` never lists them): a brain that rebuilds the
+            // grid replays them first, so its picked count and minimum are the game's.
+            state["selected_cards"] = taken.Select(c => SimStateExtractor.SerializeCard(c)).ToList();
+        }
         SimStateExtractor.ApplyEnvelope(state, runState, me);
 
         return new SimScreenDecision
