@@ -155,3 +155,50 @@ fn the_reward_set_behind_a_card_reward_lands_on_the_rebuild() {
         [1, 3]
     );
 }
+
+/// This turn's melodies ride the block onto the rebuilt fight (live log,
+/// floor 33: Ki Hop and Wah Cho played, so Coda and Cho Limbs cost 0 and
+/// stay playable at 0 energy; the rebuild priced them at 6 and 2).
+#[test]
+fn the_turns_melodies_price_coda_and_cho_limbs() {
+    let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
+    // As the mod shows them: the game's discounted cost over the base.
+    let card = |id: &str, base: i64, ty: &str| {
+        json!({"id": id, "name": id, "cost": 0, "effective_cost": 0, "base_cost": base, "type": ty,
+               "upgrade_level": 0, "pile": "Hand", "target_type": "AnyEnemy"})
+    };
+    let board = json!({
+        "type": "combat_action", "game_version": "v0.114.0",
+        "player": {"hp": 50, "max_hp": 80, "block": 0, "energy": 0, "max_energy": 3, "powers": [],
+                   "cards_played_this_turn": [2, 0, 0, 0, 0]},
+        "hand": [card("CODA", 6, "Attack"), card("CHO_LIMBS", 2, "Skill")],
+        "draw_pile": {"cards": []}, "discard_pile": {"cards": []}, "exhaust_pile": {"cards": []},
+        "enemies": [{"id": "NIBBIT", "name": "Nibbit", "hp": 40, "max_hp": 43, "block": 0,
+                     "is_alive": true, "powers": [], "next_move_id": "BUTT_MOVE",
+                     "intents": [{"intent_type": "Attack", "damage": 12, "hits": 1}]}],
+        "potions": [], "round": 3, "act": 3, "floor": 33, "room_type": "Monster",
+        "run_state": {"character": "FOOL", "ascension": 10, "hp": 50, "max_hp": 80, "gold": 0,
+                      "relics": [], "potions": [], "master_deck": []},
+        "alphadefect": {"v": 1, "combat_stats": {
+            "0": {"1": 2}, "4": {"7": 1, "8": 1, "9": 1, "10": 3, "11": 2}}},
+    });
+    let (wire, _) =
+        sts2_advisor::board::combat_wire(&board, Some("Fool"), 10, 0, 0).expect("the board's wire");
+    let mut fight = sts2_advisor::combat_mirror::build_state(&wire)
+        .expect("the fight")
+        .state;
+    let plays = |f: &sts2_core::CombatState| {
+        sts2_core::legal_actions(f)
+            .iter()
+            .filter(|a| matches!(a, sts2_core::Action::PlayCard { .. }))
+            .count()
+    };
+    assert_eq!(
+        plays(&fight),
+        0,
+        "the rebuild alone prices both at their base cost"
+    );
+    sts2_alphadefect::turn_history::seed(&mut fight, &board);
+    assert_eq!(sts2_core::fool::melodies_this_turn(&fight), 3);
+    assert!(plays(&fight) >= 2, "Coda (at its target) and Cho Limbs");
+}

@@ -20,6 +20,7 @@
 pub mod backend;
 pub mod model;
 pub mod overrides;
+pub mod turn_history;
 
 use std::path::Path;
 use std::sync::Arc;
