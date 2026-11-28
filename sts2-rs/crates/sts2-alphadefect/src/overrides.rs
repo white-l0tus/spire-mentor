@@ -17,6 +17,13 @@
 //! }
 //! ```
 //!
+//! On a card reward opened off a reward screen the block also carries the
+//! set's other rewards (`"rewards"`): `card_slots`, the set positions of all
+//! its card rewards (taken, skipped and open ones included), and `pending`,
+//! each reward still waiting (`{"slot", "kind": "card"|"potion"|"relic"|
+//! "special_card"|"gold", "cards"|"id"|"card"|"amount", "is_wax"}`), as C#
+//! `RewardsFlow.Unclaimed` lists them beside the open one.
+//!
 //! `combat_stats` is keyed by the combat-stat record's subtype (its feature
 //! 0: 0 the player's turn and fight counts, 2 discards and draws, 3 the
 //! format-22 counts, 4 the Fool's) and then by feature index; `stars` is the
@@ -38,6 +45,45 @@ pub struct Block {
     pub potion_odds: Option<f32>,
     pub removals_used: Option<u32>,
     pub unknown_odds: Vec<(RoomType, f32)>,
+    /// The reward set behind an open card reward: `(card_slots, pending)`.
+    pub rewards: Option<(Vec<usize>, Vec<Value>)>,
+}
+
+/// A reward-set card as the engine builds it.
+fn reward_card(v: &Value, version: sts2_core::GameVersion) -> Option<sts2_core::cards::Card> {
+    let spec = sts2_wire::graft::card_spec(&sts2_advisor::graft::card_spec(v)).ok()?;
+    sts2_wire::graft::build_card(&spec, version).ok()
+}
+
+/// A waiting reward of the block as the engine's screen reward.
+fn screen_reward(
+    v: &Value,
+    version: sts2_core::GameVersion,
+) -> Option<sts2_core::runstate::ScreenReward> {
+    use sts2_core::runstate::{CardReward, ScreenReward};
+    let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+    Some(match v.get("kind").and_then(Value::as_str)? {
+        "card" => {
+            let cards: Vec<_> = v
+                .get("cards")?
+                .as_array()?
+                .iter()
+                .map(|c| reward_card(c, version))
+                .collect::<Option<_>>()?;
+            ScreenReward::Card(CardReward::from_cards(&cards))
+        }
+        "potion" => ScreenReward::Potion(sts2_wire::graft::resolve_potion(id)?),
+        "relic" => ScreenReward::Relic {
+            relic: sts2_wire::graft::resolve_relic_id(
+                id.strip_prefix("RELIC.").unwrap_or(id),
+                version,
+            )?,
+            is_wax: v.get("is_wax").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "special_card" => ScreenReward::SpecialCard(reward_card(v.get("card")?, version)?),
+        "gold" => ScreenReward::Gold(i32::try_from(v.get("amount")?.as_i64()?).ok()?),
+        _ => return None,
+    })
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -115,11 +161,42 @@ impl Block {
                 }
             }
         }
+        if let Some(r) = b.get("rewards") {
+            let slots = r
+                .get("card_slots")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|u| u as usize))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pending = r
+                .get("pending")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            out.rewards = Some((slots, pending));
+        }
         Some(out)
     }
 
     /// Put the run-level values on a rebuilt run (before it is encoded).
     pub fn apply_run(&self, rm: &mut RunManager) {
+        if let (Some((slots, pending)), sts2_core::run_manager::Phase::CardReward) =
+            (&self.rewards, rm.phase())
+        {
+            let version = rm.run_state.game_version;
+            let entries: Vec<_> = pending
+                .iter()
+                .filter_map(|p| {
+                    let slot = p.get("slot")?.as_u64()? as usize;
+                    Some((slot, screen_reward(p, version)?))
+                })
+                .collect();
+            rm.debug_set_reward_screen(entries);
+            fool_alphadefect_adapter::obs::run::seed_card_rewards(slots);
+        }
         let rs = &mut rm.run_state;
         if let Some(p) = self.potion_odds {
             rs.potion_reward_odds.current_value = p;
@@ -211,7 +288,57 @@ pub fn from_reference(f: &Frame, rm: &RunManager, in_fight: bool) -> Value {
     let rs = &rm.run_state;
     let odds = &rs.unknown_map_point_odds.current;
     let o = |rt| odds.get(&rt).copied().unwrap_or(0.0);
-    json!({
+    let rewards = (rm.phase() == sts2_core::run_manager::Phase::CardReward)
+        .then(|| rm.reward_screen())
+        .flatten()
+        .map(|screen| {
+            use sts2_core::runstate::ScreenReward as R;
+            let card = |c: &sts2_core::cards::Card| {
+                let mut o = json!({"id": c.card_id.to_python_name(),
+                                   "upgrade_level": i64::from(u8::from(c.upgraded)) + i64::from(c.extra_upgrades)});
+                if let Some((e, n)) = sts2_wire::emit::run_manager::card_enchantment(&c.enchantments) {
+                    o["enchantment"] = json!(e);
+                    o["enchantment_amount"] = json!(n);
+                }
+                o
+            };
+            let pending: Vec<Value> = screen
+                .iter()
+                .filter_map(|e| {
+                    let mut v = match &e.reward {
+                        R::Card(cr) => {
+                            let cards: Vec<Value> = cr
+                                .options
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &id)| {
+                                    let mut c = sts2_core::Card::pod_defaults();
+                                    c.card_id = id;
+                                    c.upgraded = cr.upgraded.get(i).copied().unwrap_or(false);
+                                    if let Some(en) = cr.enchantments.get(i) {
+                                        c.enchantments = *en;
+                                    }
+                                    card(&c)
+                                })
+                                .collect();
+                            json!({"kind": "card", "cards": cards})
+                        }
+                        R::Potion(k) => json!({"kind": "potion", "id": k.python_name()}),
+                        R::Relic { relic, is_wax } => {
+                            json!({"kind": "relic", "id": relic.to_python_name(), "is_wax": is_wax})
+                        }
+                        R::SpecialCard(c) => json!({"kind": "special_card", "card": card(c)}),
+                        R::Gold(n) => json!({"kind": "gold", "amount": n}),
+                        _ => return None,
+                    };
+                    v["slot"] = json!(e.index);
+                    Some(v)
+                })
+                .collect();
+            json!({"card_slots": fool_alphadefect_adapter::obs::run::card_reward_indices(),
+                   "pending": pending})
+        });
+    let mut block = json!({
         "v": 1,
         "combat_stats": cs,
         "stars": stars,
@@ -222,5 +349,9 @@ pub fn from_reference(f: &Frame, rm: &RunManager, in_fight: bool) -> Value {
             "unknown_odds": {"monster": o(RoomType::Monster), "elite": o(RoomType::Elite),
                               "treasure": o(RoomType::Treasure), "shop": o(RoomType::Shop)},
         },
-    })
+    });
+    if let Some(r) = rewards {
+        block["rewards"] = r;
+    }
+    block
 }

@@ -89,3 +89,69 @@ fn the_mods_block_parses() {
     assert_eq!(b.removals_used, Some(2));
     assert_eq!(b.unknown_odds.len(), 2);
 }
+
+/// Pael's Legion's pet comes back from the board's `pets` (the wire's fight
+/// has no such creature), once, alive as the board shows it.
+#[test]
+fn the_legion_pet_comes_back_from_the_board() {
+    use sts2_core::MonsterKind;
+    let mut fight = sts2_core::CombatState::default();
+    let state = json!({"pets": [{"id": "PAELS_LEGION", "is_alive": true, "hp": 9999,
+                                  "max_hp": 9999, "block": 6}]});
+    sts2_alphadefect::backend::restore_pets(&mut fight, &state);
+    sts2_alphadefect::backend::restore_pets(&mut fight, &state);
+    let pets: Vec<_> = fight
+        .creatures
+        .iter()
+        .filter(|c| c.species == Some(MonsterKind::PaelsLegion))
+        .collect();
+    assert_eq!(pets.len(), 1, "once");
+    assert_eq!((pets[0].current_hp, pets[0].block), (9999, 6));
+    assert!(fight.enemy_uids.is_empty(), "an ally, not an enemy");
+    let mut other = sts2_core::CombatState::default();
+    sts2_alphadefect::backend::restore_pets(&mut other, &json!({"pets": [{"id": "OSTY"}]}));
+    assert!(other.creatures.is_empty(), "only the Legion");
+}
+
+/// The reward set behind an open card reward rides the block, and lands on
+/// the rebuilt run's screen at the set's positions.
+#[test]
+fn the_reward_set_behind_a_card_reward_lands_on_the_rebuild() {
+    use sts2_alphadefect::overrides::Block;
+    let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
+    let b = Block::of(&json!({"alphadefect": {"v": 1, "rewards": {
+        "card_slots": [1, 3],
+        "pending": [
+            {"slot": 0, "kind": "potion", "id": "FIRE_POTION"},
+            {"slot": 3, "kind": "card", "cards": [{"id": "KI_WHIP", "upgrade_level": 1}]},
+            {"slot": 4, "kind": "relic", "id": "ANCHOR", "is_wax": true},
+            {"slot": 5, "kind": "mystery"},
+        ],
+    }}}))
+    .expect("block");
+    let (slots, pending) = b.rewards.clone().expect("rewards");
+    assert_eq!(slots, [1, 3]);
+    assert_eq!(pending.len(), 4);
+    let (_host, mut rm) = Host::new_run(&RunConfig {
+        seed: "LS02560".into(),
+        ascension: 10,
+        ..RunConfig::default()
+    })
+    .expect("run");
+    // Not on a card pick: the screen is left alone.
+    b.apply_run(&mut rm);
+    assert!(rm.reward_screen().is_none());
+    rm.debug_open_card_offer(&[], true, false, None);
+    b.apply_run(&mut rm);
+    let screen = rm.reward_screen().expect("the set's rewards");
+    let idx: Vec<usize> = screen.iter().map(|e| e.index).collect();
+    assert_eq!(idx, [0, 3, 4], "an unknown kind is dropped");
+    match &screen[1].reward {
+        sts2_core::runstate::ScreenReward::Card(cr) => assert_eq!(cr.upgraded, [true]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fool_alphadefect_adapter::obs::run::card_reward_indices(),
+        [1, 3]
+    );
+}
