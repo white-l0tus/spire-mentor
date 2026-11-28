@@ -430,7 +430,19 @@ fn decision_type(kind: &str) -> String {
 }
 
 /// A position a screen handler expects that the host's decision cannot be.
-fn kind_mismatch(expect: &[&str], kind: &str) -> bool {
+///
+/// `choose_screen`: the rebuilt run stands at a run effect's choose-a-card
+/// screen (`RunManager::card_offer_choose_screen`: Brain Leech's Share
+/// Knowledge grid, Lead Paperweight, Hefty Tablet). The shared handlers open
+/// it as the engine's card offer from the screen's own cards and expect a
+/// CARD_REWARD; the AlphaDefect host shows it as the `CardSelect` the
+/// reference host's `FromSimpleGridForRewards` / `FromChooseACardScreen`
+/// select is, the frame the model was trained on. That is this screen, not
+/// a mismatch.
+fn kind_mismatch(expect: &[&str], kind: &str, choose_screen: bool) -> bool {
+    if choose_screen && kind == "CardSelect" && expect.first() == Some(&"CARD_REWARD") {
+        return false;
+    }
     let want = |k: &str| match k {
         "CARD_REWARD" => Some("CardReward"),
         "MAP" => Some("Map"),
@@ -725,7 +737,7 @@ impl Evaluator for AdEvaluator<'_> {
         if let Some(b) = &self.block {
             b.apply_frame(&mut f.frame);
         }
-        if kind_mismatch(expect, &f.kind) {
+        if kind_mismatch(expect, &f.kind, rm.card_offer_choose_screen()) {
             return Err(trf(
                 "the rebuilt run stands at {dtype}, not this screen",
                 &[("dtype", &decision_type(&f.kind))],
@@ -2777,6 +2789,19 @@ mod tests {
         );
         assert_eq!(MODEL_NAME, format!("alphadefect-fool-{MODEL_VERSION}"));
         assert!(NOTE_TAG.starts_with(&format!("AlphaDefect {MODEL_VERSION} ")));
+    }
+
+    /// A run effect's choose-a-card screen (Brain Leech, Lead Paperweight,
+    /// Hefty Tablet) is the CARD_REWARD its handler opened, shown as the
+    /// host's CardSelect; a plain card reward standing at a CardSelect, or a
+    /// choose screen standing elsewhere, is still another screen.
+    #[test]
+    fn a_choose_screen_is_the_card_offer_its_handler_opened() {
+        assert!(!kind_mismatch(&["CARD_REWARD"], "CardSelect", true));
+        assert!(!kind_mismatch(&["CARD_REWARD"], "CardReward", false));
+        assert!(kind_mismatch(&["CARD_REWARD"], "CardSelect", false));
+        assert!(kind_mismatch(&["CARD_REWARD"], "Map", true));
+        assert!(kind_mismatch(&["SHOP"], "CardSelect", true));
     }
 
     fn choice(options: &[(sts2_core::cards::CardId, bool, bool)]) -> sts2_core::CombatState {

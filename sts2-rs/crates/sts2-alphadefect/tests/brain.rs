@@ -205,3 +205,103 @@ fn the_turns_melodies_price_coda_and_cho_limbs() {
     assert_eq!(sts2_core::fool::melodies_this_turn(&fight), 3);
     assert!(plays(&fight) >= 2, "Coda (at its target) and Cho Limbs");
 }
+
+/// The brain's whole answer to a recorded out-of-fight screen.
+fn advise_screen(path: PathBuf, state: &serde_json::Value, advice_for: &str) -> serde_json::Value {
+    use sts2_advisor::instinct_advisor::Context;
+    sts2_advisor::serve::install_engine();
+    let brain = AlphaDefect::new(path).with_lookahead(false);
+    let names = sts2_advisor::display_names::Names::default();
+    let ctx = Context {
+        names: &names,
+        cfg: None,
+        mirror: None,
+        session: None,
+        sims: None,
+    };
+    brain
+        .advise(state, advice_for, ctx, &mut Vec::new())
+        .unwrap_or_else(|e| panic!("the model declined: {e:?}"))
+}
+
+/// The answer's choose rows: (screen index, probability).
+fn choose_rows(advice: &serde_json::Value) -> Vec<(i64, f64)> {
+    advice["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter(|o| o["action"] == "choose")
+        .map(|o| (o["index"].as_i64().unwrap(), o["prob"].as_f64().unwrap()))
+        .collect()
+}
+
+/// Brain Leech's Share Knowledge grid (live request a25, 2026-11-28): five
+/// generated cards, pick one, no skip. The rebuild opens the screen's own
+/// cards as the engine's choose-a-card offer, which the AlphaDefect host
+/// shows as a CardSelect (as the reference host's `FromSimpleGridForRewards`
+/// select): the brain read that as another screen and gave no advice.
+#[test]
+fn brain_leechs_share_knowledge_grid_is_answered() {
+    let Some(path) = model_path() else {
+        eprintln!("skipped: no model file");
+        return;
+    };
+    let state: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/brain_leech_select.json")).expect("fixture");
+    assert_eq!(state["request_id"], "a25");
+    let advice = advise_screen(path, &state, "card_select");
+    assert_eq!(advice["brain"], "instinct", "{advice}");
+    let rows = choose_rows(&advice);
+    let mut idx: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    idx.sort_unstable();
+    assert_eq!(idx, [0, 1, 2, 3, 4], "one row per offered card, no skip");
+    let p: f64 = rows.iter().map(|r| r.1).sum();
+    assert!((p - 1.0).abs() < 1e-3, "{p}");
+    assert_eq!(advice["best"]["action"], "choose");
+}
+
+/// Hefty Tablet's and Lead Paperweight's offer out of a fight (C#
+/// `FromChooseACardScreen`, canSkip): a `card_reward` with
+/// `surface: "choose_a_card"` and no fight. The same choose screen in the
+/// rebuild, with its skip.
+#[test]
+fn a_relics_choose_a_card_offer_is_answered() {
+    let Some(path) = model_path() else {
+        eprintln!("skipped: no model file");
+        return;
+    };
+    let mut state: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/brain_leech_select.json")).expect("fixture");
+    let obj = state.as_object_mut().unwrap();
+    for k in [
+        "prompt_key",
+        "source",
+        "screen",
+        "min_count",
+        "max_count",
+        "min_select",
+        "max_select",
+        "selected_count",
+        "cancelable",
+    ] {
+        obj.remove(k);
+    }
+    obj.insert("advice_for".into(), json!("card_reward"));
+    obj.insert("type".into(), json!("card_reward"));
+    obj.insert("surface".into(), json!("choose_a_card"));
+    obj.insert("can_skip".into(), json!(true));
+    obj.insert("combat".into(), serde_json::Value::Null);
+    let cards = obj["cards"].as_array_mut().unwrap();
+    cards.truncate(3);
+    let advice = advise_screen(path, &state, "card_reward");
+    assert_eq!(advice["brain"], "instinct", "{advice}");
+    let rows = choose_rows(&advice);
+    assert_eq!(rows.len(), 3, "{advice}");
+    let skip = advice["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["action"] == "skip")
+        .count();
+    assert_eq!(skip, 1, "the screen's skip: {advice}");
+}
