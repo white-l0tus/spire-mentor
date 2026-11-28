@@ -973,10 +973,37 @@ no change:
   candidates AlphaDefect's own host lists at the rebuilt position, mapped onto
   the screen's buttons as Instinct's are; candidates that land on the same
   button are summed). `best` is the policy's argmax, shaped as Instinct's.
-- A surface it does not read yet (in-fight `card_select` and fight offers,
-  `reward_screen`, `crystal_sphere`, a multi-relic chest, co-op) is answered
-  by the search with `advice.instinct_unavailable` set, as an Instinct
-  fallback is.
+- **In-fight `card_select`** (a hand select, a combat-pile grid, a fight
+  offer): the brain replays the move that opened it (the play or potion the
+  select's `source_model` names, at `source_target_index`) from the fight's
+  last `combat_action` board on its rebuilt run, so its engine stands on the
+  game's own choice; the offered `cards` must be that choice's options (by id
+  and upgrade; a generated offer takes the mod's cards). The model picks
+  through the choice greedily: `best` is the first pick, every pick of the set
+  is `is_best`, `options[].prob` is the first pick's policy (`options[].dv` /
+  `ev` the fight head's), a skippable select adds a `skip` row, and
+  `advice.opened_by` names the replayed move (`potion:TOUCH_OF_INSANITY`). A
+  later ask of the same select (`selected_count > 0`) continues the planned
+  set, then confirms. When no move of the last board opens a choice with these
+  cards (a turn-start or end-of-turn hook, a stale board, two different moves
+  that would), the search answers, with the reason in `instinct_unavailable`.
+- **Turn plan `choose` steps:** when the plan's rollout opens an in-fight
+  choice among cards the fight already holds, the model picks on the host's
+  own select frames and the plan gets one step
+  `{"action": "choose", "cards": [{"label", "card_index"?}], "label": "Choose Coda"}`
+  (`card_index` for a hand card, in this request's hand indexing). It marks
+  nothing on the board (no `card_index` / `slot` of its own); the plan goes on
+  after it while the hand is still certain (the same cards, a picked card
+  changed in place, or the picked cards gone), and ends after the opening move
+  on a generated offer.
+- A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
+  multi-relic chest, co-op) is answered by the search with
+  `advice.instinct_unavailable` set, as an Instinct fallback is.
+- **This turn's plays on the rebuilt fight:** the block's melodies
+  (`combat_stats["4"]` 7-9, 11) and finished plays (`combat_stats["0"]` 1), and
+  the board's `player.cards_played_this_turn` (started plays), are put on the
+  engine's per-turn history, so Coda's and Cho Limbs' melody discounts and the
+  play-count gates (Ringing, Normality, Velvet Choker, Pale Blue Dot) hold.
 
 New fields (all optional; absent from every other brain):
 

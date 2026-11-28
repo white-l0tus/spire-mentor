@@ -1293,6 +1293,21 @@ Check("screen: run snapshot", BugReportDump.ScreenOf(new Dictionary<string, obje
     Check("marks: plan order 1,2 + end turn",
         Show(AdviceMarks.Build(withPlan, plan)), "Card2:Best#1>0 Card0:Good#2>1 EndTurn0:Good#3");
 
+    // An in-fight choice the plan makes (AlphaDefect's `choose` step) marks
+    // nothing on the board; the numbers stay the plan line's.
+    var choosePlan = new List<MarkPlanStep>
+    {
+        new("potion", null, null, null, 0, "Touch of Insanity"), new("choose", null, null, null, null, "Choose Coda"),
+        new("play", 3, 0, null, null, "Coda"),
+    };
+    var withChoose = new List<MarkOption>
+    {
+        new("Touch of Insanity", "potion", null, null, null, 0, null, true, false, 0.9, null, null),
+        Play(3, 0, 0.05),
+    };
+    Check("marks: a plan's choose step marks nothing",
+        Show(AdviceMarks.Build(withChoose, choosePlan)), "Potion0:Best#1 Card3:Good#3>0");
+
     // Potions and screen picks.
     var potion = new List<MarkOption>
     {
