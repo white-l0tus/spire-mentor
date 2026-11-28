@@ -534,7 +534,7 @@ fn card_select_message(rm: &RunManager, actions: &[RunAction], msg: &mut Value) 
 
 /// A wire card as the mod's board serializes it (`SimStateExtractor.
 /// SerializeCard`): only the fields the mod sends.
-fn board_card(c: &Value, pile: &str) -> Value {
+fn board_card(c: &Value, pile: &str, st: &sts2_core::CombatState) -> Value {
     let id = c["id"].clone();
     let cost = c
         .get("cost_override")
@@ -577,11 +577,40 @@ fn board_card(c: &Value, pile: &str) -> Value {
             .cloned()
             .unwrap_or(Value::Null);
     }
-    if let Some(r) = c
-        .get("combat_vars")
-        .and_then(|v| v.get("return_if_played_round"))
-    {
-        o["combat_vars"] = json!({"return_if_played_round": r});
+    // The layered costs (`SafePersistentCost` & co.): what the instance's
+    // own cost becomes once this turn's modifiers wear off, once it is
+    // played, and both; sent only where it differs.
+    let card = c["stable_idx"]
+        .as_u64()
+        .and_then(|u| sts2_core::CardUid::new(u32::try_from(u).ok()?))
+        .and_then(|u| sts2_core::card_by_uid(&st.cards, u));
+    if let Some(card) = card.filter(|k| !k.is_x_cost() && !k.cost.mods().is_empty()) {
+        let now = card.cost.local().max(0);
+        let mut next = card.cost;
+        next.end_of_turn_cleanup();
+        let mut again = card.cost;
+        again.after_card_played_cleanup();
+        let mut both = next;
+        both.after_card_played_cleanup();
+        for (k, v) in [
+            ("persistent_cost", next.local().max(0)),
+            ("played_cost", again.local().max(0)),
+            ("stable_cost", both.local().max(0)),
+        ] {
+            if v != now {
+                o[k] = json!(v);
+            }
+        }
+    }
+    // The combat vars the mod sends (`SimStateExtractor.SerializeCard`).
+    let mut vars = serde_json::Map::new();
+    for k in ["return_if_played_round", "generated_in_combat"] {
+        if let Some(v) = c.get("combat_vars").and_then(|v| v.get(k)) {
+            vars.insert(k.into(), v.clone());
+        }
+    }
+    if !vars.is_empty() {
+        o["combat_vars"] = Value::Object(vars);
     }
     for k in ["retain", "ethereal", "innate"] {
         if c.get(k).and_then(Value::as_bool) == Some(true) {
@@ -615,7 +644,7 @@ fn mod_board(rm: &RunManager, msg: &Value) -> Option<Value> {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|x| board_card(x, name))
+            .map(|x| board_card(x, name, c))
             .collect()
     };
     b["hand"] = Value::Array(pile("hand", "Hand"));
