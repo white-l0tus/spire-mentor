@@ -1081,15 +1081,19 @@ impl AlphaDefect {
         annotate_combat(&mut advice, &read, &pick.probs);
         let best = get(&advice, "best").clone();
         let mut timing = json!({"model": py::round(read.ms_model, 1)});
-        match combat_plan(model, &t.host, &rm, state, &wire, &pick, &best) {
-            Ok((plan, verdict)) if !plan.is_empty() => {
-                if let Some(v) = &verdict {
-                    timing["draw_first"] = json!(py::round(v.ms, 1));
-                    if v.moved_by > 0 {
-                        mark_draw_first(&mut advice, &plan, v);
-                    }
-                    advice["draw_first"] = draw_first_record(&plan, v);
-                }
+        match plan_rollout(model, &t.host, &rm, state, &wire, pick.best, &best) {
+            Ok(out) if !out.steps.is_empty() => {
+                let plan = apply_rules(
+                    &mut advice,
+                    &mut timing,
+                    model,
+                    &t.host,
+                    &rm,
+                    state,
+                    &wire,
+                    &out,
+                    &live_rules_cfg(),
+                );
                 advice["plan"] = Value::Array(plan);
             }
             _ => {}
@@ -1531,29 +1535,308 @@ fn board_view(st: &sts2_core::CombatState) -> Value {
 /// A select's picks at most (a hand of 10, and its confirm).
 const MAX_CHOICE_PICKS: usize = 12;
 
-/// The model's greedy rollout through this turn, mapped onto the hand
-/// (`instinct_combat::combat_plan`'s walk, on the AlphaDefect host), and
-/// the draw-first check on it ([`crate::draw_first`]): when it proves the
-/// plan's draw card can go earlier, the plan shows it there.
-fn combat_plan(
+/// The rules' knobs in the live advisor: every rule on, the 300 ms budget
+/// (`STS2_RULES_BUDGET_MS` overrides it; `STS2_RULES=off` turns them off).
+#[must_use]
+pub fn live_rules_cfg() -> crate::rules::Cfg {
+    let mut cfg = crate::rules::Cfg::default();
+    if let Some(ms) = std::env::var("STS2_RULES_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        cfg.budget_ms = ms;
+    }
+    if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
+        cfg.lethal = false;
+        cfg.reorder = false;
+    }
+    cfg
+}
+
+/// The plan's line reached its end of turn.
+fn ends_turn(steps: &[Value]) -> bool {
+    steps
+        .last()
+        .is_some_and(|s| get(s, "action").as_str() == Some("end_turn"))
+}
+
+/// A rule's line as plan steps on the request's hand: each play names its
+/// card by the card's place in the hand now (every card a rule plays is in
+/// hand now), each potion its belt slot, an in-fight choice's picks one
+/// `choose` step. `until_draw`: stop after the first move that draws (the
+/// hand after it is unknown). `None` when a move cannot be named.
+fn rule_steps(
+    st: &sts2_core::CombatState,
+    wire: &Value,
+    state: &Value,
+    moves: &[crate::replay::Taken],
+    until_draw: bool,
+) -> Option<(Vec<Value>, bool)> {
+    use crate::replay::Taken;
+    use sts2_advisor::turn_plan::step_label;
+    let hand_map: Vec<Option<i64>> = py::list(get(wire, "deck"), "hand")
+        .iter()
+        .map(|c| get(c, "stable_idx").as_i64())
+        .collect();
+    let potion_map: Vec<i64> = py::list(state, "potions")
+        .iter()
+        .filter(|p| p.is_object() && !truthy(get(p, "empty")))
+        .filter_map(|p| get(p, "slot").as_i64())
+        .collect();
+    let mod_card = |uid| {
+        let ei = st.player.hand.iter().position(|&u| u == uid)?;
+        (*hand_map.get(ei)?).map(|m| (ei, m))
+    };
+    let mut steps: Vec<Value> = Vec::new();
+    let mut sim = st.clone();
+    let mut cut = false;
+    let mut i = 0;
+    while i < moves.len() {
+        let t = moves[i];
+        let drawn0 = sim.cards_drawn;
+        let mut step = serde_json::Map::new();
+        match t {
+            Taken::Play { uid, target } => {
+                let (_, m) = mod_card(uid)?;
+                step.insert("action".into(), "play".into());
+                step.insert("card_index".into(), m.into());
+                if let Some(e) = target {
+                    step.insert("target_index".into(), i64::from(e).into());
+                }
+            }
+            Taken::Potion { belt, target } => {
+                let j = crate::replay::belt_index(&sim, belt)?;
+                let slot = *potion_map.get(usize::from(j))?;
+                step.insert("action".into(), "potion".into());
+                step.insert("slot".into(), slot.into());
+                if let Some(e) = target {
+                    step.insert("target_index".into(), i64::from(e).into());
+                }
+            }
+            Taken::Pick(_) | Taken::PickAt(_) => return None,
+        }
+        let mut step = Value::Object(step);
+        let label = step_label(state, &step);
+        step["label"] = json!(label);
+        // The potion map shifts as potions are drunk (dense slots).
+        crate::replay::exec(&mut sim, t).ok()?;
+        steps.push(step);
+        i += 1;
+        // The picks of the choice it opened: one `choose` step.
+        let mut cards = Vec::new();
+        let mut chose = false;
+        while i < moves.len() && matches!(moves[i], Taken::Pick(_) | Taken::PickAt(_)) {
+            chose = true;
+            let pc = sim.pending_choice.clone()?;
+            match moves[i] {
+                Taken::Pick(Some(uid)) => {
+                    let o = pc.options.iter().find(|o| o.card_uid == Some(uid))?;
+                    let ident = option_ident(&sim, o);
+                    let mut c = serde_json::Map::new();
+                    let label = match mod_card(uid) {
+                        Some((_, m)) => {
+                            c.insert("card_index".into(), m.into());
+                            py::list(state, "hand")
+                                .get(usize::try_from(m).ok()?)
+                                .map(|h| py::str_of(get(h, "name")))
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| pile_card_label(state, ident))
+                        }
+                        None => pile_card_label(state, ident),
+                    };
+                    c.insert("label".into(), label.into());
+                    cards.push(Value::Object(c));
+                }
+                Taken::PickAt(k) => {
+                    let o = pc.options.get(usize::from(k))?;
+                    let ident = option_ident(&sim, o);
+                    cards.push(json!({"label": pile_card_label(state, ident)}));
+                }
+                _ => {}
+            }
+            crate::replay::exec(&mut sim, moves[i]).ok()?;
+            i += 1;
+        }
+        if chose {
+            steps.push(json!({"action": "choose", "cards": cards}));
+        }
+        if until_draw && sim.cards_drawn != drawn0 && i < moves.len() {
+            cut = true;
+            break;
+        }
+        if sim.is_over {
+            break;
+        }
+    }
+    Some((steps, cut))
+}
+
+/// `first` (a plan step) becomes `best`: its option gets the crown, every
+/// option keeps the model's probability.
+fn crown(advice: &mut Value, first: &Value) {
+    use sts2_advisor::turn_plan::same_move;
+    let Some(options) = advice.get_mut("options").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let Some(at) = options.iter().position(|o| same_move(first, o)) else {
+        return;
+    };
+    for (i, o) in options.iter_mut().enumerate() {
+        o["is_best"] = json!(i == at);
+    }
+    let mut b = serde_json::Map::new();
+    for k in ["action", "card_index", "target_index", "ally_index", "slot"] {
+        if let Some(x) = first.get(k).filter(|x| !x.is_null()) {
+            b.insert(k.into(), x.clone());
+        }
+    }
+    b.insert("label".into(), get(first, "label").clone());
+    advice["best"] = Value::Object(b);
+}
+
+fn add_note(advice: &mut Value, note: &str) {
+    if let Some(n) = advice.get("note").and_then(Value::as_str) {
+        advice["note"] = json!(format!("{n} · {note}"));
+    }
+}
+
+fn labels(steps: &[Value]) -> Vec<Value> {
+    steps.iter().map(|s| get(s, "label").clone()).collect()
+}
+
+/// The lethal rule's record (`advice.rules.lethal`).
+fn lethal_record(r: &crate::rules::LethalRec) -> Value {
+    json!({
+        "found": r.found, "nodes": r.nodes, "complete": r.complete,
+        "fired": r.fired, "skip": r.skip, "potions": r.potions, "rock": r.rock,
+        "potion_only": r.potion_only, "margin": r.margin,
+        "search_ms": py::round(r.search_ms, 1), "ms": py::round(r.ms, 1),
+    })
+}
+
+/// The reorder rule's record (`advice.rules.reorder`).
+fn reorder_record(r: &crate::rules::ReorderRec) -> Value {
+    json!({
+        "units": r.units, "tail": r.tail, "candidates": r.candidates,
+        "distinct": r.distinct, "screened": r.screened, "checked": r.checked,
+        "dominant": r.dominant, "fired": r.fired, "retargets": r.retargets,
+        "stop": r.stop, "margin": r.margin, "ms": py::round(r.ms, 1),
+    })
+}
+
+/// Rules 1 and 2 and draw-first on the model's plan ([`crate::rules`]):
+/// the plan to show, and on `advice` the records, the timings, and when a
+/// rule fires its `best`, `dominance` and note.
+#[allow(clippy::too_many_arguments)]
+fn apply_rules(
+    advice: &mut Value,
+    timing: &mut Value,
     model: &Model,
     host: &Host,
     rm: &RunManager,
     state: &Value,
     wire: &Value,
-    pick: &Pick,
-    best: &Value,
-) -> Result<(Vec<Value>, Option<crate::draw_first::Verdict>), String> {
-    let out = plan_rollout(model, host, rm, state, wire, pick.best, best)?;
-    let verdict = rm
-        .combat
-        .as_ref()
-        .and_then(|st| crate::draw_first::check(st, &out.line));
-    let steps = match &verdict {
-        Some(v) if v.moved_by > 0 => crate::draw_first::reorder(&out.steps, &out.line, v),
-        _ => out.steps,
+    out: &PlanOut,
+    cfg: &crate::rules::Cfg,
+) -> Vec<Value> {
+    let Some(st) = rm.combat.as_ref() else {
+        return out.steps.clone();
     };
-    Ok((steps, verdict))
+    let ended = ends_turn(&out.steps);
+    let ctx = crate::dominance::Ctx::with_model(model, host, rm);
+    let r = crate::rules::run(&ctx, &out.line, ended, cfg);
+    let mut rules = serde_json::Map::new();
+    if let Some(l) = &r.lethal {
+        timing["lethal"] = json!(py::round(l.ms, 1));
+        rules.insert("lethal".into(), lethal_record(l));
+    }
+    let mut plan = out.steps.clone();
+    if let Some(v) = &r.draw_first {
+        timing["draw_first"] = json!(py::round(v.ms, 1));
+        if v.moved_by > 0 {
+            plan = crate::draw_first::reorder(&out.steps, &out.line, v);
+            mark_draw_first(advice, &plan, v);
+        }
+        advice["draw_first"] = draw_first_record(&plan, v);
+    }
+    if let Some(x) = &r.reorder {
+        timing["reorder"] = json!(py::round(x.ms, 1));
+        rules.insert("reorder".into(), reorder_record(x));
+    }
+    timing["rules"] = json!(py::round(r.ms, 1));
+    if let Some((rule, moves)) = r.fired() {
+        let lethal = rule == "lethal";
+        if let Some((mut steps, cut)) = rule_steps(st, wire, state, moves, !lethal) {
+            if !lethal && !cut && ended {
+                if let Some(r2) = &r.reorder {
+                    if r2.tail == 0 && r.exact {
+                        let mut e = json!({"action": "end_turn"});
+                        e["label"] = json!(sts2_advisor::turn_plan::step_label(state, &e));
+                        steps.push(e);
+                    }
+                }
+            }
+            if let Some(first) = steps.first() {
+                crown(advice, first);
+                let mut d = json!({"rule": rule, "line": labels(&steps)});
+                if lethal {
+                    let l = r.lethal.as_ref().expect("fired");
+                    d["margin"] = json!(l.margin);
+                    d["potions"] = json!(l.potions);
+                    d["rock"] = json!(l.rock);
+                    add_note(advice, tr("lethal: ends the fight this turn"));
+                } else {
+                    let x = r.reorder.as_ref().expect("fired");
+                    d["margin"] = json!(x.margin);
+                    d["retargets"] = json!(x.retargets);
+                    d["order"] = json!(x.order);
+                    add_note(advice, tr("order improved (proven no worse)"));
+                }
+                advice["dominance"] = d;
+                plan = steps;
+            }
+        }
+    }
+    if !rules.is_empty() {
+        advice["rules"] = Value::Object(rules);
+    }
+    plan
+}
+
+/// The rules on the host's own run (`examples/run_eval`'s `--lethal` /
+/// `--reorder`): the model's greedy plan from candidate `first` at `rm`,
+/// and [`crate::rules::run`] on it. The host candidate of the fired
+/// rule's first move (`None` when no rule fired or it maps to none).
+#[must_use]
+pub fn rules_pick(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    first: usize,
+    cfg: &crate::rules::Cfg,
+) -> Option<(Option<usize>, crate::rules::RulesOut)> {
+    let st = rm.combat.as_ref()?;
+    let (wire, state) = engine_board(st);
+    let a = host.actions().get(first).copied()?;
+    let best = sts2_advisor::turn_plan::PlanWalk::new(&wire, &state)
+        .to_step(&combat_form(&sts2_wire::emit::run_action_to_value(&a)))?;
+    let out = plan_rollout(model, host, rm, &state, &wire, first, &best).ok()?;
+    let ctx = crate::dominance::Ctx::with_model(model, host, rm);
+    let r = crate::rules::run(&ctx, &out.line, ends_turn(&out.steps), cfg);
+    let want = match r.fired() {
+        Some((_, moves)) => moves.first().copied(),
+        None => r
+            .draw_first
+            .as_ref()
+            .filter(|v| v.moved_by == v.draw && v.moved_by > 0)
+            .map(|v| out.line.units[v.draw].actions[0]),
+    };
+    let pick = want.and_then(|w| {
+        host.actions()
+            .iter()
+            .position(|&a| taken_of(rm, a) == Some(w))
+    });
+    Some((pick, r))
 }
 
 /// The draw-first check's record on the advice (`advice.draw_first`): the
@@ -1577,37 +1860,15 @@ fn draw_first_record(plan: &[Value], v: &crate::draw_first::Verdict) -> Value {
 /// the note, and when it reached the front, `best` (the option it is gets
 /// the crown; every option keeps the model's probability).
 fn mark_draw_first(advice: &mut Value, plan: &[Value], v: &crate::draw_first::Verdict) {
-    use sts2_advisor::turn_plan::same_move;
     let Some(first) = plan.first() else {
         return;
     };
     let card = draw_first_record(plan, v)["card"].clone();
     if v.moved_by == v.draw {
-        let Some(options) = advice.get_mut("options").and_then(Value::as_array_mut) else {
-            return;
-        };
-        let Some(at) = options.iter().position(|o| same_move(first, o)) else {
-            return;
-        };
-        for (i, o) in options.iter_mut().enumerate() {
-            o["is_best"] = json!(i == at);
-        }
-        let mut b = serde_json::Map::new();
-        for k in ["action", "card_index", "target_index", "ally_index", "slot"] {
-            if let Some(x) = first.get(k).filter(|x| !x.is_null()) {
-                b.insert(k.into(), x.clone());
-            }
-        }
-        b.insert("label".into(), get(first, "label").clone());
-        advice["best"] = Value::Object(b);
+        crown(advice, first);
     }
     advice["reordered"] = json!({"card": card, "moved_by": v.moved_by});
-    if let Some(note) = advice.get("note").and_then(Value::as_str) {
-        advice["note"] = json!(format!(
-            "{note} · {}",
-            tr("draw first (order proven not to matter)")
-        ));
-    }
+    add_note(advice, tr("draw first (order proven not to matter)"));
 }
 
 /// A plan rollout: its steps, their engine trace, and the line as engine
