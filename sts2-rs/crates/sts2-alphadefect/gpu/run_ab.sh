@@ -3,7 +3,9 @@
 # more per GPU), launches K run_eval shards per variant with --infer remote:SOCKET, waits, and stops the servers.
 #
 # usage: run_ab.sh [-o OUTDIR] [-s START] [-n COUNT] [-k SHARDS] [-g GPUS] [-m SERVERS_PER_GPU] [VARIANT ...]
-#   VARIANT: greedy | df (greedy --draw-first) | mcts-be | mcts-all       (default: greedy df)
+#   VARIANT: greedy | df (greedy --draw-first) | lethal (--lethal) | reorder (--reorder)
+#            | vo (--veto --overblock) | rules (--rules all: every rule, as the live advisor)
+#            | mcts-be | mcts-all                                       (default: greedy df)
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
 # Environment (defaults in brackets):
@@ -96,6 +98,10 @@ for v in "${VARIANTS[@]}"; do
   case "$v" in
     greedy) args=(--mode greedy) ;;
     df) args=(--mode greedy --draw-first) ;;
+    lethal) args=(--mode greedy --lethal) ;;
+    reorder) args=(--mode greedy --reorder) ;;
+    vo) args=(--mode greedy --veto --overblock) ;;
+    rules) args=(--mode greedy --rules all) ;;
     mcts-be) args=(--mode mcts --rooms boss,elite) ;;
     mcts-all) args=(--mode mcts --rooms all) ;;
     *) echo "unknown variant $v" >&2; exit 2 ;;

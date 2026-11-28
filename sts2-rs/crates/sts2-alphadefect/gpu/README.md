@@ -49,7 +49,7 @@ PY=/usr/local/bin/python CKPT=/root/sts2/gpu/model/v32260_ema.pt \
 ```
 
 - `-k` is the number of shards per variant. `-m` is the number of servers per GPU. `-g 0,1` restricts the run to some GPUs.
-- The variants are `greedy`, `df` (`--draw-first`), `mcts-be` and `mcts-all`.
+- The variants are `greedy`, `df` (`--draw-first`), `lethal` (`--lethal`), `reorder` (`--reorder`), `vo` (`--veto --overblock`), `rules` (`--rules all`: every rule, as the live advisor runs them), `mcts-be` and `mcts-all`.
 - `INFER=tract` plays the same shards on tract, with no servers. This is the baseline.
 - `SERVER_ARGS="--deadline-ms 3"` passes extra flags to every server.
 - If the tree is laid out differently, set these:
