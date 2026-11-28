@@ -478,7 +478,7 @@ pub fn candidate_key(rm: &RunManager, a: &RunAction) -> Value {
     if deck_pick {
         let before: Vec<Value> = rm.run_state.master_deck.iter().map(deck_card_key).collect();
         let mut probe = rm.clone();
-        let _ = probe.take_action(a.clone());
+        let _ = probe.take_action(*a);
         let mut after: Vec<Value> = probe
             .run_state
             .master_deck
