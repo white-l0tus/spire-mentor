@@ -31,6 +31,15 @@
 //! The record counts the checks, the moves and the reorders taken, and
 //! the check's time.
 //!
+//! `--lethal`, `--reorder`, `--rules all` (greedy mode): at a fight turn
+//! the dominance rules run on the model's greedy plan as the live advisor
+//! runs them (`backend::rules_pick`: rule 1 lethal; unless it fires,
+//! draw-first, then rule 2 reorder / retarget; one 300 ms budget,
+//! `--rules-budget-ms` to change it), and the fired rule's first move is
+//! played instead of the argmax. `--rules all` turns on all three (with
+//! draw-first). The record counts the checks, what fired, the moves
+//! changed, the stops, and the rules' time.
+//!
 //! One run at a time per process (the encoder's per-run state is process-
 //! wide): shard seeds over processes with `--shard K/N`.
 //!
@@ -86,13 +95,17 @@ struct Args {
     max_run_secs: f64,
     verbose: bool,
     draw_first: bool,
+    lethal: bool,
+    reorder: bool,
+    rules_budget_ms: f64,
 }
 
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
-         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [-v]"
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--rules all] \
+         [--rules-budget-ms 300] [-v]"
     );
     std::process::exit(2)
 }
@@ -116,6 +129,9 @@ fn parse_args() -> Args {
         max_run_secs: 7200.0,
         verbose: false,
         draw_first: false,
+        lethal: false,
+        reorder: false,
+        rules_budget_ms: 300.0,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -170,6 +186,25 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--lethal" => {
+                a.lethal = true;
+                i += 1;
+                continue;
+            }
+            "--reorder" => {
+                a.reorder = true;
+                i += 1;
+                continue;
+            }
+            "--rules" => {
+                if next() != "all" {
+                    usage();
+                }
+                a.lethal = true;
+                a.reorder = true;
+                a.draw_first = true;
+            }
+            "--rules-budget-ms" => a.rules_budget_ms = next().parse().unwrap_or_else(|_| usage()),
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -179,7 +214,8 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    if a.seeds.as_os_str().is_empty() || (a.draw_first && a.mode != Mode::Greedy) {
+    let rules = a.draw_first || a.lethal || a.reorder;
+    if a.seeds.as_os_str().is_empty() || (rules && a.mode != Mode::Greedy) {
         usage();
     }
     a
@@ -466,6 +502,16 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let mut df_taken = 0usize;
     let mut df_ms: Vec<f64> = Vec::new();
     let mut df_stops: BTreeMap<String, usize> = BTreeMap::new();
+    // `--lethal` / `--reorder`: decisions the rules ran on, what fired, the
+    // plays changed, the stops, the lethal lines skipped for a potion.
+    let mut rs_checks = 0usize;
+    let mut rs_lethal = 0usize;
+    let mut rs_reorder = 0usize;
+    let mut rs_retargets = 0usize;
+    let mut rs_taken = 0usize;
+    let mut rs_potion_only = 0usize;
+    let mut rs_ms: Vec<f64> = Vec::new();
+    let mut rs_skips: BTreeMap<String, usize> = BTreeMap::new();
     loop {
         let f = match host.observe(&mut rm, stepped) {
             Ok(f) => f,
@@ -559,7 +605,59 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 act = p;
             }
         }
-        if args.draw_first && fight_turn && nc > 1 {
+        let rules_on = args.lethal || args.reorder;
+        if rules_on && fight_turn && nc > 1 {
+            let cfg = sts2_alphadefect::rules::Cfg {
+                lethal: args.lethal,
+                reorder: args.reorder,
+                draw_first: args.draw_first,
+                budget_ms: args.rules_budget_ms,
+                ..sts2_alphadefect::rules::Cfg::default()
+            };
+            let ts = Instant::now();
+            let got = sts2_alphadefect::backend::rules_pick(model, &host, &rm, greedy, &cfg);
+            rs_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
+            rs_checks += 1;
+            if let Some((pick, r)) = got {
+                let short = |s: &str| {
+                    s.split(':')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(60)
+                        .collect::<String>()
+                };
+                if let Some(l) = &r.lethal {
+                    if l.fired {
+                        rs_lethal += 1;
+                    } else if let Some(k) = &l.skip {
+                        *rs_skips.entry(format!("lethal: {}", short(k))).or_default() += 1;
+                    }
+                    if l.potion_only {
+                        rs_potion_only += 1;
+                    }
+                }
+                if let Some(x) = &r.reorder {
+                    if x.fired {
+                        rs_reorder += 1;
+                        rs_retargets += usize::from(x.retargets > 0);
+                    } else if let Some(k) = &x.stop {
+                        *rs_skips
+                            .entry(format!("reorder: {}", short(k)))
+                            .or_default() += 1;
+                    }
+                }
+                if r.draw_first.as_ref().is_some_and(|v| v.moved_by > 0) {
+                    df_moved += 1;
+                }
+                if let Some(p) = pick {
+                    if p != greedy {
+                        rs_taken += 1;
+                        act = p;
+                    }
+                }
+            }
+        } else if args.draw_first && fight_turn && nc > 1 {
             if let Some((pick, v)) =
                 sts2_alphadefect::backend::draw_first_pick(model, &host, &rm, greedy)
             {
@@ -661,6 +759,25 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     } else {
         Value::Null
     };
+    rs_ms.sort_by(f64::total_cmp);
+    let rs_pct = |q: f64| -> Value {
+        if rs_ms.is_empty() {
+            Value::Null
+        } else {
+            let i = ((rs_ms.len() - 1) as f64 * q).round() as usize;
+            json!((rs_ms[i] * 10.0).round() / 10.0)
+        }
+    };
+    let rules = if args.lethal || args.reorder {
+        json!({"checks": rs_checks, "lethal": rs_lethal, "reorder": rs_reorder,
+               "retargets": rs_retargets, "taken": rs_taken, "draw_first_moved": df_moved,
+               "potion_only_skipped": rs_potion_only,
+               "budget": rs_skips.iter().filter(|(k, _)| k.ends_with("budget")).map(|(_, v)| v).sum::<usize>(),
+               "ms_p50": rs_pct(0.5), "ms_p90": rs_pct(0.9), "ms_p99": rs_pct(0.99), "ms_max": rs_pct(1.0),
+               "skips": rs_skips})
+    } else {
+        Value::Null
+    };
     let pct = |q: f64| -> Value {
         if searched.is_empty() {
             Value::Null
@@ -698,6 +815,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "search_ms_p90": pct(0.9),
         "search_ms_max": pct(1.0),
         "draw_first": draw_first,
+        "rules": rules,
         "death": death,
         "bosses": bosses,
         "by_room": by_room,
