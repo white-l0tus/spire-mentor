@@ -76,10 +76,11 @@
 //! | player block | B ≥ A while block outlives the turn start, else ignored | cleared at `start_player_turn` unless `Powers/{Barricade,Blur}Power.cs`, `Relics/SturdyClamp.cs` (`ShouldClearBlock`) |
 //! | each enemy's HP (dead = 0), by creature id | B ≤ A | |
 //! | each enemy's block (dead = 0) | B ≤ A | an enemy's block lasts through the player's next turn |
+//! | potions (kinds on the belt) | B ⊇ A as a multiset (the rock excepted: below) | |
 //! | an enemy dead in B (whether or not dead in A) | its record, AI, powers and the arrows stuck in it are not compared (a kill A does not make is strictly better) | a dead creature acts no more; `Powers/ImpaledPower.cs` `AfterDeath` dislodges its arrows back to the quiver. Its death's effects on the rest of the fight are compared (Ravenous's Strength and stun land on the survivors) |
-//! | potions (kinds on the belt) | B ⊇ A as a multiset | |
 //! | this turn's tallies (`TurnEvents::reset_per_turn`'s fields, the player's per-turn counters, the melodies, the play sequence) | ignored | `start_player_turn` resets them before anything reads them (`combat_loop.rs` `reset_seat_for_turn`); a reader in the end of turn or the enemy turn left its effect in the compared state |
 //! | the player's HP-losing hits this combat (`unblocked_damage_received_this_combat`) | ignored unless Tear Asunder is in the fight, then equal | it follows the player's HP; `Cards/TearAsunder.cs` is its only reader (`CalculatedHits`) |
+//! | the combat's play counts (`player_card_plays_this_combat`, `ethereal_cards_played_this_combat`), the last turn's finished plays, the Fool's last finished play | ignored unless a reader is in the fight (Gold Axe; Banshee's Cry, Pull From Below; Pale Blue Dot before v0.111.0); the last finished play is read only by that play's own listeners | |
 //! | the event log, the workbench play log, `energy_wasted` | ignored | display records and a run statistic: no rule reads them (`event_log::EventLog`'s `PartialEq`) |
 //! | discard order, last Attack/Skill | as draw-first: compared only when a reader exists | `sts2_mcts::dominance::order_is_observable` |
 //! | the enemies' AI state | equal | compared as well, though `Creature`'s `PartialEq` leaves it out |
@@ -93,12 +94,13 @@
 //! that point, the verdict is "not proven" (decompiled v0.114.0):
 //!
 //! * HP thresholds, when B's HP is under the threshold and A's is not:
-//!   `Monsters/FrogKnight.cs` (below half: its move branch),
-//!   `Monsters/LagavulinMatriarch.cs` (at or below half: the shell wakes).
+//!   `Monsters/FrogKnight.cs` (below half: its move branch).
 //! * Being hit, when B dealt the enemy more damage (HP or block) than A:
 //!   `Powers/{Asleep,CurlUp,Flutter,HardenedShell,Plow,Slippery,Shriek,
-//!   Slumber,PersonalHive,HardToKill,Burrowed}Power.cs` and
-//!   `Monsters/LagavulinMatriarch.cs` (`AfterDamageReceived`).
+//!   Slumber,PersonalHive,HardToKill,Burrowed}Power.cs`.
+//!   (`Monsters/LagavulinMatriarch.cs` `AfterDamageReceived` only latches
+//!   `IsShellAwake` at half HP, which nothing but that latch reads: a
+//!   display state, not guarded. Its sleep is `Powers/AsleepPower.cs`.)
 //! * Death, when B killed an enemy A did not: `Powers/{Adaptable,CrabRage,
 //!   Covered,Heist,Illusion,Dampen,MagicBomb,PossessStrength,PossessSpeed,
 //!   Guarded,DieForYou,Reattach,Infested,SteamEruption,Swipe,Surprise,
@@ -114,6 +116,56 @@
 //!
 //! Player-side kill payoffs (`Cards/Feed.cs` and kin) are not guarded: the
 //! card's own kill is simulated in the line that plays it.
+//!
+//! # Three exceptions (agreed with the user)
+//!
+//! * **The regenerating potion.** While `Relics/PetrifiedToad.cs` is held,
+//!   Potion-Shaped Rock is left out of every potion comparison: the relic
+//!   procures one into an open slot at `BeforeCombatStartLate`, and
+//!   `PotionPools/TokenPotionPool.cs` says the rock comes from nowhere
+//!   else, so using it is never a loss. Without the relic it is a potion
+//!   like any other.
+//! * **A line that ends the fight** (every enemy dead, the fight won, in
+//!   the player's turn) is compared at the fight's end, on what outlives
+//!   the fight ([`persistent`]): what `sts2_content::run_bridge::exit_combat`
+//!   carries back to the run.
+//!
+//!   | field | rule |
+//!   |---|---|
+//!   | player HP, max HP | B ≥ A |
+//!   | potions (kinds) | B ⊇ A as a multiset, the rock left out as above |
+//!   | gold | B ≥ A: `gold` plus what killing a thief handed back (`heist_recovered_gold`); for a line still fighting, plus the gold a living thief still holds (`stolen_gold_outstanding`, `Powers/ThieveryPower.cs`, `Powers/HeistPower.cs`) |
+//!   | the deck (`master_deck`), stolen cards (`swipe_stolen`) | equal; a card B leaves stolen while A's fight goes on is not proven (`Powers/SwipePower.cs`) |
+//!   | the deck cards that grow for the run | equal: the run-scaling cards, Show Off, Goopy's enchantment (`exit_combat`'s `propagate_*`) |
+//!   | persistent relic counters | equal: the relics whose C# class keeps the counter as a `[SavedProperty]` ([`PERSISTENT_RELICS`]: Pen Nib, Iron Club, Joss Paper, Nunchaku, Tuning Fork ...); every relic's wax / melted flags |
+//!   | the run-end payouts | equal: Forbidden Grimoire, Royalties, Improvement's amounts; fled enemies B ≤ A (`CombatRoom.GoldProportion`) |
+//!   | everything else | ignored: combat-scoped (arrows, Aim, Stretch, powers, piles, generated or retained cards, energy, block, the enemies, the RNG cursors) |
+//!
+//!   B ending the fight against an A that does not is compared with A
+//!   after its enemy turn (and A must not have ended the fight there), and
+//!   the fight won is what B does better. A that ends it against a B that
+//!   does not is not dominant; both ending it compare as above. With
+//!   `Relics/MeatOnTheBone.cs` (a heal at the fight's end below half HP) a
+//!   still-fighting A at or below half is not proven.
+//! * **Ethereal cards.** A card with Ethereal that one line played (to the
+//!   discard pile) and the other left to the end of turn (exhausted) is
+//!   not a pile difference: the card is taken out of both lines' piles
+//!   (its record with it: the play's `energy_spent`), and the combat's
+//!   exhaust count with it unless Midnight (its only
+//!   reader, `Cards/Midnight.cs`) is in the fight. What counts exhausts
+//!   for the run (Joss Paper's counter) or reads the play (Banshee's Cry,
+//!   Spirit of Ash) is still compared where it lives.
+//!
+//! # Continuation details
+//!
+//! * A copied move of a card B already played in its own line (B is a
+//!   reorder that takes a later move earlier) is skipped, with the choice
+//!   it opened; so is a potion B already drank from that slot.
+//! * A copied play aimed at an enemy B has already killed is aimed where
+//!   the model aims that card on B's own fight (B's line replayed on the
+//!   host, the model's best-scored candidate playing that card), when the
+//!   check has the model; without it, it is "not dominant".
+//! * [`Opts::deadline`]: past it, the check stops "not proven: budget".
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -125,7 +177,7 @@ use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::Host;
 use sts2_core::dotnet_rng::Rng;
 use sts2_core::run_manager::{RunAction, RunManager};
-use sts2_core::{CardUid, CombatState, PowerKind, RelicKind, StepResult};
+use sts2_core::{CardUid, CombatState, PotionKind, PowerKind, RelicKind, StepResult};
 
 use crate::model::Model;
 use crate::replay::{self, card_key, kind_of, pile_keys, stacked, Taken};
@@ -178,6 +230,8 @@ pub struct Opts {
     /// Compare energy at checkpoint 1 even when the end of turn throws it
     /// away.
     pub energy_always: bool,
+    /// Stop "not proven: budget" past this instant.
+    pub deadline: Option<Instant>,
 }
 
 impl Default for Opts {
@@ -194,6 +248,7 @@ impl Default for Opts {
             max_continuation: 24,
             seed: 0x5EED_D0D0,
             energy_always: false,
+            deadline: None,
         }
     }
 }
@@ -266,6 +321,9 @@ pub struct Stats {
     /// saturating, or the enemy seeds hit [`Opts::max_enemy_seeds`].
     pub sampled: bool,
     pub model_calls: usize,
+    /// Outcomes in which A, B ended the fight (won).
+    pub a_ends: usize,
+    pub b_ends: usize,
     pub ms: f64,
 }
 
@@ -492,6 +550,64 @@ fn rng_worlds(
     Ok(())
 }
 
+/// The reason a check past [`Opts::deadline`] gives.
+pub const BUDGET: &str = "budget";
+
+fn over_budget(opts: &Opts) -> bool {
+    opts.deadline.is_some_and(|d| Instant::now() > d)
+}
+
+/// The fight is over and won.
+fn won(st: &CombatState) -> bool {
+    st.is_over && st.player_won
+}
+
+/// Play `moves` on `st`, stopping once the fight is won.
+fn run_until_won(st: &mut CombatState, moves: &[Taken]) -> Result<(), String> {
+    for &t in moves {
+        if won(st) {
+            return Ok(());
+        }
+        replay::exec(st, t)?;
+    }
+    Ok(())
+}
+
+/// The cards and belt slots `line_b` plays that `line_a` does not: B took
+/// those moves earlier, so its copy of A's continuation skips them.
+fn b_extra(line_a: &[Taken], line_b: &[Taken]) -> (Vec<CardUid>, Vec<u8>) {
+    let mut cards = Vec::new();
+    let mut belts = Vec::new();
+    for t in line_b {
+        match *t {
+            Taken::Play { uid, .. }
+                if !line_a
+                    .iter()
+                    .any(|x| matches!(x, Taken::Play { uid: u, .. } if *u == uid)) =>
+            {
+                cards.push(uid);
+            }
+            Taken::Potion { belt, .. }
+                if !line_a
+                    .iter()
+                    .any(|x| matches!(x, Taken::Potion { belt: s, .. } if *s == belt)) =>
+            {
+                belts.push(belt);
+            }
+            _ => {}
+        }
+    }
+    (cards, belts)
+}
+
+/// The enemy at `enemy_uids[i]` is alive in `st`.
+fn alive_at(st: &CombatState, i: u8) -> bool {
+    st.enemy_uids
+        .get(usize::from(i))
+        .and_then(|u| creature(st, u.0))
+        .is_some_and(|c| c.current_hp > 0)
+}
+
 /// Play both lines in `world`.
 fn play_world(
     ctx: &Ctx<'_>,
@@ -502,6 +618,9 @@ fn play_world(
     world: &World,
     stats: &mut Stats,
 ) -> Res<(Played, Played)> {
+    if over_budget(opts) {
+        return np(BUDGET);
+    }
     stats.worlds += 1;
     if stats.worlds > opts.max_outcomes {
         return np(format!("more than {} worlds", opts.max_outcomes));
@@ -521,9 +640,13 @@ fn play_world(
         (Continuation::Model, Some(m)) => play_hosted(m, start.clone(), line_a, opts, stats)?,
         (Continuation::Moves(moves), _) => {
             let mut st = start.clone();
-            replay::run(&mut st, line_a).or_else(|e| np(format!("line A does not replay: {e}")))?;
+            run_until_won(&mut st, line_a)
+                .or_else(|e| np(format!("line A does not replay: {e}")))?;
             let mut cont = Vec::new();
             for &t in moves {
+                if st.is_over {
+                    break;
+                }
                 cont.push(Copied::of(&st, t));
                 replay::exec(&mut st, t)
                     .or_else(|e| np(format!("A's continuation does not replay: {e}")))?;
@@ -533,27 +656,68 @@ fn play_world(
         (Continuation::Model, None) => return np("no model"),
     };
     let mut b = start.clone();
-    replay::run(&mut b, line_b).or_else(|e| nd(format!("line B does not replay: {e}")))?;
+    run_until_won(&mut b, line_b).or_else(|e| nd(format!("line B does not replay: {e}")))?;
     match &opts.b_continuation {
         BContinuation::CopyA => {
+            let (mut cards, mut belts) = b_extra(line_a, line_b);
+            let mut done: Vec<Taken> = line_b.to_vec();
+            let mut skipping = false;
             for c in &cont {
-                let Some(t) = c.on(&b) else {
+                if b.is_over {
+                    break;
+                }
+                match c.t {
+                    Taken::Play { uid, .. } if cards.contains(&uid) => {
+                        cards.retain(|&u| u != uid);
+                        skipping = true;
+                        continue;
+                    }
+                    Taken::Potion { belt, .. } if belts.contains(&belt) => {
+                        belts.retain(|&s| s != belt);
+                        skipping = true;
+                        continue;
+                    }
+                    Taken::Pick(_) | Taken::PickAt(_) if skipping && b.pending_choice.is_none() => {
+                        continue;
+                    }
+                    _ => skipping = false,
+                }
+                let Some(mut t) = c.on(&b) else {
                     return nd(format!("B cannot copy A's {:?}", c.t));
                 };
+                if let Taken::Play {
+                    uid,
+                    target: Some(e),
+                } = t
+                {
+                    if !alive_at(&b, e) {
+                        // Aimed at an enemy B has killed: where the model aims
+                        // the card on B's fight.
+                        let Some(m) = &ctx.model else {
+                            return nd(format!("B cannot copy A's {:?}: its target is dead", c.t));
+                        };
+                        let Some(e2) = model_target(m, &start, &done, uid, stats)? else {
+                            return nd(format!("B cannot retarget A's {:?}", c.t));
+                        };
+                        t = Taken::Play {
+                            uid,
+                            target: Some(e2),
+                        };
+                    }
+                }
                 replay::exec(&mut b, t)
                     .or_else(|e| nd(format!("B cannot copy A's {:?}: {e}", c.t)))?;
+                done.push(t);
             }
         }
         BContinuation::Moves(moves) => {
-            replay::run(&mut b, moves)
+            run_until_won(&mut b, moves)
                 .or_else(|e| nd(format!("B's continuation does not replay: {e}")))?;
         }
     }
     for (who, st) in [("A", &a_end), ("B", &b)] {
         if st.is_over {
-            return np(format!(
-                "the fight ends in line {who} (a lethal is not compared here)"
-            ));
+            continue;
         }
         if st.pending_choice.is_some() {
             return np(format!("line {who} ends on an open choice"));
@@ -574,18 +738,14 @@ fn play_world(
     Ok((played(a_end), played(b)))
 }
 
-/// Checkpoint 1, the enemy turn over the seeds, checkpoint 2, and the
-/// guard, for one world.
-fn compare_world(
-    a: &Played,
-    b: &Played,
-    relax: bool,
+/// The enemy seeds of one world: `f(seed)` compares one and returns the
+/// key of its pair of end states; the search stops once
+/// [`Opts::enemy_seeds`] in a row add no new pair.
+fn over_seeds(
     opts: &Opts,
     stats: &mut Stats,
-    tally: &mut Tally,
+    mut f: impl FnMut(u64, &mut Stats) -> Res<u64>,
 ) -> Res<()> {
-    let better1 = checkpoint1(&a.end, &b.end, opts)?;
-    guard(&a.end, &b.end)?;
     let mut seen = std::collections::HashSet::new();
     let mut quiet = 0;
     let mut e = 0u64;
@@ -598,19 +758,12 @@ fn compare_world(
             stats.sampled = true;
             break;
         }
+        if over_budget(opts) {
+            return np(BUDGET);
+        }
         let seed = mix(opts.seed ^ 0xE7E7_0000, e);
         e += 1;
-        let (mut a2, mut b2) = (a.end.clone(), b.end.clone());
-        enemy_turn(&mut a2, seed, "A")?;
-        enemy_turn(&mut b2, seed, "B")?;
-        let mut better = better1.clone();
-        better.extend(checkpoint2(&a2, &b2, relax)?);
-        guard(&a2, &b2)?;
-        tally.outcomes += 1;
-        for k in better {
-            *tally.better.entry(k).or_default() += 1;
-        }
-        if seen.insert(pair_key(&a2, &b2, relax)) {
+        if seen.insert(f(seed, stats)?) {
             quiet = 0;
         } else {
             quiet += 1;
@@ -619,9 +772,93 @@ fn compare_world(
     Ok(())
 }
 
-/// The end of the turn and the enemy turn, stopping before
-/// `start_player_turn`, every stream reseeded with `seed` first.
-fn enemy_turn(st: &mut CombatState, seed: u64, who: &str) -> Res<()> {
+fn count(tally: &mut Tally, better: Vec<String>) {
+    tally.outcomes += 1;
+    for k in better {
+        *tally.better.entry(k).or_default() += 1;
+    }
+}
+
+/// Checkpoint 1, the enemy turn over the seeds, checkpoint 2, and the
+/// guard, for one world; a line that ended the fight is compared on what
+/// outlives it ([`persistent`]).
+fn compare_world(
+    a: &Played,
+    b: &Played,
+    relax: bool,
+    opts: &Opts,
+    stats: &mut Stats,
+    tally: &mut Tally,
+) -> Res<()> {
+    if b.end.is_over && !b.end.player_won {
+        return nd("B loses the fight");
+    }
+    if a.end.is_over && !a.end.player_won {
+        return np("A loses the fight in its turn");
+    }
+    match (won(&a.end), won(&b.end)) {
+        (true, false) => return nd("A ends the fight, B does not"),
+        (true, true) => {
+            stats.a_ends += 1;
+            stats.b_ends += 1;
+            let better = persistent(&a.end, &b.end, true)?;
+            count(tally, better);
+            return Ok(());
+        }
+        (false, true) => {
+            if a.end.relics.owns(RelicKind::MeatOnTheBone) {
+                // Its heal at the fight's end (below half HP) is still ahead of A.
+                return np("Meat on the Bone heals A at a fight's end B already had");
+            }
+            return over_seeds(opts, stats, |seed, stats| {
+                let mut a2 = a.end.clone();
+                let ended = enemy_turn_ending(&mut a2, seed, "A")?;
+                let better = match ended {
+                    Ended::No => {
+                        stats.b_ends += 1;
+                        let mut better = persistent(&a2, &b.end, false)?;
+                        better.push("fight won".into());
+                        better
+                    }
+                    Ended::Won => {
+                        stats.a_ends += 1;
+                        stats.b_ends += 1;
+                        persistent(&a2, &b.end, true)?
+                    }
+                    Ended::Lost => {
+                        stats.b_ends += 1;
+                        vec!["A dies".into()]
+                    }
+                };
+                count(tally, better);
+                Ok(pair_key(&a2, &b.end, relax))
+            });
+        }
+        (false, false) => {}
+    }
+    let better1 = checkpoint1(&a.end, &b.end, opts)?;
+    guard(&a.end, &b.end)?;
+    over_seeds(opts, stats, |seed, _| {
+        let (mut a2, mut b2) = (a.end.clone(), b.end.clone());
+        enemy_turn(&mut a2, seed, "A")?;
+        enemy_turn(&mut b2, seed, "B")?;
+        let mut better = better1.clone();
+        better.extend(checkpoint2(&a2, &b2, relax)?);
+        guard(&a2, &b2)?;
+        count(tally, better);
+        Ok(pair_key(&a2, &b2, relax))
+    })
+}
+
+/// How an enemy turn ended.
+enum Ended {
+    No,
+    Won,
+    Lost,
+}
+
+/// [`enemy_turn`], the fight's end in it an outcome rather than a failure.
+fn enemy_turn_ending(st: &mut CombatState, seed: u64, who: &str) -> Res<Ended> {
     reseed(st, seed);
     for phase in 0..sts2_core::combat_loop::END_TURN_PHASE_COUNT - 1 {
         match sts2_core::combat_loop::end_turn_phase(st, phase) {
@@ -629,15 +866,29 @@ fn enemy_turn(st: &mut CombatState, seed: u64, who: &str) -> Res<()> {
             StepResult::PendingChoice => {
                 return np(format!("a choice opens in {who}'s end of turn"));
             }
+            _ if st.is_over => break,
             other => {
-                return np(format!("the fight ends in {who}'s enemy turn ({other:?})"));
+                return np(format!("{who}'s enemy turn stops ({other:?})"));
             }
         }
         if st.is_over {
-            return np(format!("the fight ends in {who}'s enemy turn"));
+            break;
         }
     }
-    Ok(())
+    Ok(match (st.is_over, st.player_won) {
+        (false, _) => Ended::No,
+        (true, true) => Ended::Won,
+        (true, false) => Ended::Lost,
+    })
+}
+
+/// The end of the turn and the enemy turn, stopping before
+/// `start_player_turn`, every stream reseeded with `seed` first.
+fn enemy_turn(st: &mut CombatState, seed: u64, who: &str) -> Res<()> {
+    match enemy_turn_ending(st, seed, who)? {
+        Ended::No => Ok(()),
+        _ => np(format!("the fight ends in {who}'s enemy turn")),
+    }
 }
 
 // ─────────────────────────────── checkpoints ───────────────────────────────
@@ -750,21 +1001,10 @@ fn checkpoint2(a: &CombatState, b: &CombatState, relax: bool) -> Res<Vec<String>
             better.push(format!("enemy #{n} block"));
         }
     }
-    // Potions: a multiset superset.
-    let mut pa: Vec<String> = a.player.potions.iter().map(|k| format!("{k:?}")).collect();
-    let pb: Vec<String> = b.player.potions.iter().map(|k| format!("{k:?}")).collect();
-    for k in &pb {
-        if let Some(i) = pa.iter().position(|x| x == k) {
-            pa.remove(i);
-        } else {
-            better.push(format!("potion {k} kept"));
-        }
-    }
-    if let Some(k) = pa.first() {
-        return nd(format!("B lacks A's potion {k}"));
-    }
+    potions_superset(a, b, &mut better)?;
     // The rest: equal.
-    let (na, mut nb) = (canon2(a, relax), canon2(b, relax));
+    let (mut na, mut nb) = (canon2(a, relax), canon2(b, relax));
+    fold_ethereal(a, b, &mut na, &mut nb);
     nb.player.current_hp = na.player.current_hp;
     nb.player.max_hp = na.player.max_hp;
     nb.player.block = na.player.block;
@@ -794,7 +1034,6 @@ fn checkpoint2(a: &CombatState, b: &CombatState, relax: bool) -> Res<Vec<String>
             y.block = x.block;
         }
     }
-    let mut na = na;
     if !killed.is_empty() {
         // The arrows stuck in an enemy B killed: back in B's quiver.
         let stuck: Vec<u8> = na
@@ -849,11 +1088,240 @@ fn checkpoint2(a: &CombatState, b: &CombatState, relax: bool) -> Res<Vec<String>
     Ok(better)
 }
 
+/// The potions a comparison counts: Potion-Shaped Rock is left out while
+/// Petrified Toad is held (module doc).
+fn counted_potions(st: &CombatState) -> Vec<String> {
+    let toad = st.relics.owns(RelicKind::PetrifiedToad);
+    st.player
+        .potions
+        .iter()
+        .filter(|&&k| !(toad && k == PotionKind::PotionShapedRock))
+        .map(|k| format!("{k:?}"))
+        .collect()
+}
+
+/// B's potions a multiset superset of A's ([`counted_potions`]).
+fn potions_superset(a: &CombatState, b: &CombatState, better: &mut Vec<String>) -> Res<()> {
+    let mut pa = counted_potions(a);
+    for k in counted_potions(b) {
+        if let Some(i) = pa.iter().position(|x| *x == k) {
+            pa.remove(i);
+        } else {
+            better.push(format!("potion {k} kept"));
+        }
+    }
+    if let Some(k) = pa.first() {
+        return nd(format!("B lacks A's potion {k}"));
+    }
+    Ok(())
+}
+
+/// An Ethereal card one line played and the other let exhaust at the end
+/// of the turn: out of both lines' piles, and out of the exhaust count
+/// unless Midnight reads it (module doc).
+fn fold_ethereal(a: &CombatState, b: &CombatState, na: &mut CombatState, nb: &mut CombatState) {
+    let ethereal = |s: &CombatState, u: CardUid| {
+        sts2_core::card_by_uid(&s.cards, u)
+            .is_some_and(|c| sts2_core::combat_loop::card_is_ethereal_at_play(s, c))
+    };
+    let split = |x: &CombatState, y: &CombatState| -> Vec<CardUid> {
+        x.player
+            .exhaust
+            .iter()
+            .copied()
+            .filter(|&u| y.player.discard.contains(&u) && (ethereal(x, u) || ethereal(y, u)))
+            .collect()
+    };
+    let mut fold = split(a, b);
+    fold.extend(split(b, a));
+    if fold.is_empty() {
+        return;
+    }
+    for n in [&mut *na, &mut *nb] {
+        n.player.exhaust.retain(|u| !fold.contains(u));
+        n.player.discard.retain(|u| !fold.contains(u));
+    }
+    // The play's own record on the card (`energy_spent`) goes with it.
+    for &u in &fold {
+        if let (Some(x), Some(y)) = (
+            sts2_core::card_by_uid(&na.cards, u).copied(),
+            sts2_core::card_by_uid_mut(&mut nb.cards, u),
+        ) {
+            *y = x;
+        }
+    }
+    let midnight = a
+        .cards
+        .iter()
+        .any(|c| c.card_id == sts2_core::cards::CardId::Midnight);
+    if !midnight {
+        nb.combat_log.cards_exhausted_this_combat = na.combat_log.cards_exhausted_this_combat;
+    }
+}
+
+/// The relics whose C# class keeps its counter for the run, a
+/// `[SavedProperty]` (decompiled v0.114.0 `Models.Relics/*.cs`); every
+/// other relic's counter is the fight's own.
+pub const PERSISTENT_RELICS: &[RelicKind] = &[
+    RelicKind::ArchaicTooth,
+    RelicKind::BathRobes,
+    RelicKind::BookOfFiveRings,
+    RelicKind::BoneTea,
+    RelicKind::Byrdine,
+    RelicKind::Byrdpip,
+    RelicKind::DustyTome,
+    RelicKind::EmberTea,
+    RelicKind::FakeHappyFlower,
+    RelicKind::FakeVenerableTeaSet,
+    RelicKind::FishingRod,
+    RelicKind::FurCoat,
+    RelicKind::GalacticDust,
+    RelicKind::Girya,
+    RelicKind::GoldenCompass,
+    RelicKind::HappyFlower,
+    RelicKind::IronClub,
+    RelicKind::JossPaper,
+    RelicKind::LastingCandy,
+    RelicKind::LavaLamp,
+    RelicKind::LavaRock,
+    RelicKind::LizardTail,
+    RelicKind::MawBank,
+    RelicKind::Nunchaku,
+    RelicKind::PaelsLegion,
+    RelicKind::PaelsTooth,
+    RelicKind::PaelsWing,
+    RelicKind::PenNib,
+    RelicKind::Pendulum,
+    RelicKind::PollinousCore,
+    RelicKind::PumpkinCandle,
+    RelicKind::SeaGlass,
+    RelicKind::SilkenTress,
+    RelicKind::SilverCrucible,
+    RelicKind::SwordOfStone,
+    RelicKind::TeaOfDiscourtesy,
+    RelicKind::TouchOfOrobas,
+    RelicKind::ToyBox,
+    RelicKind::TuningFork,
+    RelicKind::VenerableTeaSet,
+    RelicKind::WingedBoots,
+    RelicKind::WongosMysteryTicket,
+    RelicKind::Wuppy,
+];
+
+/// The relics as the run keeps them: every relic's kind and wax / melted
+/// flags, and a persistent relic's counter.
+fn run_relics(st: &CombatState) -> Vec<(RelicKind, bool, bool, Option<i32>)> {
+    st.relics
+        .iter()
+        .map(|r| {
+            let counter = PERSISTENT_RELICS.contains(&r.kind).then_some(r.counter);
+            (r.kind, r.is_wax, r.is_melted, counter)
+        })
+        .collect()
+}
+
+/// The fight's cards that grow for the run (`exit_combat`'s
+/// `propagate_*`): the run-scaling cards, Show Off, Goopy-enchanted cards.
+fn run_cards(st: &CombatState) -> Vec<String> {
+    use sts2_core::cards::{run_persistent_scaled_stat, CardId, EnchantmentId};
+    st.cards
+        .iter()
+        .filter(|c| {
+            run_persistent_scaled_stat(c.card_id).is_some()
+                || c.card_id == CardId::ShowOffCard
+                || c.has_enchantment(EnchantmentId::Goopy)
+        })
+        .map(|c| format!("{c:?}"))
+        .collect()
+}
+
+/// What outlives the fight (module doc), B against A: what B has more of,
+/// or why B is worse or merely different. `a_ended`: A's fight is over
+/// too (else A is still fighting, and what it may yet win back counts for
+/// it).
+fn persistent(a: &CombatState, b: &CombatState, a_ended: bool) -> Res<Vec<String>> {
+    let mut better = Vec::new();
+    let mut ge = |what: &str, va: i32, vb: i32| -> Res<()> {
+        if vb < va {
+            return nd(format!("{what}: B {vb} < A {va}"));
+        }
+        if vb > va {
+            better.push(what.to_string());
+        }
+        Ok(())
+    };
+    ge("player HP", a.player.current_hp, b.player.current_hp)?;
+    ge("player max HP", a.player.max_hp, b.player.max_hp)?;
+    let gold = |s: &CombatState, ended: bool| {
+        let held = if ended {
+            0
+        } else {
+            sts2_core::stolen_gold_outstanding(s)
+        };
+        s.gold + s.heist_recovered_gold.max(0) + held
+    };
+    ge("gold", gold(a, a_ended), gold(b, true))?;
+    potions_superset(a, b, &mut better)?;
+    let (ra, rb) = (run_relics(a), run_relics(b));
+    if ra != rb {
+        let which = ra
+            .iter()
+            .zip(&rb)
+            .find(|(x, y)| x != y)
+            .map_or_else(|| "?".to_string(), |(x, _)| format!("{:?}", x.0));
+        return nd(format!("a relic's run-long counter differs: {which}"));
+    }
+    if a.master_deck != b.master_deck {
+        return nd("the deck differs");
+    }
+    if run_cards(a) != run_cards(b) {
+        return nd("a deck card's run-long growth differs");
+    }
+    let stolen = |s: &CombatState| s.swipe_stolen.iter().filter(|x| !x.reclaimed).count();
+    if stolen(b) > 0 && (!a_ended || stolen(b) > stolen(a)) {
+        return np("B leaves a stolen card with the thief");
+    }
+    if b.escaped_creatures > a.escaped_creatures {
+        return nd("more enemies fled in B");
+    }
+    for k in [
+        PowerKind::ForbiddenGrimoire,
+        PowerKind::Royalties,
+        PowerKind::Improvement,
+    ] {
+        if a.player_power_amount(k) != b.player_power_amount(k) {
+            return nd(format!("{k:?} differs"));
+        }
+    }
+    if a.event_combat_timed_out != b.event_combat_timed_out {
+        return nd("the event fight's timer differs");
+    }
+    Ok(better)
+}
+
+/// [`persistent`] for two fights over and won: B's what-outlives-the-fight
+/// at least A's, and what B has more of.
+///
+/// # Errors
+///
+/// Why B is worse, merely different, or not proven.
+pub fn persistent_ge(a: &CombatState, b: &CombatState) -> Result<Vec<String>, String> {
+    persistent(a, b, true).map_err(|f| match f {
+        Fail::NotDominant(r) | Fail::NotProven(r) => r,
+    })
+}
+
 /// [`replay::canon`] and the checkpoint-2 normalization (module doc).
 fn canon2(s: &CombatState, relax: bool) -> CombatState {
     let mut c = replay::canon(s, relax);
     c.combat_log.card_play_log.clear();
     c.combat_log.reset_per_turn();
+    // `reset_per_turn` snapshots this turn's finished plays as the last
+    // turn's; only Pale Blue Dot before v0.111.0 reads that
+    // (`hooks.rs`, `PowerKind::PaleBlueDot`).
+    if s.game_version >= sts2_core::GameVersion::V0_111_0 {
+        c.combat_log.card_plays_finished_last_player_turn = 0;
+    }
     c.energy_wasted = 0;
     // The player's hits that lost HP this combat: it follows the player's HP
     // (compared above), and only Tear Asunder reads it
@@ -864,6 +1332,20 @@ fn canon2(s: &CombatState, relax: bool) -> CombatState {
         .any(|k| k.card_id == sts2_core::cards::CardId::TearAsunder)
     {
         c.combat_log.unblocked_damage_received_this_combat = 0;
+    }
+    // The combat's play counts, each compared only when its reader is in
+    // the fight: Gold Axe (`Cards/GoldAxe.cs`) the plays, Banshee's Cry and
+    // Pull From Below (`Cards/BansheesCry.cs`, `Cards/PullFromBelow.cs`)
+    // the Ethereal plays. (`check_for_empty_hand` reads the play count only
+    // within one call.)
+    let holds = |id: sts2_core::cards::CardId| s.cards.iter().any(|k| k.card_id == id);
+    if !holds(sts2_core::cards::CardId::GoldAxe) {
+        c.combat_log.player_card_plays_this_combat = 0;
+    }
+    if !holds(sts2_core::cards::CardId::BansheesCry)
+        && !holds(sts2_core::cards::CardId::PullFromBelow)
+    {
+        c.combat_log.ethereal_cards_played_this_combat = 0;
     }
     // `reset_seat_for_turn`'s player fields.
     let p = &mut c.player;
@@ -881,6 +1363,10 @@ fn canon2(s: &CombatState, relax: bool) -> CombatState {
         f.melody = sts2_core::fool::MelodyTurn::default();
         // Only ever compared against this turn's melody records.
         f.play_seq = 0;
+        // The play that finished last: set as a play finishes, read only by
+        // that play's `AfterCardPlayed` listeners (`fool::finished_play_was_first`,
+        // `fool::after_card_played_power`).
+        f.last_finished_seq = 0;
     }
     c
 }
@@ -945,10 +1431,7 @@ const ON_DEATH_MONSTERS: &[&str] = &[
 /// `below(hp, max_hp)`: past the threshold.
 type Below = fn(i32, i32) -> bool;
 
-const THRESHOLD_MONSTERS: &[(&str, Below)] = &[
-    ("FrogKnight", |hp, max| hp < max / 2),
-    ("LagavulinMatriarch", |hp, max| hp <= max / 2),
-];
+const THRESHOLD_MONSTERS: &[(&str, Below)] = &[("FrogKnight", |hp, max| hp < max / 2)];
 
 fn has_power(st: &CombatState, c: &sts2_core::Creature, kinds: &[PowerKind]) -> bool {
     c.powers.iter().any(|p| {
@@ -978,9 +1461,7 @@ fn guard(a: &CombatState, b: &CombatState) -> Res<()> {
             }
         }
         let hit_more = hb < ha || (hb == ha && bb < ba);
-        let on_hit = has_power(a, ca, ON_HIT_POWERS)
-            || has_power(b, cb, ON_HIT_POWERS)
-            || name == "LagavulinMatriarch";
+        let on_hit = has_power(a, ca, ON_HIT_POWERS) || has_power(b, cb, ON_HIT_POWERS);
         if hit_more && on_hit {
             return np(format!("B hits {name} harder, and it reacts to hits"));
         }
@@ -1214,8 +1695,29 @@ fn move_of(rm: &RunManager, a: RunAction) -> Option<Taken> {
     crate::backend::taken_of(rm, a)
 }
 
+/// Step move `t` on the host; `Ok(None)` when the fight is over after it,
+/// else the next frame.
+fn host_step(
+    h: &mut Host,
+    sim: &mut RunManager,
+    t: Taken,
+) -> Res<Option<fool_alphadefect_adapter::obs::Frame>> {
+    let fail = |e: String| Fail::NotProven(format!("the host: {e}"));
+    let i = h
+        .actions()
+        .iter()
+        .position(|&a| move_of(sim, a) == Some(t))
+        .ok_or_else(|| Fail::NotProven(format!("the host offers no {t:?}")))?;
+    h.step(sim, i).map_err(fail)?;
+    if sim.combat.as_ref().is_none_or(|c| c.is_over) {
+        return Ok(None);
+    }
+    h.observe(sim, true).map(|f| Some(f.frame)).map_err(fail)
+}
+
 /// A on the host: its line, then the model's greedy moves until it ends
-/// the turn. The fight it ends on, and the continuation's moves.
+/// the turn (or the fight). The fight it ends on, and the continuation's
+/// moves.
 fn play_hosted(
     m: &ModelCtx<'_>,
     start: CombatState,
@@ -1228,23 +1730,20 @@ fn play_hosted(
     let mut h = m.host.clone();
     let fail = |e: String| Fail::NotProven(format!("the host: {e}"));
     let mut frame = None;
-    let step = |h: &mut Host, sim: &mut RunManager, t: Taken| -> Res<_> {
-        let i = h
-            .actions()
-            .iter()
-            .position(|&a| move_of(sim, a) == Some(t))
-            .ok_or_else(|| Fail::NotProven(format!("the host offers no {t:?}")))?;
-        h.step(sim, i).map_err(fail)?;
-        if sim.combat.as_ref().is_none_or(|c| c.is_over) {
-            return np("the fight ends in line A (a lethal is not compared here)");
-        }
-        h.observe(sim, true).map(|f| f.frame).map_err(fail)
+    let ended = |sim: &mut RunManager, cont: Vec<Copied>| -> Res<(CombatState, Vec<Copied>)> {
+        Ok((sim.combat.take().expect("a fight"), cont))
     };
     for &t in line {
-        frame = Some(step(&mut h, &mut sim, t)?);
+        match host_step(&mut h, &mut sim, t)? {
+            Some(f) => frame = Some(f),
+            None => return ended(&mut sim, Vec::new()),
+        }
     }
     let mut cont = Vec::new();
     for _ in 0..opts.max_continuation {
+        if over_budget(opts) {
+            return np(BUDGET);
+        }
         let f = match frame.take() {
             Some(f) => f,
             None => h.observe(&mut sim, false).map(|f| f.frame).map_err(fail)?,
@@ -1261,16 +1760,251 @@ fn play_hosted(
                     cont.iter().map(|c: &Copied| c.t).collect::<Vec<_>>()
                 );
             }
-            let st = sim.combat.take().expect("a fight");
-            return Ok((st, cont));
+            return ended(&mut sim, cont);
         }
         let Some(t) = move_of(&sim, a) else {
             return np(format!("the model's {a:?} is no move"));
         };
         cont.push(Copied::of(sim.combat.as_ref().expect("a fight"), t));
-        frame = Some(step(&mut h, &mut sim, t)?);
+        match host_step(&mut h, &mut sim, t)? {
+            Some(f) => frame = Some(f),
+            None => return ended(&mut sim, cont),
+        }
     }
     np("A's continuation does not end the turn")
+}
+
+/// Where the model aims card `uid` on the fight `start` after `done`
+/// (replayed on the host): the target of its best-scored candidate that
+/// plays the card; `None` when it offers none.
+fn model_target(
+    m: &ModelCtx<'_>,
+    start: &CombatState,
+    done: &[Taken],
+    uid: CardUid,
+    stats: &mut Stats,
+) -> Res<Option<u8>> {
+    let mut sim = m.rm.clone();
+    sim.combat = Some(start.clone());
+    let mut h = m.host.clone();
+    let fail = |e: String| Fail::NotProven(format!("the host: {e}"));
+    let mut frame = None;
+    for &t in done {
+        match host_step(&mut h, &mut sim, t)? {
+            Some(f) => frame = Some(f),
+            None => return Ok(None),
+        }
+    }
+    let f = match frame {
+        Some(f) => f,
+        None => h.observe(&mut sim, false).map(|f| f.frame).map_err(fail)?,
+    };
+    stats.model_calls += 1;
+    let out = m.model.eval(&f).map_err(fail)?;
+    let mut best: Option<(Option<u8>, f32)> = None;
+    for (i, &a) in h.actions().iter().enumerate() {
+        if let Some(Taken::Play { uid: u, target }) = move_of(&sim, a) {
+            let l = out.logits.get(i).copied().unwrap_or(f32::NEG_INFINITY);
+            if u == uid && best.is_none_or(|(_, b)| l > b) {
+                best = Some((target, l));
+            }
+        }
+    }
+    Ok(best.and_then(|(t, _)| t))
+}
+
+/// Does `line` win the fight from `start` in every world: each ordered
+/// draw by identity, and, when it touches an in-turn stream, reseeds until
+/// [`Opts::rng_saturate`] in a row add no new end state? The worlds
+/// checked, or why not.
+///
+/// # Errors
+///
+/// A world in which the line does not win, does not replay, reshuffles or
+/// passes a cap or the deadline.
+pub fn wins_everywhere(start: &CombatState, line: &[Taken], opts: &Opts) -> Result<usize, String> {
+    let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        wins_everywhere_inner(start, line, opts)
+    }));
+    got.unwrap_or_else(|_| Err("the engine panicked".into()))
+}
+
+fn wins_everywhere_inner(
+    start: &CombatState,
+    line: &[Taken],
+    opts: &Opts,
+) -> Result<usize, String> {
+    let pile = pile_keys(start);
+    let (kinds, count) = replay::kinds(&pile);
+    let base = kind_of(&kinds, pile.clone());
+    let shuffle = stream_index("shuffle");
+    let mut worlds = 0usize;
+    let play =
+        |seq: &[usize], seed: Option<u64>| -> Result<(CombatState, usize, Vec<u32>), String> {
+            let mut st = start.clone();
+            let top = stacked(&base, seq).ok_or("the pile lacks a forced card")?;
+            replay::force(&mut st, top);
+            if let Some(s) = seed {
+                reseed(&mut st, s);
+            }
+            let calls0 = counters(&st);
+            let drawn0 = st.cards_drawn;
+            run_until_won(&mut st, line).map_err(|e| format!("the line does not replay: {e}"))?;
+            let calls = counters(&st)
+                .iter()
+                .zip(&calls0)
+                .map(|(n, n0)| n.saturating_sub(*n0))
+                .collect();
+            let drew = usize::from(st.cards_drawn.saturating_sub(drawn0));
+            Ok((st, drew, calls))
+        };
+    let mut queue: Vec<Vec<usize>> = vec![Vec::new()];
+    while let Some(seq) = queue.pop() {
+        if over_budget(opts) {
+            return Err(BUDGET.into());
+        }
+        worlds += 1;
+        if worlds > opts.max_outcomes {
+            return Err(format!("more than {} worlds", opts.max_outcomes));
+        }
+        let (st, drew, calls) = play(&seq, None)?;
+        if drew > seq.len() {
+            if drew > pile.len() {
+                return Err("a draw would reshuffle".into());
+            }
+            let mut left = count.clone();
+            for &k in &seq {
+                left[k] -= 1;
+            }
+            for (k, &n) in left.iter().enumerate().rev() {
+                if n > 0 {
+                    let mut child = seq.clone();
+                    child.push(k);
+                    queue.push(child);
+                }
+            }
+            if queue.len() > opts.max_outcomes_per_event {
+                return Err(format!(
+                    "more than {} draw outcomes",
+                    opts.max_outcomes_per_event
+                ));
+            }
+            continue;
+        }
+        if calls[shuffle] > 0 {
+            return Err("the shuffle stream is used (a reshuffle)".into());
+        }
+        if !won(&st) {
+            return Err("a world the line does not win".into());
+        }
+        let random = calls
+            .iter()
+            .enumerate()
+            .any(|(i, &n)| n > 0 && i != shuffle);
+        if !random {
+            continue;
+        }
+        let mut classes = std::collections::HashSet::new();
+        classes.insert(pair_key(&st, &st, true));
+        let mut quiet = 0;
+        let mut s = 0u64;
+        while quiet < opts.rng_saturate {
+            if usize::try_from(s).unwrap_or(usize::MAX) >= opts.max_rng_worlds {
+                break;
+            }
+            if over_budget(opts) {
+                return Err(BUDGET.into());
+            }
+            s += 1;
+            worlds += 1;
+            let (st, drew, calls) = play(&seq, Some(mix(opts.seed, s)))?;
+            if drew > seq.len() {
+                return Err("a reseeded world draws past the forced cards".into());
+            }
+            if calls[shuffle] > 0 {
+                return Err("the shuffle stream is used (a reshuffle)".into());
+            }
+            if !won(&st) {
+                return Err("a world the line does not win".into());
+            }
+            if classes.insert(pair_key(&st, &st, true)) {
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+    }
+    Ok(worlds)
+}
+
+/// The model's greedy moves on the host after `line`, from the fight
+/// `rm` stands on: at most `max` of them, ending at its end of turn or the
+/// fight's end (the host's and the encoder's state put back after).
+///
+/// # Errors
+///
+/// The host cannot replay the line, the model fails, or `deadline` passed.
+pub fn greedy_moves(
+    m: &ModelCtx<'_>,
+    line: &[Taken],
+    max: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<Taken>, String> {
+    let saved = Globals::save();
+    let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Res<Vec<Taken>> {
+        let mut sim = m.rm.clone();
+        let mut h = m.host.clone();
+        let fail = |e: String| Fail::NotProven(format!("the host: {e}"));
+        let mut frame = None;
+        for &t in line {
+            match host_step(&mut h, &mut sim, t)? {
+                Some(f) => frame = Some(f),
+                None => return Ok(Vec::new()),
+            }
+        }
+        let mut out = Vec::new();
+        while out.len() < max {
+            if deadline.is_some_and(|d| Instant::now() > d) {
+                return np(BUDGET);
+            }
+            let f = match frame.take() {
+                Some(f) => f,
+                None => h.observe(&mut sim, false).map(|f| f.frame).map_err(fail)?,
+            };
+            let i = m.model.eval(&f).map_err(fail)?.argmax();
+            let Some(&a) = h.actions().get(i) else {
+                break;
+            };
+            let Some(t) = (a != RunAction::EndTurn)
+                .then(|| move_of(&sim, a))
+                .flatten()
+            else {
+                break;
+            };
+            out.push(t);
+            match host_step(&mut h, &mut sim, t)? {
+                Some(f) => frame = Some(f),
+                None => break,
+            }
+        }
+        Ok(out)
+    }));
+    saved.restore();
+    match got {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(Fail::NotDominant(r) | Fail::NotProven(r))) => Err(r),
+        Err(_) => Err("the engine panicked".into()),
+    }
+}
+
+/// The in-turn RNG streams' calls between two states of one fight: does a
+/// move between them touch a stream (the shuffle's included)?
+#[must_use]
+pub fn touches_rng(before: &CombatState, after: &CombatState) -> bool {
+    counters(after)
+        .iter()
+        .zip(counters(before))
+        .any(|(n, n0)| *n > n0)
 }
 
 #[cfg(test)]

@@ -367,10 +367,11 @@ fn the_live_cases_hold_with_the_models_continuation() {
         match &got.verdict {
             Verdict::Dominant { .. } => {}
             // 22F: in one of Ki Hop's draws the model aims Vitriol at the
-            // 3-HP Myte B has killed; a copied move B cannot play is not
-            // dominance (retargeting it is a later rule's call).
+            // 3-HP Myte B has killed. B aims it where the model aims it on
+            // B's fight (Myte #1), and B's Myte #1 then holds Vitriol's
+            // Weak where A's does not: the lines differ, not dominance.
             Verdict::NotDominant { reason } if prefix == "07:20:56" => {
-                assert!(reason.starts_with("B cannot copy"), "{reason}");
+                assert!(reason.starts_with("differs"), "{reason}");
             }
             v => panic!("{prefix}: {v:?}"),
         }
@@ -414,4 +415,176 @@ fn timing_without_the_model() {
         ms.len()
     );
     assert!(p90 < 2000.0, "{ms:?}");
+}
+
+// ──────────────────────── the three spec exceptions ────────────────────────
+
+/// A raw request of tests/fixtures/rules_cases.jsonl.
+fn request(prefix: &str) -> Value {
+    include_str!("fixtures/rules_cases.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("a case"))
+        .find(|c| c["case"].as_str().unwrap().starts_with(prefix))
+        .expect("the case")["request"]
+        .clone()
+}
+
+fn without_relic(board: &Value, id: &str) -> Value {
+    let mut b = board.clone();
+    b["run_state"]["relics"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["id"] != json!(id));
+    b
+}
+
+fn with_relic(board: &Value, id: &str) -> Value {
+    let mut b = board.clone();
+    b["run_state"]["relics"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": id, "name": id, "vars": null}));
+    b
+}
+
+/// The belt slot of the board's Potion-Shaped Rock.
+fn rock_slot(board: &Value) -> u8 {
+    let p = board["potions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!("POTION_SHAPED_ROCK"))
+        .expect("the rock");
+    u8::try_from(p["slot"].as_u64().unwrap()).unwrap()
+}
+
+fn check_on(board: &Value, a: &[Taken], b: &[Taken]) -> Verdict {
+    let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
+    let st = fight(board);
+    let ctx = Ctx {
+        start: &st,
+        model: None,
+    };
+    let c = dominates(&ctx, a, b, &now());
+    eprintln!("{:?} {:?}", c.verdict, c.stats);
+    c.verdict
+}
+
+#[test]
+fn the_rock_is_free_only_with_the_toad() {
+    // 15F R4 with the Seapunk at 40 HP: the rock (15) does not kill.
+    let mut board = request("cur a194");
+    board["enemies"][0]["hp"] = json!(40);
+    let rock = Taken::Potion {
+        belt: rock_slot(&board),
+        target: Some(0),
+    };
+    let v = check_on(&board, &[], &[rock]);
+    let Verdict::Dominant { margin } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(margin.contains("enemy #1 HP"), "{margin}");
+    // Without Petrified Toad the rock is a potion like any other.
+    let v = check_on(&without_relic(&board, "PETRIFIED_TOAD"), &[], &[rock]);
+    assert!(not_dominant(&v).contains("PotionShapedRock"), "{v:?}");
+    // Kept against thrown, with the Toad: no "potion kept".
+    let v = check_on(&board, &[rock], &[]);
+    assert!(not_dominant(&v).starts_with("enemy"), "{v:?}");
+}
+
+#[test]
+fn a_line_that_ends_the_fight_is_compared_on_what_outlives_it() {
+    let board = request("cur a194");
+    let rock = Taken::Potion {
+        belt: rock_slot(&board),
+        target: Some(0),
+    };
+    // The rock kills the 11-HP Seapunk: against ending the turn (the
+    // Seapunk kicks) the fight won, and the HP kept.
+    let v = check_on(&board, &[], &[rock]);
+    let Verdict::Dominant { margin } = &v else {
+        panic!("{v:?}");
+    };
+    assert!(
+        margin.contains("fight won") && margin.contains("player HP"),
+        "{margin}"
+    );
+    // The line that does not end it is not dominant over the one that does.
+    let v = check_on(&board, &[rock], &[]);
+    assert!(not_dominant(&v).starts_with("A ends the fight"), "{v:?}");
+    // Both end it the same: equal.
+    let v = check_on(&board, &[rock], &[rock]);
+    assert!(not_dominant(&v).starts_with("equal"), "{v:?}");
+    // Without the Toad the kill drinks a potion A keeps: not dominant.
+    let v = check_on(&without_relic(&board, "PETRIFIED_TOAD"), &[], &[rock]);
+    assert!(not_dominant(&v).contains("lacks A's potion"), "{v:?}");
+    // 15F R6: a Strike kills the 2-HP Seapunk; the rock does too. Both end
+    // the fight with the same HP, potions (the rock left out) and relics:
+    // what is combat-scoped (arrows, energy, piles, the Seapunk) is not
+    // compared.
+    let board = request("cur a200");
+    let st = fight(&board);
+    let strike = line(&st, &json!([["STRIKE_FOOL", 0]]));
+    let rock = Taken::Potion {
+        belt: rock_slot(&board),
+        target: Some(0),
+    };
+    let v = check_on(&board, &strike, &[rock]);
+    assert!(not_dominant(&v).starts_with("equal"), "{v:?}");
+    // A run-long relic counter: Pen Nib counts the Strike (an attack), not
+    // the rock.
+    let nib = with_relic(&board, "PEN_NIB");
+    let v = check_on(&nib, &strike, &[rock]);
+    assert!(not_dominant(&v).contains("relic"), "{v:?}");
+}
+
+#[test]
+fn an_ethereal_card_played_or_exhausted_is_no_pile_difference() {
+    use sts2_core::cards::VarKey;
+    // 15F R6 (the Seapunk blows bubbles: no attack): a Defend made Ethereal,
+    // played in B (to the discard pile), left to exhaust at A's end of turn.
+    // The player's Stretch taken off (the Defend's block would spend it).
+    let mut board = request("cur a200");
+    board["player"]["powers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["id"] != json!("STRETCH_POWER"));
+    let run = |board: &Value, ethereal: bool| {
+        let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
+        let mut b_board = board.clone();
+        b_board["hand"].as_array_mut().unwrap().push(
+            json!({"id": "DEFEND_FOOL", "name": "수비", "type": "Skill", "cost": 1,
+                         "base_cost": 1, "effective_cost": 1, "upgrade_level": 0,
+                         "target_type": "Self", "pile": "Hand"}),
+        );
+        let mut st = fight(&b_board);
+        let b = line(&st, &json!([["DEFEND_FOOL", null]]));
+        let Taken::Play { uid, .. } = b[0] else {
+            unreachable!()
+        };
+        if ethereal {
+            sts2_core::card_by_uid_mut(&mut st.cards, uid)
+                .unwrap()
+                .set_combat_var(VarKey::EtherealThisCombat, 1);
+        }
+        let ctx = Ctx {
+            start: &st,
+            model: None,
+        };
+        let c = dominates(&ctx, &[], &b, &now());
+        eprintln!("{:?} {:?}", c.verdict, c.stats);
+        c.verdict
+    };
+    // Its block is gone at the next turn's start: the lines are equal, not
+    // different.
+    let v = run(&board, true);
+    assert!(not_dominant(&v).starts_with("equal"), "{v:?}");
+    // Not Ethereal, the card is discarded either way, but the played one
+    // keeps its play's record (`energy_spent`): an extra play is rule 4's
+    // question, not this exception's.
+    let v = run(&board, false);
+    assert!(!v.is_dominant(), "{v:?}");
+    // Joss Paper counts the exhaust: its counter still differs.
+    let v = run(&with_relic(&board, "JOSS_PAPER"), true);
+    assert!(not_dominant(&v).starts_with("differs"), "{v:?}");
 }
