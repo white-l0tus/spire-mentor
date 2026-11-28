@@ -240,6 +240,18 @@ pub struct Opts {
     /// choice each opened), as it does a card B already played: the cards
     /// only A took into its hand ([`crate::rule_noop_select`]).
     pub b_skip: Vec<CardUid>,
+    /// After the enemy turn, an outcome whose checkpoint 2 fails on an
+    /// enemy's HP alone is proven instead by B's kill at the start of its
+    /// next turn ([`crate::rule_next_lethal`]'s proof, [`next_turn_kill`]).
+    pub next_lethal: Option<NextLethal>,
+}
+
+/// The next-turn kill's search caps ([`Opts::next_lethal`]).
+#[derive(Clone, Debug)]
+pub struct NextLethal {
+    pub nodes: usize,
+    pub soft_ms: f64,
+    pub hard_ms: f64,
 }
 
 impl Default for Opts {
@@ -258,6 +270,7 @@ impl Default for Opts {
             energy_always: false,
             deadline: None,
             b_skip: Vec::new(),
+            next_lethal: None,
         }
     }
 }
@@ -867,7 +880,13 @@ fn compare_world(
         enemy_turn(&mut a2, seed, "A")?;
         enemy_turn(&mut b2, seed, "B")?;
         let mut better = better1.clone();
-        better.extend(checkpoint2(&a2, &b2, relax)?);
+        match (checkpoint2(&a2, &b2, relax), &opts.next_lethal) {
+            (Ok(b), _) => better.extend(b),
+            (Err(Fail::NotDominant(r)), Some(nl)) if is_enemy_hp(&r) => {
+                better.extend(next_turn_kill(&a2, &b2, nl, opts)?);
+            }
+            (Err(e), _) => return Err(e),
+        }
         guard(&a2, &b2)?;
         count(tally, better);
         Ok(pair_key(&a2, &b2, relax))
@@ -1360,6 +1379,320 @@ pub fn persistent_ge(a: &CombatState, b: &CombatState) -> Result<Vec<String>, St
     persistent(a, b, true).map_err(|f| match f {
         Fail::NotDominant(r) | Fail::NotProven(r) => r,
     })
+}
+
+// ─────────────────────────────── next-turn kill ───────────────────────────────
+
+/// A checkpoint-2 reason that is an enemy's HP alone (B left it higher):
+/// what the next-turn kill ([`next_turn_kill`]) can make up for.
+#[must_use]
+pub fn is_enemy_hp(reason: &str) -> bool {
+    reason.starts_with("enemy #") && reason.contains(" HP: B ")
+}
+
+/// Cards whose presence in the hand, once drawn, can stop or weaken a
+/// kill the guaranteed cards make (decompiled v0.114.0): `Cards/Void.cs`
+/// (`AfterCardDrawn`: energy lost), `Cards/Normality.cs` and
+/// `Cards/Enthralled.cs` (`ShouldPlay`: plays refused). A card with an
+/// affliction (`Powers/{Ringing,Smoggy,ChainsOfBinding}Power.cs` refuse
+/// the plays of the afflicted ones) or `Enchantments/Slither.cs` counts as
+/// well.
+pub const HARMFUL_DRAWS: &[sts2_core::cards::CardId] = &[
+    sts2_core::cards::CardId::Void,
+    sts2_core::cards::CardId::Normality,
+    sts2_core::cards::CardId::Enthralled,
+];
+
+/// Player powers whose `AfterCardDrawn` reads the drawn card's identity
+/// (decompiled v0.114.0 `Powers/{Hellraiser,Iteration,Pagestorm}Power.cs`:
+/// Strike tag, Status type, Ethereal): with them, which card a random
+/// draw brings matters beyond what it can play.
+pub const DRAW_READERS: &[PowerKind] = &[
+    PowerKind::Hellraiser,
+    PowerKind::Iteration,
+    PowerKind::Pagestorm,
+];
+
+/// Enemy powers that act at the player's turn start (decompiled v0.114.0
+/// `Powers/RampartPower.cs`, `AfterSideTurnStart` on the player's side:
+/// the turret operators' block; `Powers/HardenedShellPower.cs`, its
+/// per-turn damage tally reset). The proof leaves such a fight alone.
+pub const TURN_START_REACTORS: &[PowerKind] = &[PowerKind::Rampart, PowerKind::HardenedShell];
+
+fn harmful_draw(st: &CombatState, uid: CardUid) -> Option<String> {
+    let c = sts2_core::card_by_uid(&st.cards, uid)?;
+    let bad = HARMFUL_DRAWS.contains(&c.card_id)
+        || c.affliction.is_some()
+        || c.has_enchantment(sts2_core::cards::EnchantmentId::Slither);
+    bad.then(|| c.card_id.to_python_name().to_string())
+}
+
+/// The living enemies as the player's turn start may change them.
+fn enemy_view(st: &CombatState) -> Vec<(NonZeroU32, i32, i32, Vec<String>)> {
+    st.enemy_uids
+        .iter()
+        .filter_map(|u| creature(st, u.0))
+        .filter(|c| c.current_hp > 0)
+        .map(|c| {
+            (
+                c.id,
+                c.current_hp,
+                c.block,
+                replay::power_list(st, &c.powers),
+            )
+        })
+        .collect()
+}
+
+/// The living enemies' HP and block, summed: what a kill must take off.
+fn enemy_total(st: &CombatState) -> i32 {
+    st.enemy_uids
+        .iter()
+        .filter_map(|u| creature(st, u.0))
+        .map(|c| {
+            let (h, b) = hp_block(c);
+            h + b
+        })
+        .sum()
+}
+
+/// The next turn's hand split by what it surely holds: `b` after the enemy
+/// turn, `n` after the next turn's start, `drawn` the cards its start drew.
+/// Sure: the cards kept in hand (Retain), the draw pile when the start drew
+/// all of it, the pinned top cards it drew, the cards the start made.
+/// Unsure: the rest of the hand, and every card a random draw could have
+/// brought instead (the draw pile when it drew part of it, the discard
+/// pile when it reshuffled).
+fn next_hand(b: &CombatState, n: &CombatState, drawn: usize) -> (Vec<CardUid>, Vec<CardUid>) {
+    let p = &b.player;
+    let pile_all = drawn >= p.draw.len();
+    let pinned: Vec<CardUid> = p.pinned_top.iter().take(drawn).copied().collect();
+    let made = |u: CardUid| usize::try_from(u.0.get()).unwrap_or(usize::MAX) > b.cards.len();
+    let (mut sure, mut unsure) = (Vec::new(), Vec::new());
+    for &u in &n.player.hand {
+        if p.hand.contains(&u)
+            || (pile_all && p.draw.contains(&u))
+            || pinned.contains(&u)
+            || made(u)
+        {
+            sure.push(u);
+        } else {
+            unsure.push(u);
+        }
+    }
+    if !pile_all {
+        unsure.extend(p.draw.iter().filter(|u| !pinned.contains(u)));
+    }
+    if drawn > p.draw.len() {
+        unsure.extend(p.discard.iter().copied());
+    }
+    (sure, unsure)
+}
+
+/// The one-play kills of the sure cards at the next turn's energy, then
+/// (none found) an optimistic bound: each sure card's best single-play
+/// damage at any energy, doubled for what one play can add to another
+/// (Vulnerable is 1.5x); a sure card that is not an Attack, or a rock to
+/// throw, lifts the bound. `Err`: the bound falls short.
+fn quick_bounds(n: &CombatState, sure: &[CardUid]) -> Result<Vec<Taken>, String> {
+    use sts2_core::cards::CardType;
+    let need = enemy_total(n);
+    let toad = n.relics.owns(RelicKind::PetrifiedToad);
+    let rock = toad && n.player.potions.contains(&PotionKind::PotionShapedRock);
+    let mut kills = Vec::new();
+    let mut rich = n.clone();
+    rich.player.energy = 99;
+    let mut best: BTreeMap<CardUid, i32> = BTreeMap::new();
+    let mut bounded = !rock;
+    for (st, real) in [(n, true), (&rich, false)] {
+        for a in sts2_core::legal_actions(st) {
+            let sts2_core::Action::PlayCard { hand_index, target } = a else {
+                continue;
+            };
+            let Some(&uid) = st.player.hand.get(usize::from(hand_index)) else {
+                continue;
+            };
+            if !sure.contains(&uid) {
+                continue;
+            }
+            let t = Taken::Play { uid, target };
+            let mut s = st.clone();
+            if replay::exec(&mut s, t).is_err() {
+                continue;
+            }
+            if real {
+                if won(&s) {
+                    kills.push(t);
+                }
+                continue;
+            }
+            let is_attack = sts2_core::card_by_uid(&st.cards, uid)
+                .is_some_and(|c| c.card_type == CardType::Attack);
+            if !is_attack {
+                bounded = false;
+            }
+            let dealt = need - enemy_total(&s);
+            let e = best.entry(uid).or_insert(0);
+            *e = (*e).max(dealt);
+        }
+        if !kills.is_empty() {
+            return Ok(kills);
+        }
+    }
+    let top: i32 = best.values().map(|&d| d.max(0)).sum::<i32>() * 2;
+    if bounded && top < need {
+        return Err(format!(
+            "next turn: the guaranteed cards deal at most {top} < {need}"
+        ));
+    }
+    Ok(Vec::new())
+}
+
+/// B's kill at the start of its next turn, for one outcome after the enemy
+/// turn (`a`, `b`), whose checkpoint 2 failed on an enemy's HP alone
+/// ([`crate::rule_next_lethal`]'s module doc has the argument). What B has
+/// more of, or why it is not proven.
+#[allow(clippy::too_many_lines)]
+fn next_turn_kill(
+    a: &CombatState,
+    b: &CombatState,
+    nl: &NextLethal,
+    opts: &Opts,
+) -> Res<Vec<String>> {
+    let (ha, hb) = (a.player.current_hp, b.player.current_hp);
+    if hb <= ha {
+        return nd(format!(
+            "next turn: player HP after the enemy turn: B {hb} is not above A {ha}"
+        ));
+    }
+    if b.relics.owns(RelicKind::MeatOnTheBone) {
+        return np("next turn: Meat on the Bone heals at a fight's end");
+    }
+    for u in &b.enemy_uids {
+        if let Some(c) = creature(b, u.0).filter(|c| c.current_hp > 0) {
+            if let Some(k) = TURN_START_REACTORS.iter().find(|&&k| has_power(b, c, &[k])) {
+                return np(format!(
+                    "next turn: an enemy reacts at the player's turn start ({k:?})"
+                ));
+            }
+        }
+    }
+    // The next turn's start.
+    let mut n = b.clone();
+    let calls0 = counters(&n);
+    let drawn0 = n.cards_drawn;
+    let enemies0 = enemy_view(&n);
+    match sts2_core::combat_loop::end_turn_phase(
+        &mut n,
+        sts2_core::combat_loop::END_TURN_PHASE_COUNT - 1,
+    ) {
+        StepResult::Advanced => {}
+        StepResult::PendingChoice => return np("next turn: a choice opens at its start"),
+        _ if n.is_over => {}
+        other => return np(format!("next turn: its start stops ({other:?})")),
+    }
+    if n.is_over && !n.player_won {
+        return nd("next turn: B dies at its start");
+    }
+    let shuffle = stream_index("shuffle");
+    let rolled = counters(&n)
+        .iter()
+        .zip(&calls0)
+        .enumerate()
+        .any(|(i, (x, y))| i != shuffle && x != y);
+    if rolled {
+        return np("next turn: its start rolls");
+    }
+    let mut lines: Vec<(Vec<Taken>, CombatState)> = Vec::new();
+    if n.is_over {
+        lines.push((Vec::new(), n.clone()));
+    } else {
+        if enemy_view(&n) != enemies0 {
+            return np("next turn: an enemy changes at the player's turn start");
+        }
+        if n.player.hand.len() >= sts2_core::cards::HAND_LIMIT {
+            return np("next turn: the hand is full");
+        }
+        let drawn = usize::from(n.cards_drawn.saturating_sub(drawn0));
+        let (sure, unsure) = next_hand(b, &n, drawn);
+        if let Some(bad) = unsure.iter().find_map(|&u| harmful_draw(&n, u)) {
+            return np(format!("next turn: a card it may draw is harmful ({bad})"));
+        }
+        if !unsure.is_empty() {
+            if let Some(k) = DRAW_READERS
+                .iter()
+                .find(|&&k| n.player_power_amount(k) != 0)
+            {
+                return np(format!("next turn: {k:?} reads the cards it draws"));
+            }
+        }
+        let quick = quick_bounds(&n, &sure).or_else(np)?;
+        let deterministic = |end: &CombatState| {
+            end.cards_drawn == n.cards_drawn && !touches_rng(&n, end) && won(end)
+        };
+        for t in quick {
+            let mut s = n.clone();
+            if replay::exec(&mut s, t).is_ok() && deterministic(&s) {
+                lines.push((vec![t], s));
+            }
+        }
+        if lines.is_empty() {
+            let cfg = crate::rules::Cfg {
+                lethal_nodes: nl.nodes,
+                lethal_soft_ms: nl.soft_ms,
+                lethal_hard_ms: nl.hard_ms,
+                ..crate::rules::Cfg::default()
+            };
+            let deadline = opts
+                .deadline
+                .unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(3600));
+            let found = crate::rules::search_lethal_among(&n, &sure, &cfg, deadline).found;
+            if found.is_empty() {
+                return np("next turn: the guaranteed cards find no kill");
+            }
+            if found.iter().all(|f| f.potions > 0) {
+                return np("next turn: the kill needs a potion");
+            }
+            for f in found {
+                if f.potions == 0 && deterministic(&f.end) {
+                    lines.push((f.moves, f.end));
+                }
+            }
+            if lines.is_empty() {
+                return np("next turn: every kill draws or rolls");
+            }
+        }
+    }
+    lines.sort_by_key(|(m, e)| (std::cmp::Reverse(e.player.current_hp), m.len()));
+    // What outlives the fight, B's kill against A after its enemy turn.
+    let same = |x: &RunRelic, y: &RunRelic| {
+        x == y
+            || (x.0, x.1, x.2) == (y.0, y.1, y.2)
+                && matches!((x.3, y.3), (Some(ca), Some(cb)) if victory_step(x.0, ca, cb))
+    };
+    let mut why = Fail::NotProven("next turn: no kill kept".into());
+    for (_, end) in &lines {
+        let (rn, re) = (run_relics(&n), run_relics(end));
+        if rn.len() != re.len() || rn.iter().zip(&re).any(|(x, y)| !same(x, y)) {
+            why = Fail::NotProven("next turn: the kill moves a run-long relic counter".into());
+            continue;
+        }
+        // The turn start's own counter steps (A's next turn takes them as
+        // well) are left out: B's relics as its enemy turn left them.
+        let mut cmp = end.clone();
+        cmp.relics.clone_from(&b.relics);
+        match persistent(a, &cmp, false) {
+            Ok(mut better) if better.iter().any(|k| k == "player HP") => {
+                better.push("next-turn kill".into());
+                return Ok(better);
+            }
+            Ok(_) => {
+                why = Fail::NotDominant("next turn: B's HP after the kill is not above A's".into());
+            }
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
 }
 
 /// [`replay::canon`] and the checkpoint-2 normalization (module doc).

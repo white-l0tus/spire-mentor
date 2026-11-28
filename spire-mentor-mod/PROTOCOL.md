@@ -1043,10 +1043,30 @@ no change:
   (`order` then indexes the swapped units), and the `note` ends "card
   swapped (proven no worse)" instead. `STS2_RULES_SWAP=off` turns the swaps
   off.
+- **Next-turn lethal (minimal):** otherwise, when rule 1 found no lethal
+  line, a swap of one of the line's Attacks for a hand card that gains block
+  (same or lower cost, rule 2's swap conditions) whose strict check fails on
+  an enemy's HP alone is checked again with that difference made up by B's
+  kill at the start of its next turn, before the enemies act: B's HP after
+  the enemy turn strictly above A's; the next turn's start (draws, energy,
+  draw-count effects) run on the engine, rolling nothing but a reshuffle and
+  changing no enemy (an enemy power that acts at the player's turn start is
+  not proven); the kill made by the guaranteed cards alone (kept in hand, the
+  whole draw pile when the start draws all of it, pinned top cards, cards the
+  start makes) with no potion but the rock, no draw or roll, and no other
+  card the start could draw harmful (Void, Normality, Enthralled, afflicted
+  or Slither cards); the kill moving no run-long relic counter; then what
+  outlives the fight against A after its enemy turn, HP strictly higher. No
+  draw is enumerated. The plan is then that line, `best` its first move,
+  `advice.dominance = {"rule": "next_turn_lethal", "line", "margin", "order",
+  "swap": {"out", "in"}}`, and the `note` ends "next-turn kill either way:
+  block instead (proven no worse)". `STS2_RULES_NEXT_LETHAL=off` turns it
+  off.
 - `advice.rules = {"lethal": {found, nodes, complete, fired, skip, potions,
   rock, potion_only, margin, search_ms, ms}, "reorder": {units, tail,
   candidates, distinct, screened, checked, dominant, fired, retargets, stop,
-  margin, ms, swap_candidates, swap_screened, swapped}}` records every check; `timing_ms.lethal`, `timing_ms.reorder`
+  margin, ms, swap_candidates, swap_screened, swapped}, "next_lethal":
+  {candidates, distinct, enemy_hp, checked, fired, stop, margin, ms}}` records every check; `timing_ms.lethal`, `timing_ms.reorder`, `timing_ms.next_lethal`
   and `timing_ms.rules` (both rules and draw first) their times. One 300 ms
   budget covers them; a check past it stops with `skip`/`stop` "budget" and the
   model's pick stands. Every `prob` stays the model's.

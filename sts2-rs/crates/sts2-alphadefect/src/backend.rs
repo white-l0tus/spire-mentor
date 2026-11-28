@@ -1589,7 +1589,8 @@ const MAX_CHOICE_PICKS: usize = 12;
 
 /// The rules' knobs in the live advisor: every rule on, the 300 ms budget
 /// (`STS2_RULES_BUDGET_MS` overrides it; `STS2_RULES=off` turns them off,
-/// `STS2_RULES_SWAP=off` rule 2's card swaps).
+/// `STS2_RULES_SWAP=off` rule 2's card swaps, `STS2_RULES_NEXT_LETHAL=off`
+/// the next-turn lethal rule).
 #[must_use]
 pub fn live_rules_cfg() -> crate::rules::Cfg {
     let mut cfg = crate::rules::Cfg::default();
@@ -1602,9 +1603,13 @@ pub fn live_rules_cfg() -> crate::rules::Cfg {
     if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
         cfg.lethal = false;
         cfg.reorder = false;
+        cfg.next_lethal = false;
     }
     if std::env::var("STS2_RULES_SWAP").is_ok_and(|v| v == "off") {
         cfg.swap = false;
+    }
+    if std::env::var("STS2_RULES_NEXT_LETHAL").is_ok_and(|v| v == "off") {
+        cfg.next_lethal = false;
     }
     cfg
 }
@@ -1784,6 +1789,15 @@ fn reorder_record(r: &crate::rules::ReorderRec) -> Value {
     })
 }
 
+/// The next-turn lethal rule's record (`advice.rules.next_lethal`).
+fn next_lethal_record(r: &crate::rule_next_lethal::NextLethalRec) -> Value {
+    json!({
+        "candidates": r.candidates, "distinct": r.distinct, "enemy_hp": r.enemy_hp,
+        "checked": r.checked, "fired": r.fired, "stop": r.stop, "margin": r.margin,
+        "ms": py::round(r.ms, 1),
+    })
+}
+
 /// The request's name of hand card `uid` (the engine's hand mapped to the
 /// request's by `stable_idx`), else its engine id.
 fn hand_card_label(
@@ -1850,18 +1864,18 @@ fn apply_rules(
         timing["reorder"] = json!(py::round(x.ms, 1));
         rules.insert("reorder".into(), reorder_record(x));
     }
+    if let Some(x) = &r.next_lethal {
+        timing["next_lethal"] = json!(py::round(x.ms, 1));
+        rules.insert("next_lethal".into(), next_lethal_record(x));
+    }
     timing["rules"] = json!(py::round(r.ms, 1));
     if let Some((rule, moves)) = r.fired() {
         let lethal = rule == "lethal";
         if let Some((mut steps, cut)) = rule_steps(st, wire, state, moves, !lethal) {
-            if !lethal && !cut && ended {
-                if let Some(r2) = &r.reorder {
-                    if r2.tail == 0 && r.exact {
-                        let mut e = json!({"action": "end_turn"});
-                        e["label"] = json!(sts2_advisor::turn_plan::step_label(state, &e));
-                        steps.push(e);
-                    }
-                }
+            if !lethal && !cut && ended && r.tail == 0 && r.exact {
+                let mut e = json!({"action": "end_turn"});
+                e["label"] = json!(sts2_advisor::turn_plan::step_label(state, &e));
+                steps.push(e);
             }
             if let Some(first) = steps.first() {
                 crown(advice, first);
@@ -1872,6 +1886,20 @@ fn apply_rules(
                     d["potions"] = json!(l.potions);
                     d["rock"] = json!(l.rock);
                     add_note(advice, tr("lethal: ends the fight this turn"));
+                } else if rule == "next_turn_lethal" {
+                    let x = r.next_lethal.as_ref().expect("fired");
+                    d["margin"] = json!(x.margin);
+                    d["order"] = json!(x.order);
+                    if let Some(s) = x.swap {
+                        d["swap"] = json!({
+                            "out": hand_card_label(st, wire, state, s.out),
+                            "in": hand_card_label(st, wire, state, s.inn),
+                        });
+                    }
+                    add_note(
+                        advice,
+                        tr("next-turn kill either way: block instead (proven no worse)"),
+                    );
                 } else {
                     let x = r.reorder.as_ref().expect("fired");
                     d["margin"] = json!(x.margin);

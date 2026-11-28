@@ -27,6 +27,7 @@ pub mod overrides;
 #[cfg(unix)]
 pub mod remote;
 pub mod replay;
+pub mod rule_next_lethal;
 pub mod rule_noop_select;
 pub mod rule_overblock;
 pub mod rule_veto;

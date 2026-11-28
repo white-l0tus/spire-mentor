@@ -123,6 +123,8 @@ pub struct Cfg {
     pub swap: bool,
     /// Swap candidates at most.
     pub max_swap_candidates: usize,
+    /// The next-turn lethal rule ([`crate::rule_next_lethal`]).
+    pub next_lethal: bool,
     /// Compare energy always (the dominance check's option).
     pub energy_always: bool,
 }
@@ -140,6 +142,7 @@ impl Default for Cfg {
             max_candidates: 720,
             swap: true,
             max_swap_candidates: 1440,
+            next_lethal: true,
             energy_always: false,
         }
     }
@@ -167,7 +170,7 @@ fn won(st: &CombatState) -> bool {
 }
 
 /// `moves` on a copy of `start`, stopping once the fight is won.
-fn replayed(start: &CombatState, moves: &[Taken]) -> Option<CombatState> {
+pub(crate) fn replayed(start: &CombatState, moves: &[Taken]) -> Option<CombatState> {
     let mut st = start.clone();
     for &t in moves {
         if won(&st) {
@@ -282,22 +285,39 @@ fn moves_at(st: &CombatState, hand: &[CardUid]) -> Vec<Taken> {
 /// `deadline` too.
 #[must_use]
 pub fn search_lethal(start: &CombatState, cfg: &Cfg, deadline: Instant) -> LethalSearch {
+    search_lethal_among(start, &start.player.hand, cfg, deadline)
+}
+
+/// [`search_lethal`] with the plays restricted to the cards of `hand`
+/// ([`crate::rule_next_lethal`]: the next turn's guaranteed cards).
+#[must_use]
+pub fn search_lethal_among(
+    start: &CombatState,
+    hand: &[CardUid],
+    cfg: &Cfg,
+    deadline: Instant,
+) -> LethalSearch {
     let t0 = Instant::now();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        search_inner(start, cfg, deadline, t0)
+        search_inner(start, hand, cfg, deadline, t0)
     }));
     let mut out = got.unwrap_or_default();
     out.ms = ms_since(t0);
     out
 }
 
-fn search_inner(start: &CombatState, cfg: &Cfg, deadline: Instant, t0: Instant) -> LethalSearch {
+fn search_inner(
+    start: &CombatState,
+    hand: &[CardUid],
+    cfg: &Cfg,
+    deadline: Instant,
+    t0: Instant,
+) -> LethalSearch {
     let mut out = LethalSearch::default();
     if start.is_over || start.pending_choice.is_some() {
         return out;
     }
     let toad = start.relics.owns(RelicKind::PetrifiedToad);
-    let hand: Vec<CardUid> = start.player.hand.to_vec();
     let soft = after(t0, cfg.lethal_soft_ms).min(deadline);
     let hard = after(t0, cfg.lethal_hard_ms).min(deadline);
     let mut seen = std::collections::HashSet::new();
@@ -312,7 +332,7 @@ fn search_inner(start: &CombatState, cfg: &Cfg, deadline: Instant, t0: Instant) 
             stopped = true;
             break;
         }
-        let moves = moves_at(&st, &hand);
+        let moves = moves_at(&st, hand);
         let mut children = Vec::new();
         for &t in &moves {
             out.nodes += 1;
@@ -567,14 +587,14 @@ pub struct Swap {
 
 /// A candidate: the units in this order, the targeted units' targets.
 #[derive(Clone, Debug)]
-struct Cand {
-    order: Vec<usize>,
-    targets: Vec<Option<u8>>,
-    dist: usize,
+pub(crate) struct Cand {
+    pub(crate) order: Vec<usize>,
+    pub(crate) targets: Vec<Option<u8>>,
+    pub(crate) dist: usize,
     /// Targets changed from the units' own.
-    retargets: usize,
+    pub(crate) retargets: usize,
     /// The swap its units carry (`None`: the model's units).
-    swap: Option<Swap>,
+    pub(crate) swap: Option<Swap>,
 }
 
 fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -626,7 +646,7 @@ fn with_target(u: &Unit, t: Option<u8>) -> Vec<Taken> {
     a
 }
 
-fn moves_of(units: &[Unit], c: &Cand) -> Vec<Taken> {
+pub(crate) fn moves_of(units: &[Unit], c: &Cand) -> Vec<Taken> {
     c.order
         .iter()
         .flat_map(|&i| with_target(&units[i], c.targets[i]))
@@ -636,7 +656,7 @@ fn moves_of(units: &[Unit], c: &Cand) -> Vec<Taken> {
 /// The candidates around the model's line (module doc), closest first;
 /// `base`: the distance the units already carry (1 for a swap). The
 /// model's own order and targets are left out when `base` is 0.
-fn candidates(
+pub(crate) fn candidates(
     start: &CombatState,
     units: &[Unit],
     cap: usize,
@@ -736,7 +756,7 @@ fn swappable_in(st: &CombatState, uid: CardUid) -> bool {
 /// The swapped unit lists of `all` (module doc, card swaps): for each play
 /// of the line, each identity of a hand card no unit plays that may come
 /// in for it.
-fn swaps(start: &CombatState, all: &[Unit]) -> Vec<(Swap, Vec<Unit>)> {
+pub(crate) fn swaps(start: &CombatState, all: &[Unit]) -> Vec<(Swap, Vec<Unit>)> {
     let played: Vec<CardUid> = all
         .iter()
         .flat_map(|u| u.actions.iter())
@@ -819,7 +839,7 @@ fn swaps(start: &CombatState, all: &[Unit]) -> Vec<(Swap, Vec<Unit>)> {
     out
 }
 
-fn key_of(st: &CombatState) -> u64 {
+pub(crate) fn key_of(st: &CombatState) -> u64 {
     let relax = !sts2_mcts::dominance::order_is_observable(st);
     use std::hash::{Hash, Hasher};
     let c = replay::canon(st, relax);
@@ -1040,9 +1060,14 @@ pub struct RulesOut {
     pub lethal: Option<LethalRec>,
     pub draw_first: Option<crate::draw_first::Verdict>,
     pub reorder: Option<ReorderRec>,
+    /// The next-turn lethal rule's record ([`crate::rule_next_lethal`]).
+    pub next_lethal: Option<crate::rule_next_lethal::NextLethalRec>,
     /// The units rule 2 permuted (the line's in draw-first order, then the
     /// tail's), for the plan.
     pub reorder_units: Vec<Unit>,
+    /// The model's moves past its plan that rule 2 took (`reorder_units`'
+    /// last ones).
+    pub tail: usize,
     /// The plan's line is the whole turn (it ended the turn) and draws and
     /// rolls nothing.
     pub exact: bool,
@@ -1059,13 +1084,18 @@ impl RulesOut {
         if let Some(r) = self.reorder.as_ref().filter(|r| r.fired) {
             return r.line.as_deref().map(|m| ("reorder", m));
         }
+        if let Some(r) = self.next_lethal.as_ref().filter(|r| r.fired) {
+            return r.line.as_deref().map(|m| ("next_turn_lethal", m));
+        }
         None
     }
 }
 
 /// The rules in order on the model's plan line `line` from `ctx.start`
 /// (`ended_turn`: the plan reached its end of turn): rule 1; unless it
-/// fires, draw-first, then rule 2 on draw-first's order.
+/// fires, draw-first, then rule 2 on draw-first's order; unless it fires
+/// and when rule 1 found no lethal line, the next-turn lethal rule on the
+/// same units.
 #[must_use]
 pub fn run(ctx: &Ctx<'_>, line: &Line, ended_turn: bool, cfg: &Cfg) -> RulesOut {
     let t0 = Instant::now();
@@ -1096,7 +1126,8 @@ pub fn run(ctx: &Ctx<'_>, line: &Line, ended_turn: bool, cfg: &Cfg) -> RulesOut 
             out.draw_first = Some(v);
         }
     }
-    if cfg.reorder && !units.is_empty() && start.pending_choice.is_none() {
+    let rule2 = cfg.reorder || cfg.next_lethal;
+    if rule2 && !units.is_empty() && start.pending_choice.is_none() {
         // The plan stopped at a draw card before the turn's end: the
         // model's next moves in the rebuild's world, of cards in hand now,
         // drawing and rolling nothing.
@@ -1138,7 +1169,6 @@ pub fn run(ctx: &Ctx<'_>, line: &Line, ended_turn: bool, cfg: &Cfg) -> RulesOut 
                 }
             }
         }
-        let rec = reorder(ctx, &units, &tail, out.exact, cfg, deadline);
         let mut all = units.clone();
         all.extend(tail.iter().map(|&t| Unit {
             actions: vec![t],
@@ -1146,7 +1176,17 @@ pub fn run(ctx: &Ctx<'_>, line: &Line, ended_turn: bool, cfg: &Cfg) -> RulesOut 
             drew: 0,
         }));
         out.reorder_units = all;
-        out.reorder = Some(rec);
+        out.tail = tail.len();
+        if cfg.reorder {
+            out.reorder = Some(reorder(ctx, &units, &tail, out.exact, cfg, deadline));
+        }
+        let reordered = out.reorder.as_ref().is_some_and(|r| r.fired);
+        let no_lethal = out.lethal.as_ref().is_none_or(|l| l.found == 0);
+        if cfg.next_lethal && !reordered && no_lethal {
+            out.next_lethal = Some(crate::rule_next_lethal::next_lethal(
+                ctx, &units, &tail, out.exact, cfg, deadline,
+            ));
+        }
     }
     out.ms = ms_since(t0);
     out
