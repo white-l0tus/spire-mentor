@@ -49,7 +49,17 @@ internal static class ModelValueText
     private static double? Num(JsonElement o, string name) =>
         o.TryGetProperty(name, out JsonElement v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
 
-    /// <summary>"alphadefect-fool-v32260" -> "AlphaDefect v32260".</summary>
+    /// <summary>
+    /// An AlphaDefect model file as a test install ships it beside the
+    /// advisor (`data/alphadefect/fool_&lt;version&gt;.onnx`, any version, so a
+    /// model swap needs no mod rebuild).
+    /// </summary>
+    public static bool IsModelFile(string fileName) =>
+        fileName.StartsWith("fool_", System.StringComparison.OrdinalIgnoreCase) &&
+        fileName.EndsWith(".onnx", System.StringComparison.OrdinalIgnoreCase) &&
+        fileName.Length > "fool_.onnx".Length;
+
+    /// <summary>"alphadefect-fool-v36500" -> "AlphaDefect v36500".</summary>
     public static string ModelName(string model)
     {
         string[] parts = model.Split('-');

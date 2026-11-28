@@ -958,17 +958,21 @@ older version's switch saved in BaseLib's settings file is read by nothing.
 
 An advisor built with the AlphaDefect brain (`sts2-rs/crates/sts2-alphadefect`,
 its `SimAdvisor` binary) plays the Fool on game `v0.114.0` with AlphaDefect's
-Fool model (`fool_v32260.onnx`, looked up at
-`data/alphadefect/fool_v32260.onnx` under the data root, or
-`--alphadefect-model PATH`). It answers as an Instinct brain, so the mod needs
+Fool model (`fool_<version>.onnx`, currently `fool_v36500.onnx`, looked up at
+`data/alphadefect/fool_<version>.onnx` under the data root, or
+`--alphadefect-model PATH`; the version is `backend::MODEL_VERSION`). It answers as an Instinct brain, so the mod needs
 no change:
 
 - **Advisor -> mod:** `capabilities.instinct` gains
   `{"character": "Fool", "game_version": "v0.114.0"}` once the model loads; the
   mod then asks for `"instinct"` on that run.
 - The answer keeps `advice.brain: "instinct"` (the HUD's tag and the stale
-  check key on it) and adds **`advice.model`** = `"alphadefect-fool-v32260"`.
-  `advice.note` starts with `AlphaDefect v32260 (no search)`.
+  check key on it) and adds **`advice.model`** = `"alphadefect-fool-<version>"` (e.g.
+  `"alphadefect-fool-v36500"`). `advice.note` starts with
+  `AlphaDefect <version> (no search)`. The mod reads the model's name only from
+  `advice.model`, so a model swap needs no mod rebuild; a test install (any
+  `data/alphadefect/fool_*.onnx` beside the mod's advisor) records requests
+  by default.
 - `options[].prob` / `visit_share` are the model's policy (softmax over the
   candidates AlphaDefect's own host lists at the rebuilt position, mapped onto
   the screen's buttons as Instinct's are; candidates that land on the same
@@ -1087,7 +1091,7 @@ New fields (all optional; absent from every other brain):
 
 | Field | Type | Meaning |
 |---|---|---|
-| `advice.model` | string | The model that answered (`alphadefect-fool-v32260`). |
+| `advice.model` | string | The model that answered (`alphadefect-fool-v36500`). |
 | `advice.estimate.ev` | number | The model's value head at this position: the **expected remaining run return** in reward units (+0.02 per floor, act-1 boss +0.1, act-2 boss +0.5, first act-3 boss +1.5, second act-3 boss +2.0, victory +2.0; a full win from floor 0 is worth about 7). Outside a fight it is the macro value head; in a fight, the same head read on the fight's position. |
 | `advice.estimate.p_fight` | number\|null | In a fight: P(win this fight), the sigmoid of the combat head's first output. `null` outside a fight. |
 | `advice.estimate.hp_loss_frac` / `hp_loss_mean` | number | In a fight: the combat head's expected further HP loss this fight, as a fraction of max HP and in HP (`frac * max_hp`, one decimal). Not quantiles: `hp_loss` stays `null`. |
@@ -1144,7 +1148,7 @@ back to the engine's value.
 | `rewards` | Only on a `card_reward` opened off the loot screen (`NRewardsScreen` in the overlay stack; never on a `surface: "choose_a_card"` screen). The rest of the reward set, as `RunSession.cs` `CardRewardDecision` shows it beside the open card reward (`RewardsFlow.Unclaimed`): `pending` lists every reward of the set that is not taken (`Reward.SuccessfullySelected`), not the open card reward (the first untaken `CardReward` whose cards are `cards`) and not a card reward opened and skipped before (the screen's `_skippedRewardButtons`), each `{slot, kind, ...}` with `slot` its position in `RewardsSet.Rewards` and `kind` one of `card` (`cards`: Card[]), `potion` (`id`), `relic` (`id`, `is_wax`), `special_card` (`card`: Card) or `gold` (`amount`). `card_slots` is the position of every `CardReward` of the set, taken, skipped and open ones included (a card reward's group, `RunInfo.RewardZone`, counts them all). Absent when the open card reward is not found in the set. |
 
 **HUD.** When `advice.model` is set the advice panel's source tag names it
-("Instinct · AlphaDefect v32260"), and in place of Instinct's run/fight
+("Instinct · AlphaDefect v36500", from `advice.model`), and in place of Instinct's run/fight
 estimate (which needs `p_run`) it shows "Expected value +2.31 · Fight 98%",
 the fight's expected HP cost, and the caption "expected run return from here ·
 a full win from the start ≈ +7" (`ModelValueText.cs`). Ranked rows get a

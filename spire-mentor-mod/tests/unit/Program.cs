@@ -640,6 +640,11 @@ Check("a long band is counted, not listed",
                      "\"p_fight\":0.981,\"hp_loss_mean\":4.4}}");
     Check("model value: absent without a model", (Mv("{\"estimate\":{\"ev\":1}}") == null).ToString(), "True");
     Check("model value: name", ModelValueText.ModelName(mvFight!.Model), "AlphaDefect v32260");
+    Check("model value: any version's name", ModelValueText.ModelName("alphadefect-fool-v36500"), "AlphaDefect v36500");
+    Check("model file: v32260", ModelValueText.IsModelFile("fool_v32260.onnx").ToString(), "True");
+    Check("model file: v36500", ModelValueText.IsModelFile("fool_v36500.onnx").ToString(), "True");
+    Check("model file: not another onnx", ModelValueText.IsModelFile("instinct.onnx").ToString(), "False");
+    Check("model file: not a bare prefix", ModelValueText.IsModelFile("fool_.onnx").ToString(), "False");
     Check("model value: ev line", ModelValueText.EvLine(mvFight), "Expected value +2.31");
     Check("model value: hp line", ModelValueText.HpLine(mvFight), "This fight: −4 HP expected");
     Check("model value: caption", ModelValueText.Caption,

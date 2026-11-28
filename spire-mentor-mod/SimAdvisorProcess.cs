@@ -37,6 +37,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -123,8 +124,7 @@ internal static class SimAdvisorProcess
                 advisorArgs += $" --bug-report-site {bugSite}";
             }
             string? here = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            bool testInstall = here != null &&
-                File.Exists(Path.Combine(here, "SimAdvisor", "data", "alphadefect", "fool_v32260.onnx"));
+            bool testInstall = here != null && HasAlphaDefectModel(Path.Combine(here, "SimAdvisor", "data", "alphadefect"));
             if (SimConfig.Instance.RecordRequests ?? testInstall)
             {
                 // Every raw message, for an exact replay of a live decision.
@@ -298,6 +298,20 @@ internal static class SimAdvisorProcess
 
     /// <summary>Whether an advisor can start on this machine without the
     /// player doing anything (<see cref="AdvisorChild.CanStartAtLaunch"/>).</summary>
+    /// <summary>The advisor beside the mod carries an AlphaDefect model (a test install).</summary>
+    private static bool HasAlphaDefectModel(string dir)
+    {
+        try
+        {
+            return Directory.Exists(dir) &&
+                Directory.EnumerateFiles(dir, "*.onnx").Any(f => ModelValueText.IsModelFile(Path.GetFileName(f)));
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     internal static bool CanStartAtLaunch()
     {
         if (OperatingSystem.IsWindows())
