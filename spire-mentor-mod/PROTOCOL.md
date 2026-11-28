@@ -999,6 +999,11 @@ no change:
 - A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
   multi-relic chest, co-op) is answered by the search with
   `advice.instinct_unavailable` set, as an Instinct fallback is.
+- **A Fool card made mid-fight:** a card in a fight pile with no deck card
+  behind it (`CardModel.DeckVersion` null) sends
+  `combat_vars.generated_in_combat` (`1`, or `2` for a clone), the engine's
+  own var (AlphaDefect's observation marks it `CARDMOD:COPY` when the deck
+  holds the same card). Other characters' cards do not send it.
 - **This turn's plays on the rebuilt fight:** the block's melodies
   (`combat_stats["4"]` 7-9, 11) and finished plays (`combat_stats["0"]` 1), and
   the board's `player.cards_played_this_turn` (started plays), are put on the
