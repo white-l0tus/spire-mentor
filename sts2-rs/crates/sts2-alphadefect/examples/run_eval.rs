@@ -1,0 +1,734 @@
+//! Whole-run evaluation: Fool A10 (v0.114.0) runs on the Rust engine, with
+//! the AlphaDefect model (v32260) answering every decision greedily, or
+//! Spire Mentor's combat search answering the fights of some rooms.
+//!
+//! The run is the AlphaDefect host's ([`Host`], as in lockstep and the
+//! fidelity check: the C# reference host's candidate lists, `stall_turns`
+//! 20, `loop_cut`, route summaries). At every decision the model reads the
+//! host's frame; `--mode greedy` plays its argmax (the in-game behaviour of
+//! the AlphaDefect brain).
+//!
+//! `--mode mcts --rooms boss,elite|all`: a fight turn (play a card, drink a
+//! potion, end the turn; no in-fight card selection open) in those rooms is
+//! answered as the live advisor answers it for a character it does not hand
+//! to the AlphaDefect brain. The fight goes through the engine wire
+//! (`state_to_dict`, then the advisor's `combat_mirror::build_state`, the
+//! fidelity check's `--fight wire`), so the search sees the rebuilt board,
+//! and its `BeliefDraw` root hides the draw order; the config is the
+//! advisor's (`serve::Advisor::new`: 4000 sims, 16000 at a boss, 4 root-
+//! parallel trees, `beliefdraw`, `c_puct` by the per-tree budget, draw
+//! widening 2.0, seed 0, `fight_search_cfg`'s last-boss carry,
+//! `decision_cfg`), and the pick is the search's crowned row
+//! (`tags_from_result`'s first). The pick maps back to the host's
+//! candidate by what it does (hand index and target, potion slot and
+//! target, end turn). Everything else stays the model's argmax.
+//!
+//! One run at a time per process (the encoder's per-run state is process-
+//! wide): shard seeds over processes with `--shard K/N`.
+//!
+//! ```text
+//! cargo +1.99.1 run --release --example run_eval -- --seeds RV1.json \
+//!     --start 0 --count 100 --mode greedy --out greedy.jsonl
+//! cargo +1.99.1 run --release --example run_eval -- --seeds RV1.json \
+//!     --start 0 --count 4 --mode mcts --rooms boss,elite --out mcts.jsonl
+//! ```
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use fool_alphadefect_adapter::decision::Choice;
+use fool_alphadefect_adapter::run::RunChoice;
+use fool_alphadefect_adapter::{Host, RunConfig};
+use serde_json::{json, Value};
+use sts2_advisor::instinct::combat_form;
+use sts2_advisor::search::RecommendConfig;
+use sts2_alphadefect::model::Model;
+use sts2_core::run_manager::{Phase, RunAction, RunManager};
+use sts2_core::GameVersion;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Greedy,
+    Mcts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rooms {
+    BossElite,
+    All,
+}
+
+struct Args {
+    seeds: PathBuf,
+    start: usize,
+    count: usize,
+    shard: (usize, usize),
+    mode: Mode,
+    rooms: Rooms,
+    model: PathBuf,
+    out: Option<PathBuf>,
+    sims: u32,
+    boss_sims: u32,
+    trees: u32,
+    rayon: usize,
+    max_steps: usize,
+    max_run_secs: f64,
+    verbose: bool,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
+         [--rooms boss,elite|all] [--model ONNX] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [-v]"
+    );
+    std::process::exit(2)
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        seeds: PathBuf::new(),
+        start: 0,
+        count: 1,
+        shard: (0, 1),
+        mode: Mode::Greedy,
+        rooms: Rooms::BossElite,
+        model: PathBuf::from("fool_v32260.onnx"),
+        out: None,
+        // The live advisor's budgets (`serve::Settings`, SimAdvisor's flags).
+        sims: 4000,
+        boss_sims: 16000,
+        trees: 4,
+        rayon: 1,
+        max_steps: 6000,
+        max_run_secs: 7200.0,
+        verbose: false,
+    };
+    let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < v.len() {
+        let next = || v.get(i + 1).cloned().unwrap_or_else(|| usage());
+        match v[i].as_str() {
+            "--seeds" => a.seeds = PathBuf::from(next()),
+            "--start" => a.start = next().parse().unwrap_or_else(|_| usage()),
+            "--count" => a.count = next().parse().unwrap_or_else(|_| usage()),
+            "--shard" => {
+                let s = next();
+                let (k, n) = s.split_once('/').unwrap_or_else(|| usage());
+                a.shard = (
+                    k.parse().unwrap_or_else(|_| usage()),
+                    n.parse().unwrap_or_else(|_| usage()),
+                );
+                if a.shard.1 == 0 || a.shard.0 >= a.shard.1 {
+                    usage();
+                }
+            }
+            "--mode" => {
+                a.mode = match next().as_str() {
+                    "greedy" => Mode::Greedy,
+                    "mcts" => Mode::Mcts,
+                    "mcts-prior" => {
+                        eprintln!(
+                            "--mode mcts-prior is not built: the v32260 prior needs the host's \
+                             frame at every tree node (see README)"
+                        );
+                        std::process::exit(2)
+                    }
+                    _ => usage(),
+                }
+            }
+            "--rooms" => {
+                a.rooms = match next().as_str() {
+                    "boss,elite" | "elite,boss" => Rooms::BossElite,
+                    "all" => Rooms::All,
+                    _ => usage(),
+                }
+            }
+            "--model" => a.model = PathBuf::from(next()),
+            "--out" => a.out = Some(PathBuf::from(next())),
+            "--sims" => a.sims = next().parse().unwrap_or_else(|_| usage()),
+            "--boss-sims" => a.boss_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--trees" => a.trees = next().parse().unwrap_or_else(|_| usage()),
+            "--rayon" => a.rayon = next().parse().unwrap_or_else(|_| usage()),
+            "--max-steps" => a.max_steps = next().parse().unwrap_or_else(|_| usage()),
+            "--max-run-secs" => a.max_run_secs = next().parse().unwrap_or_else(|_| usage()),
+            "-v" | "--verbose" => {
+                a.verbose = true;
+                i += 1;
+                continue;
+            }
+            _ => usage(),
+        }
+        i += 2;
+    }
+    if a.seeds.as_os_str().is_empty() {
+        usage();
+    }
+    a
+}
+
+/// A combat action as `(kind, index, target)`: the host's candidates and
+/// the search's rows in one form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Move {
+    Play(i64, Option<i64>),
+    Potion(i64, Option<i64>),
+    EndTurn,
+    Other(String),
+}
+
+fn move_of(v: &Value) -> Move {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64);
+    match v.get("action").and_then(Value::as_str) {
+        Some("play") => Move::Play(int("card_index").unwrap_or(-1), int("target_index")),
+        Some("potion" | "drink_potion") => Move::Potion(
+            int("slot").or_else(|| int("potion_slot")).unwrap_or(-1),
+            int("target_index"),
+        ),
+        Some("end_turn") => Move::EndTurn,
+        _ => Move::Other(v.to_string()),
+    }
+}
+
+fn host_move(a: &RunAction) -> Move {
+    move_of(&combat_form(&sts2_wire::emit::run_action_to_value(a)))
+}
+
+/// The search's pick: the row it crowned (`tags_from_result` puts it first;
+/// the advisor's veto only drops cards the game calls unplayable, which the
+/// engine's legal actions already leave out).
+fn crowned(result: &Value) -> Option<Value> {
+    let rows = result.get("actions")?.as_array()?;
+    let truthy = |r: &Value, k: &str| r.get(k).and_then(Value::as_bool).unwrap_or(false);
+    if let Some(r) = rows.iter().find(|r| truthy(r, "is_best")) {
+        return r.get("action").cloned();
+    }
+    // `crown_engine_heir`: the engine's next preference, else the top row.
+    rows.iter()
+        .filter_map(|r| r.get("pick_rank").and_then(Value::as_i64).map(|k| (k, r)))
+        .min_by_key(|(k, _)| *k)
+        .map(|(_, r)| r)
+        .or_else(|| rows.first())
+        .and_then(|r| r.get("action").cloned())
+}
+
+/// A card's identity in hand (for a host list that names one of equal cards).
+fn hand_card(c: &sts2_core::CombatState, i: i64) -> Option<String> {
+    let uid = *c.player.hand.get(usize::try_from(i).ok()?)?;
+    let card = sts2_core::card_by_uid(&c.cards, uid)?;
+    Some(format!(
+        "{:?}/{}/{}/{:?}",
+        card.card_id, card.upgraded, card.extra_upgrades, card.enchantments
+    ))
+}
+
+#[derive(Default)]
+struct Fight {
+    room: String,
+    act: i64,
+    floor: i64,
+    enc: Option<String>,
+    hp0: i64,
+    hp1: Option<i64>,
+    decisions: usize,
+    searches: usize,
+    changed: usize,
+    search_ms: f64,
+}
+
+impl Fight {
+    fn to_value(&self) -> Value {
+        json!({"room": self.room, "act": self.act, "floor": self.floor, "enc": self.enc,
+               "hp0": self.hp0, "hp1": self.hp1,
+               "hp_lost": self.hp1.map(|h| self.hp0 - h),
+               "decisions": self.decisions, "searches": self.searches, "changed": self.changed,
+               "search_ms": (self.search_ms * 10.0).round() / 10.0})
+    }
+}
+
+/// One fight turn answered by the advisor's search: the host candidate it
+/// maps to, or why there is none.
+#[allow(clippy::too_many_arguments)]
+fn search_pick(
+    rm: &RunManager,
+    host: &Host,
+    args: &Args,
+    room: &str,
+    errors: &mut BTreeMap<String, usize>,
+) -> Option<usize> {
+    let c = rm.combat.as_ref()?;
+    let rs = &rm.run_state;
+    // What the mod's board carries that the config reads
+    // (`fight_search_cfg`, `decision_cfg`).
+    let state = json!({
+        "room_type": room,
+        "act": rs.act_index,
+        "run_state": {
+            "character": "FOOL",
+            "ascension": rs.ascension_level,
+            "is_last_act": rs.is_last_act(),
+            "awaiting_second_boss": rs.awaiting_second_boss(),
+        },
+    });
+    let sims = if room == "Boss" {
+        args.boss_sims
+    } else {
+        args.sims
+    };
+    // `serve::Advisor::new`'s config.
+    let base = RecommendConfig {
+        sims,
+        threads: args.trees,
+        hidden_info: sts2_advisor::serve::HONEST_HIDDEN_INFO.into(),
+        c_puct: Some(sts2_advisor::serve::HONEST_C_PUCT),
+        draw_widening_c: Some(sts2_advisor::serve::HONEST_DRAW_WIDENING_C),
+        ..RecommendConfig::default()
+    };
+    let fight_cfg = sts2_advisor::serve::fight_search_cfg(&base, &state);
+    let cfg = sts2_advisor::advise_combat::decision_cfg(&state, &fight_cfg, sims);
+    let mut note = |e: String| {
+        let e: String = e.chars().take(100).collect();
+        *errors.entry(e).or_default() += 1;
+    };
+    let wire = match sts2_wire::emit::combat_state_to_value(c) {
+        Ok(w) => w,
+        Err(e) => {
+            note(format!("wire: {e}"));
+            return None;
+        }
+    };
+    let fight = match sts2_advisor::combat_mirror::build_state(&wire) {
+        Ok(f) => f,
+        Err(e) => {
+            note(format!("rebuild: {e}"));
+            return None;
+        }
+    };
+    // The rebuild's board against the fight's (counted, not acted on): the
+    // moves on offer, the hand, the enemies in order (their ids are renumbered).
+    {
+        let la: Vec<String> = sts2_core::legal_actions(c)
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect();
+        let lb: Vec<String> = sts2_core::legal_actions(&fight.state)
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect();
+        let hand = |s: &sts2_core::CombatState| -> Vec<Option<String>> {
+            (0..s.player.hand.len())
+                .map(|i| hand_card(s, i as i64))
+                .collect()
+        };
+        let foes = |s: &sts2_core::CombatState| -> Vec<(String, i32, i32)> {
+            s.enemy_uids
+                .iter()
+                .filter_map(|u| s.creatures.iter().find(|c| c.id == u.0))
+                .map(|c| (c.monster_id.0.to_string(), c.current_hp, c.block))
+                .collect()
+        };
+        if la != lb {
+            *errors
+                .entry("rebuild differs: legal actions".into())
+                .or_default() += 1;
+            if std::env::var_os("RUN_EVAL_DEBUG").is_some() {
+                eprintln!("LEGAL true {la:?}\n      rebuilt {lb:?}");
+            }
+        }
+        if hand(c) != hand(&fight.state) {
+            *errors.entry("rebuild differs: hand".into()).or_default() += 1;
+        }
+        if foes(c) != foes(&fight.state) {
+            *errors.entry("rebuild differs: enemies".into()).or_default() += 1;
+            if std::env::var_os("RUN_EVAL_DEBUG").is_some() {
+                eprintln!("FOES true {:?} rebuilt {:?}", foes(c), foes(&fight.state));
+            }
+        }
+    }
+    let mut note = |e: String| {
+        let e: String = e.chars().take(100).collect();
+        *errors.entry(e).or_default() += 1;
+    };
+    let result = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // Diagnostic: search the engine's own fight instead of the rebuild.
+        if std::env::var_os("RUN_EVAL_TRUE_STATE").is_some() {
+            sts2_advisor::search::recommend(c, fight.intent_damage_known, &cfg)
+        } else {
+            sts2_advisor::search::recommend(&fight.state, fight.intent_damage_known, &cfg)
+        }
+    })) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            note(format!("search: {e}"));
+            return None;
+        }
+        Err(_) => {
+            note("search panicked".into());
+            return None;
+        }
+    };
+    let Some(best) = crowned(&result) else {
+        note("search: no rows".into());
+        return None;
+    };
+    let want = move_of(&best);
+    let moves: Vec<Move> = host.actions().iter().map(host_move).collect();
+    if std::env::var_os("RUN_EVAL_DEBUG").is_some() {
+        let rows: Vec<String> = result["actions"]
+            .as_array()
+            .map(|r| {
+                r.iter()
+                    .map(|x| {
+                        format!(
+                            "{} v{} p{} best{}",
+                            x["action"], x["visits"], x["p_win"], x["is_best"]
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        eprintln!(
+            "SEARCH turn {} hp {} want {want:?} host {moves:?}\n  rows {}\n  keys {:?}",
+            0,
+            c.player.current_hp,
+            rows.join(" | "),
+            result
+                .as_object()
+                .map(|o| o.keys().cloned().collect::<Vec<_>>())
+        );
+    }
+    if let Some(i) = moves.iter().position(|m| *m == want) {
+        return Some(i);
+    }
+    // The host names one of equal cards: the same card, the same target.
+    if let Move::Play(ci, t) = &want {
+        let card = hand_card(&fight.state, *ci);
+        if card.is_some() {
+            if let Some(i) = moves.iter().position(|m| match m {
+                Move::Play(hi, ht) => ht == t && hand_card(c, *hi) == card,
+                _ => false,
+            }) {
+                return Some(i);
+            }
+        }
+    }
+    note(format!("unmapped pick {want:?}"));
+    if args.verbose {
+        eprintln!("unmapped {want:?} among {moves:?}");
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
+    let t0 = Instant::now();
+    let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fights: Vec<Fight> = Vec::new();
+    let (mut host, mut rm) = match Host::new_run(&RunConfig {
+        seed: seed.to_string(),
+        ascension: 10,
+        stall_turns: 20,
+        loop_cut: true,
+        route_summary: true,
+    }) {
+        Ok(x) => x,
+        Err(e) => return json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1, "err": e}),
+    };
+    let mut stepped = false;
+    let mut steps = 0usize;
+    let mut in_fight = false;
+    let mut search_ms = 0.0;
+    let mut searched: Vec<f64> = Vec::new();
+    let mut header = [0i32; 64];
+    let mut err: Option<String> = None;
+    loop {
+        let f = match host.observe(&mut rm, stepped) {
+            Ok(f) => f,
+            Err(e) => {
+                err = Some(format!("observe failed: {e}"));
+                break;
+            }
+        };
+        let n = f.frame.header.len().min(header.len());
+        header[..n].copy_from_slice(&f.frame.header[..n]);
+        // The host walks the ending screens after the last boss (C# does):
+        // the run is over at its game-over frame.
+        if f.choices.is_empty() || header[4] != 0 {
+            break;
+        }
+        let combat = f.kind == "Combat" && rm.combat.is_some();
+        // A fight lasts while the engine is in one (its in-fight screens too).
+        let fighting =
+            rm.phase() == Phase::Combat && rm.combat.as_ref().is_some_and(|c| !c.is_over);
+        let rs = &rm.run_state;
+        if fighting && !in_fight {
+            let c = rm.combat.as_ref().expect("fight");
+            fights.push(Fight {
+                room: if c.is_boss {
+                    "Boss"
+                } else if c.is_elite {
+                    "Elite"
+                } else {
+                    "Monster"
+                }
+                .into(),
+                act: i64::from(header[6]),
+                floor: i64::from(header[7]),
+                enc: sts2_wire::emit::run_manager::combat_encounter_id(&rm).map(str::to_string),
+                hp0: i64::from(rs.current_hp),
+                ..Fight::default()
+            });
+        } else if !fighting && in_fight {
+            if let Some(fl) = fights.last_mut() {
+                fl.hp1 = Some(i64::from(rs.current_hp));
+            }
+        }
+        in_fight = fighting;
+        let nc = f.choices.len();
+        let greedy = if nc > 1 {
+            match model.eval(&f.frame) {
+                Ok(o) => o.argmax(),
+                Err(e) => {
+                    err = Some(format!("model: {e}"));
+                    break;
+                }
+            }
+        } else {
+            0
+        };
+        let mut act = greedy;
+        if combat {
+            if let Some(fl) = fights.last_mut() {
+                fl.decisions += 1;
+            }
+        }
+        let fight_turn = combat
+            && rm
+                .combat
+                .as_ref()
+                .is_some_and(|c| c.pending_choice.is_none())
+            && f.choices
+                .iter()
+                .all(|c| matches!(c, RunChoice::Combat(Choice::Core(_))));
+        let room = fights.last().map(|x| x.room.clone()).unwrap_or_default();
+        let wanted = match args.rooms {
+            Rooms::All => true,
+            Rooms::BossElite => room == "Boss" || room == "Elite",
+        };
+        if args.mode == Mode::Mcts && fight_turn && wanted && nc > 1 {
+            let ts = Instant::now();
+            let pick = search_pick(&rm, &host, args, &room, &mut errors);
+            let ms = ts.elapsed().as_secs_f64() * 1000.0;
+            search_ms += ms;
+            searched.push(ms);
+            if let Some(fl) = fights.last_mut() {
+                fl.searches += 1;
+                fl.search_ms += ms;
+                if let Some(p) = pick {
+                    if p != greedy {
+                        fl.changed += 1;
+                    }
+                }
+            }
+            if let Some(p) = pick {
+                act = p;
+            }
+        }
+        if let Err(e) = host.step(&mut rm, act) {
+            err = Some(format!("step failed: {e}"));
+            break;
+        }
+        stepped = true;
+        steps += 1;
+        if steps >= args.max_steps {
+            err = Some("step cap".into());
+            break;
+        }
+        if t0.elapsed().as_secs_f64() > args.max_run_secs {
+            err = Some("time cap".into());
+            break;
+        }
+    }
+    let rs = &rm.run_state;
+    if std::env::var_os("RUN_EVAL_DEBUG").is_some() {
+        eprintln!(
+            "END phase {:?} ending {} is_over {} won {} hdr4 {} hdr5 {} hdr15 {} kind? combat_over {:?}",
+            rm.phase(), host.ending() == Default::default(), rs.is_over, rs.player_won, header[4], header[5], header[15],
+            rm.combat.as_ref().map(|c| (c.is_over, c.player_won))
+        );
+    }
+    if in_fight {
+        if let Some(fl) = fights.last_mut() {
+            if fl.hp1.is_none() && !rs.player_won {
+                fl.hp1 = Some(i64::from(rs.current_hp.max(0)));
+            }
+        }
+    }
+    let stuck = err.is_some() || header[15] != 0;
+    let win = err.is_none() && header[5] != 0 && header[15] == 0;
+    let floor = i64::from(header[7]);
+    let act = i64::from(header[6]);
+    // The C# summary's `death`: the last fight's room and act when the run
+    // ended on its floor, else "non-combat".
+    let death = if win || err.is_some() {
+        Value::Null
+    } else {
+        match fights.last() {
+            Some(l) if l.floor == floor => {
+                json!({"room": l.room, "act": l.act, "floor": l.floor, "enc": l.enc,
+                       "tag": format!("{}:{}", l.room, l.act)})
+            }
+            _ => json!({"tag": "non-combat", "floor": floor}),
+        }
+    };
+    let mut by_room: BTreeMap<String, Value> = BTreeMap::new();
+    for fl in &fights {
+        let b = by_room.entry(fl.room.clone()).or_insert_with(
+            || json!({"n": 0, "searches": 0, "changed": 0, "hp_lost": 0, "n_done": 0}),
+        );
+        b["n"] = json!(b["n"].as_i64().unwrap_or(0) + 1);
+        b["searches"] = json!(b["searches"].as_u64().unwrap_or(0) + fl.searches as u64);
+        b["changed"] = json!(b["changed"].as_u64().unwrap_or(0) + fl.changed as u64);
+        if let Some(h1) = fl.hp1 {
+            b["hp_lost"] = json!(b["hp_lost"].as_i64().unwrap_or(0) + fl.hp0 - h1);
+            b["n_done"] = json!(b["n_done"].as_i64().unwrap_or(0) + 1);
+        }
+    }
+    let bosses: Vec<Value> = fights
+        .iter()
+        .filter(|f| f.room == "Boss")
+        .map(|f| json!({"act": f.act, "floor": f.floor, "enc": f.enc, "hp0": f.hp0, "hp1": f.hp1}))
+        .collect();
+    searched.sort_by(f64::total_cmp);
+    let pct = |q: f64| -> Value {
+        if searched.is_empty() {
+            Value::Null
+        } else {
+            let i = ((searched.len() - 1) as f64 * q).round() as usize;
+            json!((searched[i] * 10.0).round() / 10.0)
+        }
+    };
+    json!({
+        "seed": seed,
+        "idx": idx,
+        "mode": match args.mode { Mode::Greedy => "greedy", Mode::Mcts => "mcts" },
+        "rooms": if args.mode == Mode::Mcts {
+            json!(match args.rooms { Rooms::BossElite => "boss,elite", Rooms::All => "all" })
+        } else { Value::Null },
+        "sims": if args.mode == Mode::Mcts { json!([args.sims, args.boss_sims, args.trees]) } else { Value::Null },
+        "win": i32::from(win),
+        "stuck": i32::from(stuck),
+        "err": err,
+        "floor": floor,
+        "act": act,
+        "steps": steps,
+        "searches": fights.iter().map(|f| f.searches).sum::<usize>(),
+        "changed": fights.iter().map(|f| f.changed).sum::<usize>(),
+        // Searches that fell back to the model (the rebuild diffs are notes).
+        "search_errors": errors
+            .iter()
+            .filter(|(k, _)| !k.starts_with("rebuild differs"))
+            .map(|(_, v)| v)
+            .sum::<usize>(),
+        "errors": errors,
+        "s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "s_search": (search_ms / 100.0).round() / 10.0,
+        "search_ms_p50": pct(0.5),
+        "search_ms_p90": pct(0.9),
+        "search_ms_max": pct(1.0),
+        "death": death,
+        "bosses": bosses,
+        "by_room": by_room,
+        "fights": fights.iter().map(Fight::to_value).collect::<Vec<_>>(),
+    })
+}
+
+fn main() {
+    let args = parse_args();
+    // The search's root-parallel trees run on rayon; one process plays one
+    // run, so by default each process keeps to one core (the trees' seeds
+    // fix the result whatever the pool size).
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        std::env::set_var("RAYON_NUM_THREADS", args.rayon.max(1).to_string());
+    }
+    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+    sts2_core::event_log::arm_new_combats(true);
+    sts2_advisor::serve::install_engine();
+    let raw = std::fs::read_to_string(&args.seeds).expect("seed file");
+    let seeds: Vec<String> = match serde_json::from_str::<Value>(&raw) {
+        Ok(v) => v
+            .get("seeds")
+            .unwrap_or(&v)
+            .as_array()
+            .expect("a seeds array")
+            .iter()
+            .map(|s| s.as_str().expect("seed string").to_string())
+            .collect(),
+        // One seed per line.
+        Err(_) => raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    };
+    let model = Model::load(&args.model).expect("model");
+    // A restarted shard resumes: the seeds its output already holds are done.
+    let done: std::collections::BTreeSet<String> = args
+        .out
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| {
+            t.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter_map(|v| v["seed"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out: Box<dyn std::io::Write> = match &args.out {
+        Some(p) => Box::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .expect("output file"),
+        ),
+        None => Box::new(std::io::stdout()),
+    };
+    // A line cut off by a killed process ends here, not inside the next record.
+    if let Some(p) = &args.out {
+        if std::fs::read(p).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+            writeln!(out).expect("write");
+        }
+    }
+    let end = (args.start + args.count).min(seeds.len());
+    for (idx, seed) in seeds.iter().enumerate().take(end).skip(args.start) {
+        if idx % args.shard.1 != args.shard.0 {
+            continue;
+        }
+        if done.contains(seed) {
+            continue;
+        }
+        let rec = std::panic::catch_unwind(AssertUnwindSafe(|| play_run(seed, idx, &args, &model)))
+            .unwrap_or_else(|p| {
+                let why = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_default();
+                json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1,
+                       "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
+            });
+        writeln!(out, "{rec}").expect("write");
+        out.flush().expect("flush");
+        if args.verbose {
+            eprintln!(
+                "{idx} {seed}: win {} floor {} {}s searches {} changed {} err {}",
+                rec["win"], rec["floor"], rec["s"], rec["searches"], rec["changed"], rec["err"]
+            );
+        }
+    }
+}
