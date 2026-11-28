@@ -16,8 +16,13 @@
 //! Surfaces: fights, card rewards, the map, rest sites, shops (with the
 //! whole `stock`, as advisor mode sends it), event pages (the player's pick
 //! fed back as a `human_action`), Neow and the Ancients' relic offers
-//! (`event_neow`, `event_ancient`), and out-of-fight deck screens
-//! (`card_select`). Candidates are compared by what they do
+//! (`event_neow`, `event_ancient`), out-of-fight deck screens
+//! (`card_select`), and in-fight selects (`fight_select:<choice kind>`: the
+//! mod's `card_select` with its embedded board, on the choice's first
+//! pick; the brain replays the move that opened it from the last fight
+//! board). `--plans` also follows each fight read's turn plan: where the
+//! reference made the plan's first move and it opened a choice, the plan's
+//! `choose` step against the reference's picks there. Candidates are compared by what they do
 //! ([`sts2_alphadefect::backend::candidate_key`]): a shop buy by its ware,
 //! a deck pick by its card. Columns: argmax agreement, total variation,
 //! the reference's mass on candidates the brain lacks, and the value
@@ -63,6 +68,8 @@ struct Args {
     /// Attach the `alphadefect` block the mod would send (the reference's
     /// own values).
     block: bool,
+    /// Check the turn plans' choice steps against the reference's picks.
+    plans: bool,
 }
 
 fn parse_args() -> Args {
@@ -80,6 +87,7 @@ fn parse_args() -> Args {
         max_steps: 3000,
         dump: None,
         block: false,
+        plans: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -96,6 +104,11 @@ fn parse_args() -> Args {
             "--dump" => a.dump = Some(PathBuf::from(next)),
             "--block" => {
                 a.block = true;
+                i += 1;
+                continue;
+            }
+            "--plans" => {
+                a.plans = true;
                 i += 1;
                 continue;
             }
@@ -502,6 +515,75 @@ fn card_select_message(rm: &RunManager, actions: &[RunAction], msg: &mut Value) 
     Some(())
 }
 
+/// An in-fight select the mod sends (`card_select` with its embedded
+/// board), on the first pick of the reference's choice: `(bucket, message)`
+/// by choice kind. The cards carry no names: the brain matches them to
+/// the engine's options by id and upgrade.
+fn fight_select_message(rm: &RunManager, seed: &str) -> Option<(String, Value)> {
+    let c = rm.combat.as_ref()?;
+    let pc = c.pending_choice.as_ref()?;
+    if !pc.picked.is_empty() {
+        return None;
+    }
+    let cards: Vec<Value> = pc
+        .options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let card = o.card_uid.and_then(|u| sts2_core::card_by_uid(&c.cards, u));
+            let (id, up) = card.map_or((o.card_id, o.upgraded), |k| {
+                (k.card_id, k.upgraded || k.extra_upgrades > 0)
+            });
+            json!({"id": id.to_python_name(), "upgrade_level": i64::from(up), "index": i})
+        })
+        .collect();
+    let mut msg = envelope(rm, seed);
+    msg.as_object_mut().expect("object").remove("map");
+    let n = cards.len();
+    let max = usize::from(pc.max_select).min(n);
+    let min = if pc.can_skip {
+        0
+    } else {
+        usize::from(pc.min_select).min(max)
+    };
+    let (potion, card) = fool_alphadefect_adapter::obs::choice_source(c);
+    // A turn hook's select names the hook (the mod's `source_model`: the
+    // relic's or power's `Id.Entry`), as the encoder reads it.
+    let hook = || {
+        use sts2_core::ChoiceKind as K;
+        use sts2_core::PowerKind as P;
+        Some(match pc.kind {
+            K::ExhaustFromHand if c.player_power_amount(P::Tyranny) > 0 => {
+                ("TYRANNY_POWER", "power")
+            }
+            K::ExhaustFromHand if c.relics.owns(sts2_core::RelicKind::ToastyMittens) => {
+                ("TOASTY_MITTENS", "relic")
+            }
+            K::DiscardFromHand if c.player_power_amount(P::ToolsOfTheTrade) > 0 => {
+                ("TOOLS_OF_THE_TRADE_POWER", "power")
+            }
+            K::DiscardFromHandAndDraw => ("GAMBLING_CHIP", "relic"),
+            K::EntropyTransformInHand => ("ENTROPY_POWER", "power"),
+            _ => return None,
+        })
+    };
+    let (source, kind) = match (card, potion) {
+        (Some(k), _) => (Some(k), "card"),
+        (None, Some(k)) => (Some(k), "potion"),
+        _ => hook().map_or((None, ""), |(s, k)| (Some(s), k)),
+    };
+    msg["cards"] = Value::Array(cards);
+    msg["min_select"] = json!(min);
+    msg["max_select"] = json!(max);
+    msg["cancelable"] = json!(pc.can_skip);
+    if let Some(src) = source {
+        msg["source_model"] = json!(src.rsplit('.').next().unwrap_or(src));
+        msg["source_kind"] = json!(kind);
+    }
+    msg["combat"] = json!({"type": "combat_action"});
+    Some((format!("fight_select:{:?}", pc.kind), msg))
+}
+
 /// The mod's request for the reference's decision, when the check covers it:
 /// `(advice_for, message)`.
 fn request(
@@ -605,6 +687,20 @@ fn request(
         }
         _ => None,
     }
+}
+
+/// The turn plan's choice steps against the reference's picks there.
+#[derive(Default)]
+struct PlanTally {
+    /// Choices the plan went through, the reference having made the move
+    /// that opened them.
+    n: usize,
+    agree: usize,
+    /// The plan made the opening move and stopped before its choice: a
+    /// generated offer (by design: its roll is unknown), anything else.
+    generated: usize,
+    stopped: usize,
+    shown: usize,
 }
 
 #[derive(Default)]
@@ -724,6 +820,8 @@ fn main() {
         .as_ref()
         .map(|p| std::fs::File::create(p).expect("dump file"));
     let mut request_id = 0;
+    let mut interned: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut plan_tally = PlanTally::default();
     for s in args.start..args.start + args.count {
         let seed = format!("{}{s:05}", args.prefix);
         let (mut host, mut rm) = Host::new_run(&RunConfig {
@@ -740,6 +838,10 @@ fn main() {
         let mut g_bk = Globals::save();
         let mut stepped = false;
         let mut steps = 0;
+        // The last fight read's plan trace, with the reference's move there.
+        let mut plan_trace: Option<(Value, Vec<Value>)> = None;
+        // The plan's picks on the choice the reference is in, and its own.
+        let mut plan_choice: Option<(Vec<Value>, Vec<Value>)> = None;
         let outcome = loop {
             g_ref.restore();
             let f = match host.observe(&mut rm, stepped) {
@@ -850,8 +952,90 @@ fn main() {
                     std::sync::atomic::Ordering::Relaxed,
                 );
             }
+            let in_fight_select = f.kind == "CardSelect" && rm.phase() == Phase::Combat;
+            // The plan's choice step against the reference's own picks: the
+            // choice the last turn's plan went through, once it closes.
+            let first_pick = in_fight_select
+                && rm
+                    .combat
+                    .as_ref()
+                    .and_then(|c| c.pending_choice.as_ref())
+                    .is_some_and(|pc| pc.picked.is_empty());
+            if let Some((want, got)) = plan_choice.as_mut() {
+                if in_fight_select && !first_pick {
+                    // A later pick of the same choice.
+                } else {
+                    plan_tally.n += 1;
+                    if want == got {
+                        plan_tally.agree += 1;
+                    } else if plan_tally.shown < args.show {
+                        plan_tally.shown += 1;
+                        println!("  {seed} step {steps} plan choice: plan {want:?} vs ref {got:?}");
+                    }
+                    plan_choice = None;
+                }
+            }
+            if first_pick {
+                if let Some((opener, trace)) = plan_trace.take() {
+                    let generated = rm
+                        .combat
+                        .as_ref()
+                        .and_then(|c| c.pending_choice.as_ref())
+                        .is_some_and(|pc| pc.options.iter().all(|o| o.card_uid.is_none()));
+                    // A choice the move opened (its card in play, its potion
+                    // in use): a turn hook's choice is no plan's.
+                    let move_opened = rm.combat.as_ref().is_some_and(|c| {
+                        let (potion, card) = fool_alphadefect_adapter::obs::choice_source(c);
+                        potion.is_some() || card.is_some()
+                    });
+                    if trace.first() == Some(&opener) && move_opened {
+                        match trace.get(1).and_then(|t| t.get("choose")) {
+                            Some(keys) => {
+                                plan_choice = Some((
+                                    keys.as_array().cloned().unwrap_or_default(),
+                                    Vec::new(),
+                                ));
+                            }
+                            None if generated => plan_tally.generated += 1,
+                            None => {
+                                plan_tally.stopped += 1;
+                                if plan_tally.shown < args.show {
+                                    plan_tally.shown += 1;
+                                    let kind = rm
+                                        .combat
+                                        .as_ref()
+                                        .and_then(|c| c.pending_choice.as_ref())
+                                        .map(|pc| {
+                                            format!(
+                                                "{:?} {:?}",
+                                                pc.kind,
+                                                fool_alphadefect_adapter::obs::choice_source(
+                                                    rm.combat.as_ref().expect("fight")
+                                                )
+                                            )
+                                        });
+                                    println!(
+                                        "  {seed} step {steps} plan stopped at {opener} ({} steps, {kind:?})",
+                                        trace.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if fight_turn {
+                plan_trace = None;
+            }
             let req = if fight_turn {
                 Some(("combat_action", "combat_action", fight_msg(&rm)))
+            } else if in_fight_select {
+                fight_select_message(&rm, &seed).map(|(bucket, msg)| {
+                    let b: &'static str = interned
+                        .entry(bucket.clone())
+                        .or_insert_with(|| Box::leak(bucket.into_boxed_str()));
+                    ("card_select", b, msg)
+                })
             } else {
                 request(&rm, host.actions(), &f.kind, &seed)
             };
@@ -865,8 +1049,11 @@ fn main() {
             }
             let req = req.map(|(surface, bucket, mut msg)| {
                 if args.block {
-                    msg["alphadefect"] =
-                        sts2_alphadefect::overrides::from_reference(&f.frame, &rm, combat);
+                    msg["alphadefect"] = sts2_alphadefect::overrides::from_reference(
+                        &f.frame,
+                        &rm,
+                        combat || in_fight_select,
+                    );
                 }
                 (surface, bucket, msg)
             });
@@ -942,12 +1129,35 @@ fn main() {
                     } else {
                         Ok(c)
                     };
-                    fight.and_then(|fight| {
+                    let read = fight.and_then(|fight| {
                         brain
                             .read_fight_state(&msg, fight, &mut log)
                             .map(Some)
                             .map_err(|e| e.to_string())
-                    })
+                    });
+                    if read.is_ok() && args.plans {
+                        plan_trace = brain
+                            .last_plan_trace()
+                            .map(|t| (keys[out.argmax()].clone(), t));
+                    }
+                    read
+                } else if in_fight_select {
+                    // The reference's fight, off its choice: what the select's
+                    // embedded board says, for a turn hook's select.
+                    let mut c = rm.combat.as_ref().expect("fight").clone();
+                    c.pending_choice = None;
+                    let fight = if args.fight == "wire" {
+                        sts2_wire::emit::combat_state_to_value(&c)
+                            .ok()
+                            .and_then(|w| sts2_advisor::combat_mirror::build_state(&w).ok())
+                            .map(|m| m.state)
+                    } else {
+                        Some(c)
+                    };
+                    brain
+                        .advise_fight_select(&msg, fight, &mut log)
+                        .map(|_| brain.last())
+                        .map_err(|e| e.to_string())
                 } else {
                     let ctx = Context {
                         names: &names,
@@ -1058,6 +1268,16 @@ fn main() {
             }
             g_ref.restore();
             let a = out.argmax();
+            if let (Some((_, got)), true) = (plan_choice.as_mut(), in_fight_select) {
+                if let Some(k) = host
+                    .actions()
+                    .get(a)
+                    .and_then(|x| sts2_alphadefect::backend::choice_key(&rm, x))
+                    .filter(|k| *k != json!("confirm"))
+                {
+                    got.push(k);
+                }
+            }
             if let Err(e) = host.step(&mut rm, a) {
                 break format!("step failed: {e}");
             }
@@ -1121,6 +1341,15 @@ fn main() {
         100.0 * ag as f64 / n.max(1) as f64,
         tv / n.max(1) as f64
     );
+    if args.plans {
+        println!(
+            "plan choose steps {:>5}  {:>6.1}% match the reference's picks; stopped at the opener: {} generated offers, {} other",
+            plan_tally.n,
+            100.0 * plan_tally.agree as f64 / plan_tally.n.max(1) as f64,
+            plan_tally.generated,
+            plan_tally.stopped
+        );
+    }
     ms.sort_by(f64::total_cmp);
     if !ms.is_empty() {
         println!(
