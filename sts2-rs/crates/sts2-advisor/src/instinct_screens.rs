@@ -33,6 +33,14 @@ pub trait Evaluator {
     /// rebuild that replays them in the engine does so behind the
     /// driver's back, which counts only the picks it sees taken (GH #1677).
     fn set_grant_picked(&mut self, _n: i64) {}
+
+    /// Stock the rebuilt shop from the screen's whole shopfront (`stock`:
+    /// sold-out and unaffordable slots, colorless and sale flags), not only
+    /// the slots that can be bought now. Off for Instinct, which was trained
+    /// on the purchasable ones.
+    fn full_stock(&self) -> bool {
+        false
+    }
 }
 
 type Result<T> = std::result::Result<T, GraftError>;
@@ -1124,6 +1132,114 @@ fn shop_inventory(
     })
 }
 
+/// A shop inventory and its per-kind option rows.
+type StockedShop<'a> = (
+    Value,
+    Vec<Option<&'a Value>>,
+    Vec<Option<&'a Value>>,
+    Vec<Option<&'a Value>>,
+);
+
+/// The shop as `open_shop` takes it from the screen's whole shopfront
+/// (`stock`, shopfront order: the character's cards, the colorless ones,
+/// relics, potions, removal), each slot with the option that buys it now
+/// (its `option`, else the first unclaimed purchasable option of its kind,
+/// ware and price), `None` when it cannot be bought. `None` without a
+/// `stock`.
+fn stock_inventory<'a>(state: &'a Value, usable: &[&'a Value]) -> Option<StockedShop<'a>> {
+    let stock = dicts(state, "stock");
+    if stock.is_empty() {
+        return None;
+    }
+    let item_id = |o: &Value| py::get(py::get(o, "item"), "id").clone();
+    let price = |o: &Value| py::int_of(py::get(o, "price"));
+    let mut taken = vec![false; usable.len()];
+    let mut option_of = |row: &Value| -> Option<&'a Value> {
+        if !py::truthy(py::get(row, "stocked")) {
+            return None;
+        }
+        let kind = py::get(row, "kind");
+        if let Some(i) = py::get(row, "option").as_i64() {
+            let k = usable
+                .iter()
+                .position(|o| py::get(o, "index").as_i64() == Some(i))?;
+            taken[k] = true;
+            return Some(usable[k]);
+        }
+        let k = (0..usable.len()).find(|&k| {
+            !taken[k]
+                && py::get(usable[k], "action") == kind
+                && py::eq(&item_id(usable[k]), &item_id(row))
+                && price(usable[k]) == price(row)
+        })?;
+        taken[k] = true;
+        Some(usable[k])
+    };
+    let sold_out = i64::from(sts2_core::shop::SHOP_ENTRY_SOLD_OUT_PRICE);
+    let row_price = |row: &Value| {
+        if py::truthy(py::get(row, "stocked")) {
+            price(row)
+        } else {
+            sold_out
+        }
+    };
+    let (mut cards, mut relics, mut potions) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut card_rows, mut relic_rows, mut potion_rows) = (Vec::new(), Vec::new(), Vec::new());
+    let mut removal: Option<i64> = None;
+    for row in &stock {
+        let available = py::truthy(py::get(row, "stocked"));
+        match py::get(row, "kind").as_str() {
+            Some("buy_card") => {
+                let item = py::get(row, "item");
+                let mut c = json!({
+                    "id": item_id(row),
+                    "upgraded": py::truthy(py::get(item, "upgrade_level")),
+                    "price": row_price(row),
+                    "on_sale": py::truthy(py::get(row, "on_sale")),
+                    "is_colorless": py::truthy(py::get(row, "is_colorless")),
+                    "available": available,
+                });
+                if py::truthy(py::get(item, "enchantment")) {
+                    c["enchantment"] = py::get(item, "enchantment").clone();
+                    c["enchantment_amount"] = py::get(item, "enchantment_amount").clone();
+                }
+                cards.push(c);
+                card_rows.push(option_of(row));
+            }
+            Some("buy_relic") => {
+                relics.push(
+                    json!({"id": item_id(row), "price": row_price(row), "available": available}),
+                );
+                relic_rows.push(option_of(row));
+            }
+            Some("buy_potion") => {
+                potions.push(
+                    json!({"id": item_id(row), "price": row_price(row), "available": available}),
+                );
+                potion_rows.push(option_of(row));
+            }
+            Some("remove_card") if available => removal = Some(price(row)),
+            _ => {}
+        }
+    }
+    // The engine lists the character's cards before the colorless ones.
+    let order: Vec<usize> = (0..cards.len())
+        .filter(|&i| !py::truthy(py::get(&cards[i], "is_colorless")))
+        .chain((0..cards.len()).filter(|&i| py::truthy(py::get(&cards[i], "is_colorless"))))
+        .collect();
+    let cards: Vec<Value> = order.iter().map(|&i| cards[i].clone()).collect();
+    let card_rows: Vec<Option<&Value>> = order.iter().map(|&i| card_rows[i]).collect();
+    let inventory = json!({
+        "cards": cards,
+        "relics": relics,
+        "potions": potions,
+        "removal_cost": removal.unwrap_or(0),
+        "removal_used": removal.is_none(),
+        "fake_merchant": py::get(state, "event_name").as_str() == Some("FAKE_MERCHANT"),
+    });
+    Some((inventory, card_rows, relic_rows, potion_rows))
+}
+
 /// The shop. Returns the advice and the deck card Instinct removes here
 /// (the follow-up card screen executes it), when its pick is a removal.
 ///
@@ -1184,7 +1300,20 @@ pub fn shop(
             removal_cost = r.get("price").cloned().unwrap_or(json!(0));
         }
     }
-    let inventory = shop_inventory(state, &cards, &relics, &potions, remove_opt, &removal_cost);
+    let stocked = if ev.full_stock() {
+        stock_inventory(state, &usable)
+    } else {
+        None
+    };
+    let (inventory, card_rows, relic_rows, potion_rows) = match stocked {
+        Some(s) => s,
+        None => (
+            shop_inventory(state, &cards, &relics, &potions, remove_opt, &removal_cost),
+            cards.iter().map(|o| Some(*o)).collect(),
+            relics.iter().map(|o| Some(*o)).collect(),
+            potions.iter().map(|o| Some(*o)).collect(),
+        ),
+    };
     let (mut rm, _notes) = graft_run(state, version)?;
     sts2_wire::graft::open_shop(&mut rm, &inventory)
         .map_err(|e| unavailable(trf("the engine cannot stock this shop ({e})", &[("e", &e)])))?;
@@ -1196,18 +1325,20 @@ pub fn shop(
     let rows: Vec<Option<(Value, String)>> = (0..pick.probs.len())
         .map(|ci| {
             let a = first_action(&pick, ci);
-            let pick_from = |lst: &[&Value]| {
+            let pick_from = |lst: &[Option<&Value>]| {
                 let i = a.get("idx").and_then(Value::as_i64)?;
-                let o = usize::try_from(i).ok().and_then(|i| lst.get(i))?;
+                let o = usize::try_from(i)
+                    .ok()
+                    .and_then(|i| lst.get(i).copied().flatten())?;
                 Some((
                     choose(py::int_of(py::get(o, "index"))),
                     names.shop_option_label(o),
                 ))
             };
             match py::get(&a, "action").as_str() {
-                Some("shop_buy_card") => pick_from(&cards),
-                Some("shop_buy_relic") => pick_from(&relics),
-                Some("shop_buy_potion") => pick_from(&potions),
+                Some("shop_buy_card") => pick_from(&card_rows),
+                Some("shop_buy_relic") => pick_from(&relic_rows),
+                Some("shop_buy_potion") => pick_from(&potion_rows),
                 Some("shop_remove_card") if remove_opt.is_some() => {
                     let d = a.get("deck_idx").and_then(Value::as_i64)?;
                     let key = usize::try_from(d).ok().and_then(|d| deck.get(d))?.clone();
@@ -3533,6 +3664,68 @@ mod tests {
         assert!(rm.in_fake_merchant_shop());
         let _ = rm.take_action(sts2_core::run_manager::RunAction::ShopBuyRelic { idx: 0 });
         assert_eq!(rm.run_state.gold, 47, "the rolled price, undiscounted");
+    }
+
+    /// A brain that stocks the whole shopfront (`Evaluator::full_stock`)
+    /// rebuilds sold-out, unaffordable and colorless slots in the engine's
+    /// order, each buyable one tied to the option that buys it (advisor
+    /// mode's stock rows name none: matched by ware and price).
+    #[test]
+    fn the_whole_shopfront_stocks_the_rebuilt_shop() {
+        let options = [
+            json!({"index": 0, "action": "leave_shop"}),
+            json!({"index": 1, "action": "buy_card", "price": 52, "item": {"id": "KI_WHIP"}}),
+            json!({"index": 2, "action": "buy_relic", "price": 150, "item": {"id": "ANCHOR"}}),
+        ];
+        let usable: Vec<&Value> = options.iter().collect();
+        let state = json!({"stock": [
+            {"kind": "buy_card", "price": 90, "stocked": true, "affordable": true,
+             "is_colorless": true, "item": {"id": "DISCOVERY"}},
+            {"kind": "buy_card", "price": 52, "stocked": true, "affordable": true,
+             "on_sale": true, "item": {"id": "KI_WHIP", "upgrade_level": 0}},
+            {"kind": "buy_card", "price": 70, "stocked": false, "affordable": true},
+            {"kind": "buy_relic", "price": 150, "stocked": true, "affordable": true,
+             "item": {"id": "ANCHOR"}},
+            {"kind": "buy_relic", "price": 300, "stocked": true, "affordable": false,
+             "item": {"id": "VAJRA"}},
+            {"kind": "remove_card", "price": 75, "stocked": true, "affordable": false},
+        ]});
+        let (inv, cards, relics, potions) = stock_inventory(&state, &usable).expect("stock");
+        let ids: Vec<&Value> = inv["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["id"])
+            .collect();
+        assert_eq!(
+            ids,
+            [&json!("KI_WHIP"), &Value::Null, &json!("DISCOVERY")],
+            "colorless last"
+        );
+        assert_eq!(inv["cards"][0]["on_sale"], json!(true));
+        assert_eq!(inv["cards"][1]["available"], json!(false));
+        assert_eq!(inv["cards"][2]["is_colorless"], json!(true));
+        assert_eq!(
+            cards
+                .iter()
+                .map(|o| o.map(|o| o["index"].clone()))
+                .collect::<Vec<_>>(),
+            [Some(json!(1)), None, None],
+            "only the bought-now slot has a button"
+        );
+        assert_eq!(relics.len(), 2);
+        assert!(relics[1].is_none(), "unaffordable");
+        assert!(potions.is_empty());
+        assert_eq!(
+            inv["removal_used"],
+            json!(false),
+            "an unaffordable removal is stocked"
+        );
+        assert_eq!(inv["removal_cost"], json!(75));
+        assert!(
+            stock_inventory(&json!({}), &usable).is_none(),
+            "no stock, no rebuild"
+        );
     }
 
     #[test]
