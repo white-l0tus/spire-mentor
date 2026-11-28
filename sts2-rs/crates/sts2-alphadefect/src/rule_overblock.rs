@@ -5,7 +5,8 @@
 //! block the player has, loses no HP in the enemy turn: the enemies do not
 //! attack, or the block already covers it), each alternative Y of equal or
 //! lower energy cost from the hand is tried in its place (Attacks first,
-//! then anything; each by the model's probability), and Y is taken when
+//! then anything; each by the model's probability; of identical copies,
+//! one the model's continuation after X does not play), and Y is taken when
 //! `dominates(A = [X], B = [Y])` holds: A with the model's greedy
 //! continuation, B copying it ([`crate::dominance`], its defaults).
 //!
@@ -171,9 +172,16 @@ fn run(
         return;
     }
     out.gated = true;
-    // The alternatives: other cards of the hand, at most X's cost.
+    // The alternatives: other cards of the hand, at most X's cost. Of
+    // identical copies, one the model's continuation after X does not play:
+    // B copies that continuation less the card B played first
+    // (`dominance`'s `b_extra`), so a copy it plays would make B the
+    // model's line without X, never better.
+    let ctx = Ctx::with_model(model, host, rm);
+    let opts = crate::rule_veto::with_deadline(&cfg.opts, t0, cfg.budget_ms);
+    let later = crate::dominance::continuation_cards(&ctx, &[tx], &opts);
     let id_x = card_key(st, ux);
-    let mut alts: Vec<(bool, f64, usize, String)> = Vec::new();
+    let mut alts: Vec<(bool, f64, usize, String, bool)> = Vec::new();
     for (c, a) in host.actions().iter().enumerate() {
         let RunAction::PlayCard { .. } = a else {
             continue;
@@ -186,7 +194,13 @@ fn run(
             continue;
         }
         let key = format!("{id}{target:?}");
-        if alts.iter().any(|(_, _, _, k)| *k == key) {
+        let played_later = later.contains(&uid);
+        if let Some(at) = alts.iter().position(|a| a.3 == key) {
+            // A copy the continuation plays gives way to one it does not.
+            if alts[at].4 && !played_later {
+                alts[at].2 = c;
+                alts[at].4 = false;
+            }
             continue;
         }
         let Some((cost, _)) = play_effect(st, ty) else {
@@ -196,12 +210,16 @@ fn run(
             continue;
         }
         let attack = card(uid).is_some_and(|k| k.card_type == CardType::Attack);
-        alts.push((attack, probs.get(c).copied().unwrap_or(0.0), c, key));
+        alts.push((
+            attack,
+            probs.get(c).copied().unwrap_or(0.0),
+            c,
+            key,
+            played_later,
+        ));
     }
     alts.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-    let ctx = Ctx::with_model(model, host, rm);
-    let opts = crate::rule_veto::with_deadline(&cfg.opts, t0, cfg.budget_ms);
-    for (_, _, c, _) in alts {
+    for (_, _, c, _, _) in alts {
         if out.tried.len() >= cfg.max_alts {
             out.stop = Some("cap".into());
             break;

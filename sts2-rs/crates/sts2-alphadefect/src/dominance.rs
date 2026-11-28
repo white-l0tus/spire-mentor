@@ -1760,6 +1760,29 @@ fn play_hosted(
     np("A's continuation does not end the turn")
 }
 
+/// The cards the model's greedy continuation plays after `line` on the
+/// fight as it starts (its own draws and rolls; empty without the model or
+/// when it does not replay): what B's copy of A's continuation would skip
+/// if B played one of them first ([`b_extra`]).
+#[must_use]
+pub fn continuation_cards(ctx: &Ctx<'_>, line: &[Taken], opts: &Opts) -> Vec<CardUid> {
+    let Some(m) = &ctx.model else {
+        return Vec::new();
+    };
+    let mut stats = Stats::default();
+    play_hosted(m, ctx.start.clone(), line, opts, &mut stats).map_or_else(
+        |_| Vec::new(),
+        |(_, cont)| {
+            cont.iter()
+                .filter_map(|c| match c.t {
+                    Taken::Play { uid, .. } => Some(uid),
+                    _ => None,
+                })
+                .collect()
+        },
+    )
+}
+
 /// Where the model aims card `uid` on the fight `start` after `done`
 /// (replayed on the host): the target of its best-scored candidate that
 /// plays the card; `None` when it offers none.
