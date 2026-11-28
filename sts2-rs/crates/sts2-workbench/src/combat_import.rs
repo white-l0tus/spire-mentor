@@ -133,6 +133,7 @@ fn registry(kind: &str) -> &'static BTreeSet<String> {
             "power",
             "power_any",
             "potion",
+            "potion_any",
             "monster",
             "orb",
         ]
@@ -251,7 +252,10 @@ fn status_title_by_id(card_id: &str) -> Option<&'static str> {
 fn potion_by_id_key() -> &'static BTreeMap<String, String> {
     static MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     MAP.get_or_init(|| {
-        registry("potion")
+        // Every build's potions: "potion" is the PPO vocabulary, which leaves
+        // out the v0.113.0-only ones (the Fool's Bottled Song was dropped
+        // from the belt).
+        registry("potion_any")
             .iter()
             .map(|k| (id_key(k), k.clone()))
             .collect()
@@ -1692,6 +1696,21 @@ mod tests {
         assert_eq!(infer_character(&board), Some("Silent"));
         assert_eq!(infer_character(&json!({"hand": [{"id": "BASH"}]})), None);
         assert_eq!(infer_character(&json!({})), None);
+    }
+
+    /// A v0.113.0-only potion stays on the belt.
+    #[test]
+    fn a_later_builds_potion_stays_on_the_belt() {
+        let mut w = Vec::new();
+        assert_eq!(
+            translate_potion(
+                &json!({"slot": 0, "id": "BOTTLED_SONG", "name": "?"}),
+                "$",
+                &mut w
+            ),
+            json!("BOTTLED_SONG")
+        );
+        assert!(w.is_empty());
     }
 
     /// The Fool's starter relic (v0.113.0-only) by id, its title localized.
