@@ -23,6 +23,14 @@
 //! candidate by what it does (hand index and target, potion slot and
 //! target, end turn). Everything else stays the model's argmax.
 //!
+//! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
+//! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
+//! turn plan on the host's own run) and the draw-first rule checks it
+//! (`draw_first`): when the plan's draw card is proven to replicate the
+//! model's order from the front, it is played now instead of the argmax.
+//! The record counts the checks, the moves and the reorders taken, and
+//! the check's time.
+//!
 //! One run at a time per process (the encoder's per-run state is process-
 //! wide): shard seeds over processes with `--shard K/N`.
 //!
@@ -77,13 +85,14 @@ struct Args {
     max_steps: usize,
     max_run_secs: f64,
     verbose: bool,
+    draw_first: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
          [--rooms boss,elite|all] [--model ONNX] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
-         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [-v]"
+         [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [-v]"
     );
     std::process::exit(2)
 }
@@ -106,6 +115,7 @@ fn parse_args() -> Args {
         max_steps: 6000,
         max_run_secs: 7200.0,
         verbose: false,
+        draw_first: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -155,6 +165,11 @@ fn parse_args() -> Args {
             "--rayon" => a.rayon = next().parse().unwrap_or_else(|_| usage()),
             "--max-steps" => a.max_steps = next().parse().unwrap_or_else(|_| usage()),
             "--max-run-secs" => a.max_run_secs = next().parse().unwrap_or_else(|_| usage()),
+            "--draw-first" => {
+                a.draw_first = true;
+                i += 1;
+                continue;
+            }
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -164,7 +179,7 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    if a.seeds.as_os_str().is_empty() {
+    if a.seeds.as_os_str().is_empty() || (a.draw_first && a.mode != Mode::Greedy) {
         usage();
     }
     a
@@ -444,6 +459,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let mut searched: Vec<f64> = Vec::new();
     let mut header = [0i32; 64];
     let mut err: Option<String> = None;
+    // `--draw-first`: plans checked, draw cards moved any slot, plays
+    // changed (the draw card reached the front), and the checks' times.
+    let mut df_checks = 0usize;
+    let mut df_moved = 0usize;
+    let mut df_taken = 0usize;
+    let mut df_ms: Vec<f64> = Vec::new();
+    let mut df_stops: BTreeMap<String, usize> = BTreeMap::new();
     loop {
         let f = match host.observe(&mut rm, stepped) {
             Ok(f) => f,
@@ -537,6 +559,26 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 act = p;
             }
         }
+        if args.draw_first && fight_turn && nc > 1 {
+            if let Some((pick, v)) =
+                sts2_alphadefect::backend::draw_first_pick(model, &host, &rm, greedy)
+            {
+                df_checks += 1;
+                df_ms.push(v.ms);
+                if v.moved_by > 0 {
+                    df_moved += 1;
+                }
+                let stop = v.stop.as_deref().unwrap_or("front");
+                let stop = stop.split(':').take(2).collect::<Vec<_>>().join(":");
+                *df_stops.entry(stop).or_default() += 1;
+                if let Some(p) = pick {
+                    if p != greedy {
+                        df_taken += 1;
+                        act = p;
+                    }
+                }
+            }
+        }
         if let Err(e) = host.step(&mut rm, act) {
             err = Some(format!("step failed: {e}"));
             break;
@@ -603,6 +645,22 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         .map(|f| json!({"act": f.act, "floor": f.floor, "enc": f.enc, "hp0": f.hp0, "hp1": f.hp1}))
         .collect();
     searched.sort_by(f64::total_cmp);
+    df_ms.sort_by(f64::total_cmp);
+    let df_pct = |q: f64| -> Value {
+        if df_ms.is_empty() {
+            Value::Null
+        } else {
+            let i = ((df_ms.len() - 1) as f64 * q).round() as usize;
+            json!((df_ms[i] * 100.0).round() / 100.0)
+        }
+    };
+    let draw_first = if args.draw_first {
+        json!({"checks": df_checks, "moved": df_moved, "taken": df_taken,
+               "ms_p50": df_pct(0.5), "ms_p90": df_pct(0.9), "ms_max": df_pct(1.0),
+               "stops": df_stops})
+    } else {
+        Value::Null
+    };
     let pct = |q: f64| -> Value {
         if searched.is_empty() {
             Value::Null
@@ -639,6 +697,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "search_ms_p50": pct(0.5),
         "search_ms_p90": pct(0.9),
         "search_ms_max": pct(1.0),
+        "draw_first": draw_first,
         "death": death,
         "bosses": bosses,
         "by_room": by_room,
