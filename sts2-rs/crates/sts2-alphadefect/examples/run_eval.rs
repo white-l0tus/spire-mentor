@@ -819,45 +819,50 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         // AD search: a decision in a `--rooms` fight (its in-fight selects
         // too, as the original searched every in-combat frame) that no rule
         // changed or settled.
-        if args.ad && header[11] != 0 && wanted && nc > 1 && act == greedy && !rule_fired {
-            if sts2_alphadefect::ad_search::gated(&probs, &ad_cfg) {
-                let fl = fights.last();
-                let act3 = fights
-                    .iter()
-                    .filter(|x| x.room == "Boss" && x.act == 2)
-                    .count();
-                let ctx = sts2_alphadefect::ad_search::FightCtx {
-                    boss3_first: fl.is_some_and(|x| x.room == "Boss" && x.act == 2) && act3 == 1,
-                    floor0: fl.map_or(0, |x| x.floor as i32),
-                };
-                let ts = Instant::now();
-                let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
-                let got = {
-                    let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
-                    sts2_alphadefect::ad_search::search(
-                        &mut ws, model, &f.frame, &probs, dec, ctx, &ad_cfg,
-                    )
-                };
-                let ms = ts.elapsed().as_secs_f64() * 1000.0;
-                search_ms += ms;
-                searched.push(ms);
-                match got {
-                    Ok(o) => {
-                        ad.note(&o);
-                        if let Some(fl) = fights.last_mut() {
-                            fl.searches += 1;
-                            fl.search_ms += ms;
-                            fl.changed += usize::from(o.changed);
-                        }
-                        if o.changed {
-                            act = o.best;
-                        }
+        if args.ad
+            && header[11] != 0
+            && wanted
+            && nc > 1
+            && act == greedy
+            && !rule_fired
+            && sts2_alphadefect::ad_search::gated(&probs, &ad_cfg)
+        {
+            let fl = fights.last();
+            let act3 = fights
+                .iter()
+                .filter(|x| x.room == "Boss" && x.act == 2)
+                .count();
+            let ctx = sts2_alphadefect::ad_search::FightCtx {
+                boss3_first: fl.is_some_and(|x| x.room == "Boss" && x.act == 2) && act3 == 1,
+                floor0: fl.map_or(0, |x| x.floor as i32),
+            };
+            let ts = Instant::now();
+            let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
+            let got = {
+                let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+                sts2_alphadefect::ad_search::search(
+                    &mut ws, model, &f.frame, &probs, dec, ctx, &ad_cfg,
+                )
+            };
+            let ms = ts.elapsed().as_secs_f64() * 1000.0;
+            search_ms += ms;
+            searched.push(ms);
+            match got {
+                Ok(o) => {
+                    ad.note(&o);
+                    if let Some(fl) = fights.last_mut() {
+                        fl.searches += 1;
+                        fl.search_ms += ms;
+                        fl.changed += usize::from(o.changed);
                     }
-                    Err(e) => {
-                        *errors
-                            .entry(format!("ad: {}", e.chars().take(60).collect::<String>()))
-                            .or_default() += 1;
+                    if o.changed {
+                        act = o.best;
                     }
+                }
+                Err(e) => {
+                    *errors
+                        .entry(format!("ad: {}", e.chars().take(60).collect::<String>()))
+                        .or_default() += 1;
                 }
             }
         }

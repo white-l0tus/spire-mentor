@@ -395,10 +395,11 @@ pub trait Eval {
 
 impl Eval for crate::model::Model {
     fn eval(&self, frames: &[&Frame]) -> Result<Vec<(Vec<f64>, f64)>, String> {
-        frames
-            .iter()
-            .map(|f| crate::model::Model::eval(self, f).map(|o| (o.probs(), f64::from(o.value))))
-            .collect()
+        Ok(self
+            .eval_many(frames)?
+            .into_iter()
+            .map(|o| (o.probs(), f64::from(o.value)))
+            .collect())
     }
 }
 

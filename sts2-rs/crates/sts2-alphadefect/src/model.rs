@@ -181,6 +181,29 @@ impl Model {
     }
 }
 
+impl Model {
+    /// [`Self::eval`] over several frames: one round trip to a remote
+    /// server (the frames batched with the other clients'), one by one
+    /// through tract.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::eval`].
+    pub fn eval_many(&self, fs: &[&Frame]) -> Result<Vec<Output>, String> {
+        if fs.iter().any(|f| f.ci.len() / obs::CAND_INTS == 0) {
+            return Err("a frame with no candidates".into());
+        }
+        match &self.backend {
+            Backend::Tract(_) => fs.iter().map(|f| self.eval(f)).collect(),
+            #[cfg(unix)]
+            Backend::Remote(r) => {
+                self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
+                Ok(r.eval_many(fs))
+            }
+        }
+    }
+}
+
 /// One frame through tract (privileged features zeroed).
 fn eval_tract(plan: &Plan, f: &Frame) -> Result<Output, String> {
     let s = f.ti.len() / obs::TOK_INTS;

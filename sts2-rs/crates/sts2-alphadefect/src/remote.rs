@@ -88,7 +88,8 @@ impl Remote {
         }
     }
 
-    fn try_eval(&self, f: &Frame) -> Result<Output, String> {
+    /// The request bytes of `f`, and its candidate count.
+    fn encode(f: &Frame) -> Result<(Vec<u8>, usize), String> {
         let s = f.ti.len() / obs::TOK_INTS;
         let c = f.ci.len() / obs::CAND_INTS;
         if f.tf.len() != s * obs::TOK_FEATS || f.cf.len() != c * obs::CAND_FEATS {
@@ -121,11 +122,48 @@ impl Remote {
         for x in &f.cf {
             req.extend_from_slice(&x.to_le_bytes());
         }
+        Ok((req, c))
+    }
+
+    fn try_eval(&self, f: &Frame) -> Result<Output, String> {
+        Ok(self.try_eval_many(&[f])?.remove(0))
+    }
+
+    /// Several frames in one go: every request sent, then every answer read
+    /// (the server answers one connection's requests in order, and batches
+    /// them with the other clients').
+    fn try_eval_many(&self, fs: &[&Frame]) -> Result<Vec<Output>, String> {
+        let mut reqs = Vec::new();
+        let mut cs = Vec::with_capacity(fs.len());
+        for f in fs {
+            let (r, c) = Self::encode(f)?;
+            reqs.extend_from_slice(&r);
+            cs.push(c);
+        }
         let mut st = self
             .stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.write_all(&req).map_err(|e| format!("send: {e}"))?;
+        st.write_all(&reqs).map_err(|e| format!("send: {e}"))?;
+        cs.into_iter().map(|c| Self::read_one(&mut st, c)).collect()
+    }
+
+    /// [`Self::eval`] for several frames.
+    #[must_use]
+    pub fn eval_many(&self, fs: &[&Frame]) -> Vec<Output> {
+        match self.try_eval_many(fs) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!(
+                    "remote inference failed ({}): {e}; stopping (no fallback)",
+                    self.socket.display()
+                );
+                std::process::exit(EXIT_SERVER_LOST)
+            }
+        }
+    }
+    /// One response, for a frame of `c` candidates.
+    fn read_one(st: &mut UnixStream, c: usize) -> Result<Output, String> {
         let mut head = [0u8; 16];
         st.read_exact(&mut head[..4])
             .map_err(|e| format!("receive: {e}"))?;
@@ -147,7 +185,6 @@ impl Remote {
         let mut body = vec![0u8; 4 * 6 * c];
         st.read_exact(&mut body)
             .map_err(|e| format!("receive: {e}"))?;
-        drop(st);
         let fl = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let floats: Vec<f32> = body
             .as_chunks::<4>()
