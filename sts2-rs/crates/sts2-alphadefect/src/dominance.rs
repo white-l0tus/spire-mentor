@@ -66,7 +66,7 @@
 //! | field | rule | why |
 //! |---|---|---|
 //! | energy | B ≥ A while unspent energy outlives the turn, else ignored | `CombatManager.cs` `SetupPlayerTurn` resets it unless `Relics/IceCream.cs` (`ShouldResetEnergy`); `Relics/PaelsTears.cs` reads it in `BeforeSideTurnEnd`. Otherwise a wasted energy is worth nothing ([`Opts::energy_always`] compares it always) |
-//! | melodies (Wah / Cho / Ki played this turn) | B ⊇ A | `Commands/MelodyCmd.cs` scans this turn's plays: Coda, Cho Limbs and the melody payoffs read them |
+//! | melodies (Wah / Cho / Ki played this turn) | ignored | every reader of `Commands/MelodyCmd.cs` is an in-turn hook: `Relics/ConductorsBaton.cs`, `Powers/{Lullaby,ViolentChord,Tune,SongPath}Power.cs` (`AfterCardPlayed`, `AfterApplied`) and the cards' own play and cost hooks (Coda, Cho Limbs, the melody payoffs). At the end of the turn the plan has no play left for them to price or trigger, and what they already did is in the compared state. A mid-turn comparison (draw-first, where plays follow) still compares them |
 //!
 //! Checkpoint 2, after the enemy turn, before the next turn's start:
 //!
@@ -150,9 +150,10 @@
 //! * **Ethereal cards.** A card with Ethereal that one line played (to the
 //!   discard pile) and the other left to the end of turn (exhausted) is
 //!   not a pile difference: the card is taken out of both lines' piles
-//!   (its record with it: the play's `energy_spent`), and the combat's
-//!   exhaust count with it unless Midnight (its only
-//!   reader, `Cards/Midnight.cs`) is in the fight. What counts exhausts
+//!   (its record with it: an X card's `energy_spent`; a non-X card's is
+//!   normalized for every card by [`crate::replay::canon`]), and the
+//!   combat's exhaust count with it unless Midnight (its only reader,
+//!   `Cards/Midnight.cs`) is in the fight. What counts exhausts
 //!   for the run (Joss Paper's counter) or reads the play (Banshee's Cry,
 //!   Spirit of Ash) is still compared where it lives.
 //!
@@ -893,11 +894,6 @@ fn enemy_turn(st: &mut CombatState, seed: u64, who: &str) -> Res<()> {
 
 // ─────────────────────────────── checkpoints ───────────────────────────────
 
-fn melodies(st: &CombatState) -> [bool; 3] {
-    use sts2_core::cards::CardTag;
-    [CardTag::Wah, CardTag::Cho, CardTag::Ki].map(|t| sts2_core::fool::played_this_turn(st, t))
-}
-
 /// Unspent energy outlives the turn (module doc).
 fn energy_carries(st: &CombatState) -> bool {
     st.relics.owns(RelicKind::IceCream) || st.relics.owns(RelicKind::PaelsTears)
@@ -915,15 +911,8 @@ fn checkpoint1(a: &CombatState, b: &CombatState, opts: &Opts) -> Res<Vec<String>
             better.push("energy left".into());
         }
     }
-    let (ma, mb) = (melodies(a), melodies(b));
-    for (i, name) in ["Wah", "Cho", "Ki"].iter().enumerate() {
-        if ma[i] && !mb[i] {
-            return nd(format!("B plays no {name} this turn"));
-        }
-        if mb[i] && !ma[i] {
-            better.push(format!("{name} played"));
-        }
-    }
+    // This turn's melodies are not compared (module doc): every reader
+    // is an in-turn hook, and the plan is over.
     Ok(better)
 }
 
@@ -1141,7 +1130,9 @@ fn fold_ethereal(a: &CombatState, b: &CombatState, na: &mut CombatState, nb: &mu
         n.player.exhaust.retain(|u| !fold.contains(u));
         n.player.discard.retain(|u| !fold.contains(u));
     }
-    // The play's own record on the card (`energy_spent`) goes with it.
+    // The play's own record on the card goes with it (an X card's
+    // `energy_spent`; a non-X card's the canon already zeroed:
+    // `replay::canon`).
     for &u in &fold {
         if let (Some(x), Some(y)) = (
             sts2_core::card_by_uid(&na.cards, u).copied(),
@@ -2029,5 +2020,28 @@ mod tests {
         assert_eq!(a.rng, b.rng);
         reseed(&mut b, 8);
         assert_ne!(a.run_rng.combat_targets, b.run_rng.combat_targets);
+    }
+
+    #[test]
+    fn checkpoint_1_does_not_compare_the_turns_melodies() {
+        use sts2_core::cards::CardTag;
+        let fight = || CombatState {
+            game_version: sts2_core::GameVersion::V0_114_0,
+            side: sts2_core::Side::Player,
+            ..CombatState::default()
+        };
+        // A played a Wah and a Cho this turn, B none.
+        let mut a = fight();
+        let stamp = (a.turn_number(), true);
+        let f = sts2_core::fool::fool_mut(&mut a);
+        f.melody.stamp = Some(stamp);
+        f.melody.started = [1, 1, 0];
+        f.melody.finished = [1, 1, 0];
+        assert!(sts2_core::fool::played_this_turn(&a, CardTag::Wah));
+        let b = fight();
+        assert!(!sts2_core::fool::played_this_turn(&b, CardTag::Wah));
+        let opts = Opts::default();
+        assert_eq!(checkpoint1(&a, &b, &opts).ok(), Some(Vec::new()));
+        assert_eq!(checkpoint1(&b, &a, &opts).ok(), Some(Vec::new()));
     }
 }
