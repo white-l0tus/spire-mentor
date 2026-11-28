@@ -1714,7 +1714,9 @@ fn rule_steps(
             i += 1;
         }
         if chose {
-            steps.push(json!({"action": "choose", "cards": cards}));
+            let mut c = json!({"action": "choose", "cards": cards});
+            c["label"] = json!(step_label(state, &c));
+            steps.push(c);
         }
         if until_draw && sim.cards_drawn != drawn0 && i < moves.len() {
             cut = true;
