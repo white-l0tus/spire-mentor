@@ -12,6 +12,9 @@ use sts2_advisor::instinct_advisor::{Context, ExternalBrain};
 use sts2_advisor::search::RecommendConfig;
 use sts2_alphadefect::backend::AlphaDefect;
 
+/// v32260 on purpose, not the advisor's [`MODEL_RELPATH`](sts2_alphadefect::backend::MODEL_RELPATH):
+/// the cases hold that model's picks and values (v36500 answers some boards
+/// differently).
 fn model_path() -> Option<PathBuf> {
     let p = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),

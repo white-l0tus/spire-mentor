@@ -37,12 +37,21 @@ use sts2_core::GameVersion;
 
 use crate::model::{Model, Output};
 
+/// The model's version: the one place a model swap changes (the file name,
+/// `advice.model` and the note follow it).
+macro_rules! model_version {
+    () => {
+        "v36500"
+    };
+}
+/// The model's version label (`v36500`).
+pub const MODEL_VERSION: &str = model_version!();
 /// The model, relative to the data root.
-pub const MODEL_RELPATH: &str = "data/alphadefect/fool_v32260.onnx";
+pub const MODEL_RELPATH: &str = concat!("data/alphadefect/fool_", model_version!(), ".onnx");
 /// The model's name on the wire (`advice.model`).
-pub const MODEL_NAME: &str = "alphadefect-fool-v32260";
+pub const MODEL_NAME: &str = concat!("alphadefect-fool-", model_version!());
 /// The note's brain tag.
-const NOTE_TAG: &str = "AlphaDefect v32260 (no search)";
+const NOTE_TAG: &str = concat!("AlphaDefect ", model_version!(), " (no search)");
 /// The Instinct note prefix the shared screen shaping writes.
 const INSTINCT_TAG: &str = "Instinct (e2e net, no search)";
 
@@ -2760,6 +2769,16 @@ impl ExternalBrain for AlphaDefect {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_model_names_follow_one_version() {
+        assert_eq!(
+            MODEL_RELPATH,
+            format!("data/alphadefect/fool_{MODEL_VERSION}.onnx")
+        );
+        assert_eq!(MODEL_NAME, format!("alphadefect-fool-{MODEL_VERSION}"));
+        assert!(NOTE_TAG.starts_with(&format!("AlphaDefect {MODEL_VERSION} ")));
+    }
+
     fn choice(options: &[(sts2_core::cards::CardId, bool, bool)]) -> sts2_core::CombatState {
         sts2_core::CombatState {
             pending_choice: Some(sts2_core::PendingChoice {
@@ -2848,7 +2867,7 @@ mod tests {
         };
         let mut advice = json!({
             "best": {"action": "play", "card_index": 0, "label": "card 0"},
-            "note": "AlphaDefect v32260 (no search) · combat turn",
+            "note": format!("{NOTE_TAG} · combat turn"),
             "options": [opt(0, true, 0.6), opt(1, false, 0.3)],
         });
         let plan = vec![json!({"action": "play", "card_index": 1, "label": "Deep Stretch"})];

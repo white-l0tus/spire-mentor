@@ -1,6 +1,7 @@
-//! AlphaDefect's Fool model (v32260, game v0.114.0) as an Instinct brain for
-//! SimAdvisor ([`backend::AlphaDefect`]), and the factory the AlphaDefect
-//! SimAdvisor binary registers ([`factory`]).
+//! AlphaDefect's Fool model (game v0.114.0; its version is
+//! [`backend::MODEL_VERSION`]) as an Instinct brain for SimAdvisor
+//! ([`backend::AlphaDefect`]), and the factory the AlphaDefect SimAdvisor
+//! binary registers ([`factory`]).
 //!
 //! Not a workspace member: it links the AlphaDefect adapter, a separate
 //! checkout at `../../../../fool-cloud/alphadefect-rv1/rust-adapter` (whose
@@ -13,8 +14,9 @@
 //! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 16
 //! ```
 //!
-//! The model is looked up at `data/alphadefect/fool_v32260.onnx` under the
-//! data root (`--alphadefect-model PATH` overrides). The binary is a drop-in
+//! The model is looked up at [`backend::MODEL_RELPATH`]
+//! (`data/alphadefect/fool_<version>.onnx`) under the data root
+//! (`--alphadefect-model PATH` overrides). The binary is a drop-in
 //! `SimAdvisor`: the same command line, plus the brain.
 
 pub mod backend;

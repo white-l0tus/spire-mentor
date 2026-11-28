@@ -1,4 +1,4 @@
-//! The AlphaDefect Fool model (`fool_v32260.onnx`, the single-frame export of
+//! The AlphaDefect Fool model (`fool_<version>.onnx`, the single-frame export of
 //! `experiments/advisor/framenet.py`) through tract, or through a remote
 //! batched GPU server ([`crate::remote`], `run_eval --infer remote:SOCKET`).
 //!
