@@ -13,8 +13,24 @@
 //! fight state, cloned (`--fight exact`) or sent through the engine wire
 //! (`--fight wire`). Everything the rebuild loses beyond that is measured.
 //!
+//! Surfaces: fights, card rewards, the map, rest sites, shops (with the
+//! whole `stock`, as advisor mode sends it), event pages (the player's pick
+//! fed back as a `human_action`), Neow and the Ancients' relic offers
+//! (`event_neow`, `event_ancient`), and out-of-fight deck screens
+//! (`card_select`). Candidates are compared by what they do
+//! ([`sts2_alphadefect::backend::candidate_key`]): a shop buy by its ware,
+//! a deck pick by its card. Columns: argmax agreement, total variation,
+//! the reference's mass on candidates the brain lacks, and the value
+//! head's difference.
+//!
+//! Diagnostics: `FID_TOP=N` diff keys per surface, `FID_KEY=<prefix>`
+//! prints the frames whose diff starts so, `FID_KINDS=1` every decision's
+//! kind and candidates, `FID_VALUES=1` the reference's value head,
+//! `--dump F` (`FID_DUMP_N` per surface) the requests as the mod sends them.
+//!
 //! ```text
-//! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 8
+//! cargo +1.99.1 run --release --example fidelity -- --start 2560 --count 16 \
+//!     --fight wire --block --lookahead
 //! ```
 
 use std::collections::BTreeMap;
@@ -26,7 +42,7 @@ use serde_json::{json, Value};
 use sts2_advisor::display_names::Names;
 use sts2_advisor::instinct::{combat_form, Pick};
 use sts2_advisor::instinct_advisor::{Context, ExternalBrain};
-use sts2_alphadefect::backend::{AlphaDefect, FrameCopy};
+use sts2_alphadefect::backend::{AlphaDefect, FrameCopy, Read};
 use sts2_alphadefect::model::{Model, Output};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::GameVersion;
@@ -153,6 +169,12 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
         .map(|r| {
             let id = r.to_python_name();
             let mut o = json!({"id": id});
+            if rs.wax_relics.contains(r) {
+                o["is_wax"] = json!(true);
+            }
+            if rs.melted_relics.contains(r) {
+                o["is_melted"] = json!(true);
+            }
             if let Some(&c) = rs.relic_counters.get(r) {
                 if let Some(shown) = sts2_e2e::snapshot::display_counter(id, i64::from(c)) {
                     o["counter"] = json!(shown);
@@ -216,14 +238,299 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
     });
     if let Some(r) = rs.current_room {
         env["current_room"] = json!(format!("{:?}", r.room_type));
+        // A fight an event option starts: the game's room is the fight's
+        // until the next map node (the engine keeps the event room).
+        if r.room_type == sts2_core::runstate::RoomType::Event
+            && rs.current_event.is_none()
+            && EVENT_FIGHT_FLOOR.load(std::sync::atomic::Ordering::Relaxed) == rs.total_floor
+        {
+            if let Some(c) = rm.combat.as_ref() {
+                env["current_room"] = json!(if c.is_boss {
+                    "Boss"
+                } else if c.is_elite {
+                    "Elite"
+                } else {
+                    "Monster"
+                });
+            }
+        }
     }
     env
 }
 
+/// The floor of the last fight an event started (the envelope's room).
+static EVENT_FIGHT_FLOOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-99);
+
+/// `CamelCase` as the game's `UPPER_SNAKE` entry.
+fn entry_of(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
+}
+
+/// The shop the mod sends: `options` (leave, then every buyable slot),
+/// `stock` (every slot), `purge_cost`.
+fn shop_message(rm: &RunManager, msg: &mut Value) -> Option<()> {
+    use sts2_core::shop::is_shop_entry_available;
+    let rs = &rm.run_state;
+    let inv = rm.shop_inventory()?;
+    let relics = rs.active_relics();
+    let mut options = vec![
+        json!({"index": 0, "id": "leave_shop", "action": "leave_shop",
+                                  "label": "Leave shop", "enabled": true}),
+    ];
+    let mut stock = Vec::new();
+    let mut slot = |kind: &str, base: i32, item: Value, extra: &[(&str, Value)], can: bool| {
+        let price = inv.cost(&relics, base);
+        let stocked = is_shop_entry_available(base);
+        let affordable = price <= rs.gold;
+        let mut row = json!({"kind": kind, "label": kind, "price": price, "stocked": stocked,
+                             "affordable": affordable, "item": item});
+        for (k, v) in extra {
+            row[*k] = v.clone();
+        }
+        if stocked && affordable && can {
+            let i = options.len();
+            let mut o = json!({"index": i, "id": kind, "action": kind, "label": kind,
+                               "enabled": true, "price": price, "item": row["item"].clone()});
+            for (k, v) in extra {
+                o[*k] = v.clone();
+            }
+            options.push(o);
+            // Advisor mode's stock rows name no option (the autopilot's
+            // do): the brain matches them to the options by ware and price.
+            if std::env::var("FID_STOCK_OPTION").is_ok() {
+                row["option"] = json!(i);
+            }
+        }
+        stock.push(row);
+    };
+    for (colorless, list) in [(false, &inv.cards), (true, &inv.colorless_cards)] {
+        for e in list {
+            let item = e.card.as_ref().map_or(Value::Null, |c| {
+                let mut o = card_obj(c, None);
+                o["type"] = json!(format!("{:?}", c.card_type));
+                o
+            });
+            slot(
+                "buy_card",
+                e.price,
+                item,
+                &[
+                    ("on_sale", json!(e.on_sale)),
+                    ("is_colorless", json!(colorless)),
+                ],
+                true,
+            );
+        }
+    }
+    for e in &inv.relics {
+        let item = e
+            .relic_id
+            .map_or(Value::Null, |r| json!({"id": r.to_python_name()}));
+        slot("buy_relic", e.price, item, &[], true);
+    }
+    let room = rs.potions.len() < rs.max_potion_slots.max(0) as usize;
+    for e in &inv.potions {
+        let item = e
+            .potion_kind
+            .map_or(Value::Null, |k| json!({"id": k.python_name()}));
+        slot("buy_potion", e.price, item, &[], room);
+    }
+    let mut purge = None;
+    if !inv.fake_merchant {
+        let base = if inv.removal_used {
+            sts2_core::shop::SHOP_ENTRY_SOLD_OUT_PRICE
+        } else {
+            inv.removal_cost
+        };
+        // `purge_cost`: the removal slot is among the purchasable ones.
+        let cost = inv.cost(&relics, inv.removal_cost);
+        if !inv.removal_used && cost <= rs.gold {
+            purge = Some(cost);
+        }
+        slot("remove_card", base, Value::Null, &[], true);
+    }
+    msg["options"] = Value::Array(options);
+    msg["stock"] = Value::Array(stock);
+    msg["player_gold"] = json!(rs.gold);
+    if let Some(p) = purge {
+        msg["purge_cost"] = json!(p);
+    }
+    Some(())
+}
+
+/// The event page the mod sends (`options`), Neow's and an Ancient's
+/// relic offers included: `(bucket, ())`.
+fn event_message(rm: &RunManager, msg: &mut Value) -> Option<&'static str> {
+    use sts2_core::run_manager::Phase as P;
+    let rs = &rm.run_state;
+    if rm.phase() == P::BossRelic {
+        let options: Vec<Value> = rm
+            .boss_relic_options()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let id = r.to_python_name();
+                json!({"index": i, "id": "event_choice", "action": "event_choice", "label": id,
+                       "enabled": true, "event_id": "", "text_key": "", "relic_id": id})
+            })
+            .collect();
+        msg["options"] = Value::Array(options);
+        return Some("event_ancient");
+    }
+    let ev = rs.current_event?;
+    let event_id = entry_of(ev.python_name());
+    if ev == sts2_core::events::EventId::Neow {
+        let (a, b, c) = sts2_wire::emit::run_manager::neow_offers(rm)?;
+        let options: Vec<Value> = [a, b, c]
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let id = r.to_uppercase();
+                json!({"index": i, "id": "event_choice", "action": "event_choice", "label": id,
+                       "enabled": true, "event_id": "NEOW",
+                       "text_key": format!("NEOW.pages.INITIAL.options.{id}"), "relic_id": id})
+            })
+            .collect();
+        msg["options"] = Value::Array(options);
+        return Some("event_neow");
+    }
+    let infos = sts2_wire::emit::run_manager::event_option_infos_with(rm, false);
+    let options: Vec<Value> = infos
+        .as_array()?
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let key = o["loc_key"].as_str().filter(|k| !k.is_empty()).map_or_else(
+                || {
+                    format!(
+                        "{event_id}.pages.X.options.{}",
+                        o["option_id"].as_str().unwrap_or("")
+                    )
+                },
+                str::to_string,
+            );
+            json!({"index": i, "id": "event_choice", "action": "event_choice",
+                   "label": o["label"], "enabled": o["enabled"], "event_id": event_id,
+                   "text_key": key, "relic_id": ""})
+        })
+        .collect();
+    msg["options"] = Value::Array(options);
+    msg["event_id"] = json!(event_id);
+    Some("event")
+}
+
+/// An out-of-fight deck screen the mod sends (`card_select`), from the
+/// host's candidates.
+fn card_select_message(rm: &RunManager, actions: &[RunAction], msg: &mut Value) -> Option<()> {
+    let rs = &rm.run_state;
+    let mut prompt = None;
+    let mut cards = Vec::new();
+    let mut optional = false;
+    for a in actions {
+        let v = sts2_wire::emit::run_action_to_value(a);
+        let verb = v["action"].as_str().unwrap_or("").to_string();
+        let p = match verb.as_str() {
+            "remove_deck_card" | "shop_remove_card" => "TO_REMOVE",
+            "upgrade_deck_card" | "smith_card" => "TO_UPGRADE",
+            "transform_deck_card" => "TO_TRANSFORM",
+            "enchant_deck_card" => "TO_ENCHANT",
+            "grant_deck_card" => "TO_OBTAIN",
+            _ => {
+                optional = true;
+                continue;
+            }
+        };
+        prompt.get_or_insert(p);
+        let card = if verb == "grant_deck_card" {
+            let g = rs.pending_card_grants.first()?;
+            let i = v["idx"].as_u64()? as usize;
+            match g.options.get(i) {
+                Some(c) => card_obj(c, None),
+                // The grid's confirm.
+                None => {
+                    optional = true;
+                    continue;
+                }
+            }
+        } else {
+            let k = sts2_alphadefect::backend::candidate_key(rm, a);
+            let g = k.get("deck_gone")?;
+            let mut o = json!({"id": g[0], "upgrade_level": g[1]});
+            if let Some(e) = g[2].as_array() {
+                o["enchantment"] = e[0].clone();
+                o["enchantment_amount"] = e[1].clone();
+            }
+            o
+        };
+        let mut card = card;
+        card["index"] = json!(cards.len());
+        cards.push(card);
+    }
+    let prompt = prompt?;
+    if prompt == "TO_ENCHANT" {
+        let e = rs.pending_deck_enchants.first()?;
+        msg["pending_enchantment"] = json!(entry_of(e.enchantment.python_name()));
+        msg["enchantment_amount"] = json!(e.amount);
+    }
+    let (mut min, mut max) = (usize::from(!optional), 1);
+    if prompt == "TO_OBTAIN" {
+        if let Some(g) = rs.pending_card_grants.first() {
+            // The game's grid keeps its bounds; the mod lists the cards
+            // still to pick and those taken (`selected_cards`).
+            let k = g.picked.len();
+            max = g.pick + k;
+            min = if g.min_pick > 0 { g.min_pick + k } else { 0 };
+            if k > 0 {
+                msg["selected_count"] = json!(k);
+                msg["selected_cards"] =
+                    Value::Array(g.picked.iter().map(|c| card_obj(c, None)).collect());
+            }
+        }
+    }
+    msg["prompt_key"] = json!(prompt);
+    msg["cards"] = Value::Array(cards);
+    msg["min_select"] = json!(min);
+    msg["max_select"] = json!(max);
+    msg["cancelable"] = json!(optional);
+    Some(())
+}
+
 /// The mod's request for the reference's decision, when the check covers it:
 /// `(advice_for, message)`.
-fn request(rm: &RunManager, kind: &str, seed: &str) -> Option<(&'static str, Value)> {
+fn request(
+    rm: &RunManager,
+    actions: &[RunAction],
+    kind: &str,
+    seed: &str,
+) -> Option<(&'static str, &'static str, Value)> {
     let mut msg = envelope(rm, seed);
+    let out = match kind {
+        "Shop" if rm.phase() == Phase::Shop => {
+            shop_message(rm, &mut msg)?;
+            Some(("shop", "shop", msg))
+        }
+        "Event" => {
+            let bucket = event_message(rm, &mut msg)?;
+            Some(("event", bucket, msg))
+        }
+        "CardSelect" if rm.phase() != Phase::Combat => {
+            card_select_message(rm, actions, &mut msg)?;
+            Some(("card_select", "card_select", msg))
+        }
+        _ => None,
+    };
+    if out.is_some() {
+        return out;
+    }
+    let mut msg = envelope(rm, seed);
+    let plain = |s: &'static str, m: Value| Some((s, s, m));
     match kind {
         "CardReward" => {
             if rm.card_reward_bundles().is_some() {
@@ -253,7 +560,7 @@ fn request(rm: &RunManager, kind: &str, seed: &str) -> Option<(&'static str, Val
             }
             msg["cards"] = Value::Array(cards);
             msg["can_skip"] = json!(true);
-            Some(("card_reward", msg))
+            plain("card_reward", msg)
         }
         "RestSite" => {
             let options: Vec<Value> = rm
@@ -268,7 +575,7 @@ fn request(rm: &RunManager, kind: &str, seed: &str) -> Option<(&'static str, Val
                 })
                 .collect();
             msg["options"] = Value::Array(options);
-            Some(("rest_site", msg))
+            plain("rest_site", msg)
         }
         "Map" => {
             let cur = rm.run_state.current_room.as_ref().and_then(|r| r.map_coord);
@@ -294,7 +601,7 @@ fn request(rm: &RunManager, kind: &str, seed: &str) -> Option<(&'static str, Val
                 return None;
             }
             msg["nodes"] = Value::Array(next);
-            Some(("map_select", msg))
+            plain("map_select", msg)
         }
         _ => None,
     }
@@ -315,18 +622,15 @@ struct Tally {
     /// Keys seen on frames whose argmax disagrees.
     diff_bad: BTreeMap<String, usize>,
     bad: usize,
+    /// Summed |value head difference|, and the largest (with where).
+    dv: f64,
+    dv_max: (f64, String),
 }
 
 /// Compare the brain's pick with the reference's policy over the
 /// reference's candidates: `(argmax agrees, total variation, mass of the
 /// reference's candidates the brain does not have)`.
-fn compare(ref_keys: &[Value], ref_probs: &[f64], pick: &Pick) -> (bool, f64, f64) {
-    let bk: Vec<Value> = pick
-        .decision
-        .get("classes")
-        .and_then(Value::as_array)
-        .map(|c| c.iter().map(|cl| cl["actions"][0].clone()).collect())
-        .unwrap_or_default();
+fn compare(ref_keys: &[Value], ref_probs: &[f64], bk: &[Value], pick: &Pick) -> (bool, f64, f64) {
     let mut tv = 0.0;
     let mut missing = 0.0;
     let mut used = vec![false; bk.len()];
@@ -408,7 +712,9 @@ fn main() {
     let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
     sts2_core::event_log::arm_new_combats(true);
     let model = Model::load(&args.model).expect("model");
-    let brain = AlphaDefect::new(args.model.clone()).with_lookahead(args.lookahead);
+    let brain = AlphaDefect::new(args.model.clone())
+        .with_lookahead(args.lookahead)
+        .with_keys(true);
     let names = Names::default();
     let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
     let mut ms: Vec<f64> = Vec::new();
@@ -429,6 +735,7 @@ fn main() {
         })
         .expect("new run");
         brain.reset("new seed");
+        EVENT_FIGHT_FLOOR.store(-99, std::sync::atomic::Ordering::Relaxed);
         let mut g_ref = Globals::save();
         let mut g_bk = Globals::save();
         let mut stepped = false;
@@ -492,12 +799,61 @@ fn main() {
                 if let Some(e) = sts2_wire::emit::run_manager::combat_encounter_id(rm) {
                     msg["encounter_id"] = json!(e);
                 }
+                // The live belt (the run's is synced only when the fight ends).
+                if let Some(c) = rm.combat.as_ref() {
+                    let p = &c.player;
+                    let slots = usize::from(p.potion_slots);
+                    let belt: Vec<Value> = (0..slots)
+                        .map(|i| {
+                            let held = p.potions.iter().enumerate().find(|(j, _)| {
+                                p.potion_slot_indices
+                                    .get(*j)
+                                    .map_or(*j, |&s| usize::from(s))
+                                    == i
+                            });
+                            match held {
+                                Some((_, k)) => json!({"slot": i, "id": k.python_name()}),
+                                None => json!({"slot": i, "empty": true}),
+                            }
+                        })
+                        .collect();
+                    msg["run_state"]["potions"] = Value::Array(belt);
+                    msg["run_state"]["potion_slot_count"] = json!(slots);
+                }
+                // The board's pets (`SimStateExtractor.SerializePets`).
+                if let Some(c) = rm.combat.as_ref() {
+                    let pets: Vec<Value> = c
+                        .creatures
+                        .iter()
+                        .filter(|p| {
+                            p.species.is_some()
+                                && !c.enemy_uids.contains(&sts2_core::CreatureUid(p.id))
+                        })
+                        .map(|p| {
+                            json!({"id": entry_of(p.monster_id.0), "is_alive": p.current_hp > 0,
+                                   "hp": p.current_hp, "max_hp": p.max_hp, "block": p.block,
+                                   "powers": []})
+                        })
+                        .collect();
+                    msg["pets"] = Value::Array(pets);
+                }
                 msg
             };
+            if fight_turn
+                && rm
+                    .run_state
+                    .current_room
+                    .is_some_and(|r| r.room_type == sts2_core::runstate::RoomType::Event)
+            {
+                EVENT_FIGHT_FLOOR.store(
+                    rm.run_state.total_floor,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let req = if fight_turn {
-                Some(("combat_action", fight_msg(&rm)))
+                Some(("combat_action", "combat_action", fight_msg(&rm)))
             } else {
-                request(&rm, &f.kind, &seed)
+                request(&rm, host.actions(), &f.kind, &seed)
             };
             // The mod asks on every screen: the brain sees each decision's room.
             if req.is_none() {
@@ -507,22 +863,54 @@ fn main() {
                     brain.note_request(&envelope(&rm, &seed), "other");
                 }
             }
-            let req = req.map(|(surface, mut msg)| {
+            let req = req.map(|(surface, bucket, mut msg)| {
                 if args.block {
                     msg["alphadefect"] =
                         sts2_alphadefect::overrides::from_reference(&f.frame, &rm, combat);
                 }
-                (surface, msg)
+                (surface, bucket, msg)
             });
-            if let (Some((surface, msg)), true) = (req, host.actions().len() == probs.len()) {
+            if std::env::var("FID_KINDS").is_ok() && probs.len() > 1 {
+                eprintln!(
+                    "KIND {} {:?} covered={} ev={:?} {}",
+                    f.kind,
+                    rm.phase(),
+                    req.is_some(),
+                    rm.run_state.current_event.map(|e| e.python_name()),
+                    host.actions()
+                        .iter()
+                        .map(|a| sts2_wire::emit::run_action_to_value(a).to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+            let mut event_pick_wire = None;
+            if let (Some((surface, bucket, msg)), true) = (req, host.actions().len() == probs.len())
+            {
                 let keys: Vec<Value> = host
                     .actions()
                     .iter()
-                    .map(|a| action_key(a, combat))
+                    .map(|a| {
+                        if combat && surface == "combat_action" {
+                            action_key(a, true)
+                        } else {
+                            sts2_alphadefect::backend::candidate_key(&rm, a)
+                        }
+                    })
                     .collect();
+                if bucket == "event" {
+                    event_pick_wire = host
+                        .actions()
+                        .get(out.argmax())
+                        .and_then(|a| sts2_wire::emit::run_action_to_value(a)["idx"].as_u64());
+                }
                 if let Some(file) = dump.as_mut() {
                     let n = dumped.entry(surface.to_string()).or_default();
-                    if *n < 2 && probs.len() > 1 {
+                    let cap: usize = std::env::var("FID_DUMP_N")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(2);
+                    if *n < cap && probs.len() > 1 {
                         use std::io::Write as _;
                         *n += 1;
                         request_id += 1;
@@ -541,7 +929,7 @@ fn main() {
                 brain.clear_last();
                 let t0 = std::time::Instant::now();
                 let mut log = Vec::new();
-                let got: Result<Option<(Pick, FrameCopy)>, String> = if surface == "combat_action" {
+                let got: Result<Option<(Pick, Read)>, String> = if surface == "combat_action" {
                     let c = rm.combat.as_ref().expect("fight").clone();
                     let fight = if args.fight == "wire" {
                         sts2_wire::emit::combat_state_to_value(&c)
@@ -557,7 +945,7 @@ fn main() {
                     fight.and_then(|fight| {
                         brain
                             .read_fight_state(&msg, fight, &mut log)
-                            .map(|(p, r)| Some((p, r.frame)))
+                            .map(Some)
                             .map_err(|e| e.to_string())
                     })
                 } else {
@@ -570,15 +958,36 @@ fn main() {
                     };
                     brain
                         .advise(&msg, surface, ctx, &mut log)
-                        .map(|_| brain.last().map(|(p, r)| (p, r.frame)))
+                        .map(|_| brain.last())
                         .map_err(|e| e.to_string())
                 };
                 ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                 g_bk = Globals::save();
-                let t = tallies.entry(surface.to_string()).or_default();
+                let t = tallies.entry(bucket.to_string()).or_default();
                 match got {
-                    Ok(Some((pick, bframe))) => {
-                        let diffs = frame_diff(&ref_frame, &bframe);
+                    Ok(Some((pick, read))) => {
+                        let bframe = &read.frame;
+                        let dv = (f64::from(out.value) - f64::from(read.out.value)).abs();
+                        t.dv += dv;
+                        if dv > t.dv_max.0 {
+                            t.dv_max = (dv, format!("{seed} {steps}"));
+                        }
+                        let diffs = frame_diff(&ref_frame, bframe);
+                        if let Ok(k) = std::env::var("FID_KEY") {
+                            if diffs.iter().any(|d| d.starts_with(&k)) {
+                                eprintln!(
+                                    "KEY {seed} {steps} {bucket} floor={} room={} {}",
+                                    rm.run_state.total_floor,
+                                    msg["current_room"],
+                                    diffs
+                                        .iter()
+                                        .filter(|d| d.starts_with(&k))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                );
+                            }
+                        }
                         if diffs.is_empty() {
                             t.same_frame += 1;
                         }
@@ -593,7 +1002,16 @@ fn main() {
                             *t.diff_keys.entry(k.clone()).or_default() += 1;
                             t.diff_ex.entry(k).or_insert_with(|| d.clone());
                         }
-                        let (agree, tv, miss) = compare(&keys, &probs, &pick);
+                        let bk: Vec<Value> = if surface == "combat_action" {
+                            pick.decision
+                                .get("classes")
+                                .and_then(Value::as_array)
+                                .map(|c| c.iter().map(|cl| cl["actions"][0].clone()).collect())
+                                .unwrap_or_default()
+                        } else {
+                            read.keys.clone()
+                        };
+                        let (agree, tv, miss) = compare(&keys, &probs, &bk, &pick);
                         if !agree {
                             t.bad += 1;
                             let mut seen = std::collections::BTreeSet::new();
@@ -618,7 +1036,7 @@ fn main() {
                             let best = out.argmax();
                             println!(
                                 "  {seed} step {steps} {surface}: ref {} ({:.2}) vs brain {} ({:.2}); tv {tv:.3}",
-                                keys[best], probs[best], pick.decision["classes"][pick.best]["actions"][0], pick.probs[pick.best]
+                                keys[best], probs[best], bk.get(pick.best).cloned().unwrap_or_default(), pick.probs[pick.best]
                             );
                             println!(
                                 "    frame diff: {}",
@@ -643,6 +1061,10 @@ fn main() {
             if let Err(e) = host.step(&mut rm, a) {
                 break format!("step failed: {e}");
             }
+            if let Some(i) = event_pick_wire {
+                // The player's pick on the event page (the brain's trail).
+                brain.on_human_action(&json!({"decision_type": "event", "choice": {"index": i}}));
+            }
             g_ref = Globals::save();
             stepped = true;
             steps += 1;
@@ -652,17 +1074,22 @@ fn main() {
         };
         println!("{seed}: {steps} steps, {outcome}");
     }
-    println!("\nsurface            n   agree    mean TV  unmatched  unavailable");
+    println!(
+        "\nsurface            n   agree    mean TV  unmatched  unavailable  mean|dV|  max|dV|"
+    );
     let (mut n, mut ag, mut tv) = (0, 0, 0.0);
     for (s, t) in &tallies {
         let d = t.n.max(1) as f64;
         println!(
-            "{s:<16} {:>5}  {:>6.1}%  {:>8.4}  {:>9.4}  {:>5}",
+            "{s:<16} {:>5}  {:>6.1}%  {:>8.4}  {:>9.4}  {:>5}  {:>8.4}  {:>7.3} ({})",
             t.n,
             100.0 * t.agree as f64 / d,
             t.tv / d,
             t.unmatched_mass / d,
-            t.unavailable
+            t.unavailable,
+            t.dv / d,
+            t.dv_max.0,
+            t.dv_max.1
         );
         println!(
             "    identical frames: {:.1}%",
