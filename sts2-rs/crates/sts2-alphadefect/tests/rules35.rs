@@ -10,7 +10,6 @@ use fool_alphadefect_adapter::Host;
 use serde_json::{json, Value};
 use sts2_advisor::instinct_advisor::{Context, ExternalBrain};
 use sts2_alphadefect::backend::AlphaDefect;
-use sts2_alphadefect::dominance::Verdict;
 use sts2_alphadefect::model::Model;
 use sts2_alphadefect::replay::Taken;
 use sts2_core::run_manager::{RunAction, RunManager};
@@ -66,10 +65,13 @@ fn note_history(brain: &AlphaDefect, board: &Value) {
     }
 }
 
-/// The advisor's whole answer to `board`.
+/// The advisor's whole answer to `board`, every rule's budget out of
+/// reach (these tests ask what is proven, not how fast).
 fn advise(board: &Value) -> Option<Value> {
     let path = model_path()?;
     engine();
+    std::env::set_var("STS2_RULES_BUDGET_MS", "60000");
+    std::env::set_var("STS2_RULES35_BUDGET_MS", "60000");
     let brain = AlphaDefect::new(path);
     note_history(&brain, board);
     let names = sts2_advisor::display_names::Names::default();
@@ -332,6 +334,23 @@ fn the_carry_is_proven_for_like_sadness_only() {
     }
 }
 
+/// The rules' knobs with a budget no test machine reaches: these tests
+/// ask what is proven, not how fast (the live budgets cut a slow check
+/// "not proven: budget").
+fn veto_cfg() -> sts2_alphadefect::rule_veto::Cfg {
+    sts2_alphadefect::rule_veto::Cfg {
+        budget_ms: 60_000.0,
+        ..Default::default()
+    }
+}
+
+fn over_cfg() -> sts2_alphadefect::rule_overblock::Cfg {
+    sts2_alphadefect::rule_overblock::Cfg {
+        budget_ms: 60_000.0,
+        ..Default::default()
+    }
+}
+
 // ─────────────────────────────── B: veto ───────────────────────────────
 
 #[test]
@@ -347,13 +366,7 @@ fn the_wasted_energy_potion_is_vetoed() {
         .find(|&c| name_of(&r, c).starts_with("POTION"))
         .expect("the potion");
     r.probs[potion] = 2.0;
-    let v = sts2_alphadefect::rule_veto::check(
-        &r.model,
-        &r.host,
-        &r.rm,
-        &r.probs,
-        &sts2_alphadefect::rule_veto::Cfg::default(),
-    );
+    let v = sts2_alphadefect::rule_veto::check(&r.model, &r.host, &r.rm, &r.probs, &veto_cfg());
     eprintln!("{v:?}");
     assert_eq!(v.vetoed, vec![potion], "{v:?}");
     let p = v.pick.expect("a fallback");
@@ -370,13 +383,7 @@ fn a_useful_move_is_not_vetoed() {
         let Some(r) = read(&board("rules35", prefix)) else {
             return;
         };
-        let v = sts2_alphadefect::rule_veto::check(
-            &r.model,
-            &r.host,
-            &r.rm,
-            &r.probs,
-            &sts2_alphadefect::rule_veto::Cfg::default(),
-        );
+        let v = sts2_alphadefect::rule_veto::check(&r.model, &r.host, &r.rm, &r.probs, &veto_cfg());
         eprintln!("{prefix} {}: {v:?}", name_of(&r, r.best));
         assert!(v.vetoed.is_empty() && v.pick.is_none(), "{prefix}: {v:?}");
     }
@@ -399,7 +406,7 @@ fn overblock_on(
         &r.rm,
         &r.probs,
         r.best,
-        &sts2_alphadefect::rule_overblock::Cfg::default(),
+        &over_cfg(),
     );
     eprintln!("{prefix}: model {} -> {o:#?}", name_of(&r, r.best));
     for t in &o.tried {
@@ -408,34 +415,43 @@ fn overblock_on(
     Some((r, o))
 }
 
-/// A verdict the fight-ending comparator (rules 1-2's branch) settles: the
-/// replacement wins the fight this turn.
-fn lethal_pending(v: &Verdict) -> bool {
-    matches!(v, Verdict::NotProven { reason } if reason.contains("the fight ends in line B"))
-}
-
 #[test]
-fn overblock_on_the_sleeping_matriarch_waits_for_the_comparator() {
+fn overblock_on_the_sleeping_matriarch_takes_wah_touch() {
     // 17F R3: Cho Ready+ (9 block, 4 Aim) at 11 block against a sleeping
-    // Matriarch; Wah Touch in its place makes the line deal 12 more. The
-    // gate holds, but the comparator refuses every alternative: none plays
-    // a Cho, and checkpoint 1 wants B's melodies ⊇ A's; and an alternative
-    // the model's continuation plays later is not copied twice (rules 1-2's
-    // branch skips it). Nothing may be taken.
-    let Some((_, o)) = overblock("a218") else {
+    // Matriarch; Wah Touch in its place makes the line deal 12 more. Once
+    // checkpoint 1 stopped comparing the turn's melodies (every melody
+    // reader is an in-turn hook), the Matriarch's wake-up latch was left
+    // unguarded and B no longer copies a card A's continuation plays later
+    // (`b_extra`), Wah Touch is proven dominant.
+    let Some((r, o)) = overblock("a218") else {
         return;
     };
     assert!(o.gated, "{o:?}");
-    assert!(o.pick.is_none(), "{o:?}");
-    for t in &o.tried {
-        let Verdict::NotDominant { reason } = &t.verdict else {
-            panic!("{o:?}");
-        };
-        assert!(
-            reason == "B plays no Cho this turn" || reason.starts_with("B cannot copy"),
-            "{reason}"
-        );
-    }
+    let p = o.pick.unwrap_or_else(|| panic!("{o:?}"));
+    assert!(
+        name_of(&r, p).starts_with("WAH_TOUCH"),
+        "{}",
+        name_of(&r, p)
+    );
+    assert!(
+        o.margin.as_deref().unwrap().contains("enemy #1 HP"),
+        "{o:?}"
+    );
+}
+
+#[test]
+fn the_advice_on_the_sleeping_matriarch_is_wah_touch() {
+    // The same board end to end: no rule before them fires (no lethal, the
+    // model's line reordered proves nothing better), so rule 5 crowns Wah
+    // Touch.
+    let Some(a) = advise(&board("rules35", "a218")) else {
+        return;
+    };
+    eprintln!("{}", a["dominance"]);
+    assert_eq!(a["dominance"]["rule"], "overblock", "{}", a["dominance"]);
+    let best = a["best"]["label"].as_str().unwrap();
+    assert!(best.starts_with("와 터치"), "{best}");
+    assert_eq!(a["dominance"]["replaced"], "초 준비+");
 }
 
 /// `prefix`'s board with every enemy at `hp` (no kill this turn).
@@ -466,7 +482,7 @@ fn overblock_replaces_defend_when_the_attack_does_not_kill() {
             &r.rm,
             &r.probs,
             defend,
-            &sts2_alphadefect::rule_overblock::Cfg::default(),
+            &over_cfg(),
         );
         for t in &o.tried {
             eprintln!("{prefix}  {} {:?}", name_of(&r, t.cand), t.verdict);
@@ -483,33 +499,55 @@ fn overblock_replaces_defend_when_the_attack_does_not_kill() {
 #[test]
 fn overblock_replaces_defend_on_the_non_attacking_turns() {
     // 2F R5 (Toadpole's Spiken) and 3F R3 (Seapunk's Bubble Burp): an
-    // attack in Defend's place kills. Until the fight-ending comparator
-    // lands, the kill is "not proven" here; the attack must be what the
-    // rule tries first, and nothing else may be taken.
+    // attack in Defend's place kills, and the fight-ending comparator
+    // proves the kill dominant (the fight won, nothing that outlives it
+    // worse). Rule 5 on its own takes the attack.
     for prefix in ["a29", "a48"] {
         let Some((r, o)) = overblock(prefix) else {
             return;
         };
         assert!(o.gated, "{prefix}: {o:?}");
-        let first = o.tried.first().expect("an alternative");
+        let p = o.pick.unwrap_or_else(|| panic!("{prefix}: {o:?}"));
         let st = r.rm.combat.as_ref().unwrap();
-        let ty = sts2_alphadefect::rule_veto::move_at(&r.host, &r.rm, first.cand).unwrap();
-        let Taken::Play { uid, .. } = ty else {
-            panic!()
+        let Some(Taken::Play { uid, .. }) = sts2_alphadefect::rule_veto::move_at(&r.host, &r.rm, p)
+        else {
+            panic!("{prefix}: not a play")
         };
         assert_eq!(
             sts2_core::card_by_uid(&st.cards, uid).unwrap().card_type,
-            sts2_core::cards::CardType::Attack
+            sts2_core::cards::CardType::Attack,
+            "{prefix}"
         );
-        match o.pick {
-            Some(p) => assert!(!name_of(&r, p).starts_with("DEFEND")),
-            None => assert!(
-                o.tried
-                    .iter()
-                    .all(|t| lethal_pending(&t.verdict) || !t.verdict.is_dominant()),
-                "{prefix}: {o:?}"
-            ),
-        }
+        assert!(
+            o.margin.as_deref().unwrap().contains("fight won"),
+            "{prefix}: {o:?}"
+        );
+    }
+}
+
+#[test]
+fn the_advice_on_the_non_attacking_turns_ends_the_fight() {
+    // The same boards end to end: rule 1 (lethal) runs first and finds the
+    // kill, so it is the rule that fires (rule 5 skips once
+    // `advice.dominance` is set). Either way the advice is no longer
+    // Defend but the kill.
+    for prefix in ["a29", "a48"] {
+        let Some(a) = advise(&board("rules35", prefix)) else {
+            return;
+        };
+        eprintln!("{prefix}: {}", a["dominance"]);
+        assert_eq!(
+            a["dominance"]["rule"], "lethal",
+            "{prefix}: {}",
+            a["dominance"]
+        );
+        let best = a["best"]["label"].as_str().unwrap();
+        assert!(!best.starts_with("수비"), "{prefix}: {best}");
+        assert!(
+            a["note"].as_str().unwrap().contains("lethal"),
+            "{prefix}: {}",
+            a["note"]
+        );
     }
 }
 
