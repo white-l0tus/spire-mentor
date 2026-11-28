@@ -11,6 +11,9 @@
 //! (`{"rule": "veto" | "overblock", ...}`) and the note ends with it.
 //! `advice.rules.{veto, overblock}` record every check, `timing_ms.veto` /
 //! `timing_ms.overblock` their time.
+//! It returns the rebuilt plan's line ([`crate::draw_first::Line`]) when a
+//! rule fired, for the fewest-actions pass on the plan
+//! ([`crate::rule_noop_select::apply_plan`]).
 //!
 //! It also names the plan's steps that play a card by identity only (the
 //! turn plan's `card_name`, [`crate::symmetry`]) with the advisor's names
@@ -51,7 +54,8 @@ impl Cfg {
     /// The live advisor's: both on; `STS2_RULES=off` (every rule) or
     /// `STS2_RULES35=off` turns them off, `STS2_RULES35=veto` /
     /// `overblock` keeps one. `STS2_RULES35_BUDGET_MS` sets both rules'
-    /// budgets (400 ms and 500 ms by default).
+    /// budgets (400 ms and 500 ms by default). `STS2_VETO_EQUAL=off` turns
+    /// the veto's fewest-actions tie-break off (dominated moves only).
     #[must_use]
     pub fn live() -> Self {
         let mut c = Self::default();
@@ -74,6 +78,9 @@ impl Cfg {
             Ok("veto") => c.overblock = false,
             Ok("overblock") => c.veto = false,
             _ => {}
+        }
+        if std::env::var("STS2_VETO_EQUAL").is_ok_and(|v| v == "off") {
+            c.veto_cfg.equal = false;
         }
         c
     }
@@ -240,23 +247,21 @@ pub fn apply(
     wire: &Value,
     pick: &Pick,
     names: &Names,
-) {
+) -> Option<crate::draw_first::Line> {
     if let Some(plan) = advice.get_mut("plan").and_then(Value::as_array_mut) {
         name_steps(plan, names);
     }
     let cfg = Cfg::live();
     if !cfg.veto && !cfg.overblock {
-        return;
+        return None;
     }
     // An earlier rule changed the pick: these rules read the model's.
     if advice.get("dominance").is_some_and(|d| !d.is_null()) {
-        return;
+        return None;
     }
-    let Some(first) = step_of(host, wire, state, pick.best) else {
-        return;
-    };
+    let first = step_of(host, wire, state, pick.best)?;
     if !same_move(&first, &advice["best"]) {
-        return;
+        return None;
     }
     let out = run(model, host, rm, &pick.probs, pick.best, &cfg);
     let mut rec = advice
@@ -276,6 +281,7 @@ pub fn apply(
                     "ms": r1(c.ms),
                 })).collect::<Vec<_>>(),
                 "vetoed": v.vetoed.iter().map(|&c| label_of(host, wire, state, c)).collect::<Vec<_>>(),
+                "equal": v.equal,
                 "pick": v.pick.map(|c| label_of(host, wire, state, c)),
                 "stop": v.stop,
                 "ms": r1(v.ms),
@@ -301,16 +307,11 @@ pub fn apply(
         );
     }
     advice["rules"] = Value::Object(rec);
-    let Some((rule, c)) = out.fired() else {
-        return;
-    };
-    let Some(step) = step_of(host, wire, state, c) else {
-        return;
-    };
+    let (rule, c) = out.fired()?;
+    let step = step_of(host, wire, state, c)?;
     crown(advice, &step);
-    let mut plan = crate::backend::plan_rollout(model, host, rm, state, wire, c, &step)
-        .map(|o| o.steps)
-        .unwrap_or_default();
+    let (mut plan, new_line) = crate::backend::plan_rollout(model, host, rm, state, wire, c, &step)
+        .map_or_else(|_| (Vec::new(), None), |o| (o.steps, Some(o.line)));
     if plan.is_empty() {
         plan = vec![step.clone()];
     }
@@ -323,10 +324,26 @@ pub fn apply(
             .iter()
             .map(|&x| label_of(host, wire, state, x))
             .collect();
-        let names: Vec<String> = vetoed.iter().map(py::str_of).collect();
+        // A tie is skipped (fewest actions), a dominated move vetoed.
+        let pick_names = |tie: bool| -> Vec<String> {
+            vetoed
+                .iter()
+                .zip(&v.equal)
+                .filter(|(_, &e)| e == tie)
+                .map(|(n, _)| py::str_of(n))
+                .collect()
+        };
+        let (skipped, worse) = (pick_names(true), pick_names(false));
+        let mut parts = Vec::new();
+        if !skipped.is_empty() {
+            parts.push(format!("skip: {} (no effect)", skipped.join(", ")));
+        }
+        if !worse.is_empty() {
+            parts.push(format!("vetoed: {} (worse)", worse.join(", ")));
+        }
         (
-            json!({"rule": "veto", "vetoed": vetoed, "margin": v.margin, "line": line}),
-            format!("vetoed: {} (no effect)", names.join(", ")),
+            json!({"rule": "veto", "vetoed": vetoed, "equal": v.equal, "margin": v.margin, "line": line}),
+            parts.join(" · "),
         )
     } else {
         let o = out.overblock.as_ref().expect("fired");
@@ -342,4 +359,5 @@ pub fn apply(
     if let Some(n) = advice.get("note").and_then(Value::as_str) {
         advice["note"] = json!(format!("{n} · {note}"));
     }
+    new_line
 }

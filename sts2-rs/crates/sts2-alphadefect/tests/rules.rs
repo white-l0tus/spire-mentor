@@ -52,8 +52,13 @@ fn advise(path: &std::path::Path, request: &Value, budget_ms: f64) -> Value {
         .expect("advice")
 }
 
+/// The rule that changed the move (the fewest-actions pass on the plan,
+/// `fewest_steps`, leaves `best` as it is: none for these cases).
 fn rule_of(a: &Value) -> &str {
-    a["dominance"]["rule"].as_str().unwrap_or("none")
+    match a["dominance"]["rule"].as_str() {
+        None | Some("fewest_steps") => "none",
+        Some(r) => r,
+    }
 }
 
 fn show(name: &str, a: &Value) {

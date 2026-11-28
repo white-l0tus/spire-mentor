@@ -1102,6 +1102,7 @@ impl AlphaDefect {
         annotate_combat(&mut advice, &read, &pick.probs);
         let best = get(&advice, "best").clone();
         let mut timing = json!({"model": py::round(read.ms_model, 1)});
+        let mut model_line = None;
         match plan_rollout(model, &t.host, &rm, state, &wire, pick.best, &best) {
             Ok(out) if !out.steps.is_empty() => {
                 let plan = apply_rules(
@@ -1116,11 +1117,17 @@ impl AlphaDefect {
                     &live_rules_cfg(),
                 );
                 advice["plan"] = Value::Array(plan);
+                // The line stands for the plan while no rule changed it.
+                let changed = advice.get("dominance").is_some_and(|d| !d.is_null())
+                    || advice.get("reordered").is_some_and(|d| !d.is_null());
+                if !changed {
+                    model_line = Some(out.line);
+                }
             }
             _ => {}
         }
         // Rules 3 and 5 (veto, overblock) after the rules before them.
-        crate::rules35::apply(
+        let rebuilt = crate::rules35::apply(
             &mut advice,
             &mut timing,
             model,
@@ -1131,6 +1138,18 @@ impl AlphaDefect {
             &pick,
             ctx.names,
         );
+        // Fewest actions on the plan shown: the picks and the steps that
+        // change nothing.
+        if let Some(line) = rebuilt.as_ref().or(model_line.as_ref()) {
+            crate::rule_noop_select::apply_plan(
+                &mut advice,
+                &mut timing,
+                model,
+                &t.host,
+                &rm,
+                line,
+            );
+        }
         advice["timing_ms"] = timing;
         Ok(advice)
     }
@@ -2229,6 +2248,10 @@ struct Opened {
     opener: String,
     /// The encoder's latches the choice is encoded with.
     globals: Globals,
+    /// The board the opener was replayed from (the host as it observed it)
+    /// and the opener as a move: what the fewest-actions check starts from
+    /// ([`crate::rule_noop_select`]). `None` for a turn hook's choice.
+    from: Option<(Host, RunManager, crate::draw_first::Taken)>,
 }
 
 impl AlphaDefect {
@@ -2304,6 +2327,7 @@ impl AlphaDefect {
             map,
             opener,
             globals,
+            from,
         } = opened;
         // The choice's frame, as the host encodes it (the step counters move:
         // the opener was a decision of the run).
@@ -2349,8 +2373,15 @@ impl AlphaDefect {
         // The rest of the set: the model's greedy picks on the host.
         let first_action = actions[out.argmax()];
         let mut picks: Vec<usize> = Vec::new();
+        // The picks as moves, when the model's set is whole.
+        let mut taken: Option<Vec<crate::draw_first::Taken>> = None;
         if let RunAction::CombatResolveChoice { option: Some(o) } = first_action {
             picks.push(o);
+            let uid = rm
+                .combat
+                .as_ref()
+                .and_then(|c| c.pending_choice.as_ref()?.options.get(o)?.card_uid);
+            let mut moves = vec![crate::draw_first::Taken::Pick(uid)];
             let mut h = host.clone();
             let mut sim = rm.clone();
             let open = h.step(&mut sim, out.argmax()).is_ok()
@@ -2359,10 +2390,37 @@ impl AlphaDefect {
                     .as_ref()
                     .is_some_and(|c| !c.is_over && c.pending_choice.is_some());
             if open {
-                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim, &mut Vec::new()) {
+                if let Ok(Some(more)) = greedy_choice(model, &mut h, &mut sim, &mut moves) {
                     picks.extend(more);
+                    taken = Some(moves);
                 }
+            } else {
+                taken = Some(moves);
             }
+            if uid.is_none() {
+                taken = None;
+            }
+        }
+        // Fewest actions: the smallest part of the set (none first) whose
+        // turn is equal to the model's, from the board the opener was
+        // replayed from.
+        let mut noop = None;
+        if let (Some(moves), Some((h0, rm0, opener_move))) = (&taken, &from) {
+            if let Some(cfg) = crate::rule_noop_select::Cfg::live() {
+                globals.restore();
+                let ctx = crate::dominance::Ctx::with_model(model, h0, rm0);
+                let mut unit = vec![*opener_move];
+                unit.extend(moves.iter().copied());
+                noop = Some(crate::rule_noop_select::check(&ctx, &[], &unit, &cfg));
+            }
+        }
+        let uid_of = |o: usize| {
+            rm.combat
+                .as_ref()
+                .and_then(|c| c.pending_choice.as_ref()?.options.get(o)?.card_uid)
+        };
+        if let Some(keep) = noop.as_ref().and_then(|n| n.keep.as_ref()) {
+            picks.retain(|&o| uid_of(o).is_some_and(|u| keep.contains(&u)));
         }
         // The run's host and latches stand on the choice, as after a frame
         // the run encoded.
@@ -2419,6 +2477,8 @@ impl AlphaDefect {
             .and_then(|r| r["prob"].as_f64())
             .unwrap_or_else(|| probs.get(out.argmax()).copied().unwrap_or(0.0));
         let head = format!("{NOTE_TAG} · {}", tr("in-fight select"));
+        let mut timing_noop = None;
+        let mut noop_fired = None;
         let mut note = format!(
             "{head} · {:.0}% · {:.0} ms",
             100.0 * top,
@@ -2429,10 +2489,35 @@ impl AlphaDefect {
             note.push_str(" · ");
             note.push_str(&trf("picks {cards}", &[("cards", &set.join(" + "))]));
         }
+        if let Some(n) = &noop {
+            let name = |u: sts2_core::CardUid| {
+                (0..map.len())
+                    .find(|&o| uid_of(o) == Some(u))
+                    .and_then(|o| map.get(o))
+                    .map_or_else(String::new, |&j| labels[j].clone())
+            };
+            let rec = crate::rule_noop_select::record(n, &name);
+            timing_noop = Some((rec, n.ms));
+            if let Some(keep) = &n.keep {
+                let kept: Vec<String> = keep.iter().map(|&u| name(u)).collect();
+                let dropped: Vec<String> = n.dropped().iter().map(|&u| name(u)).collect();
+                let (d, tail) = crate::rule_noop_select::fired(n, &kept, &dropped);
+                noop_fired = Some(d);
+                note.push_str(" · ");
+                note.push_str(&tail);
+            }
+        }
         let mut advice = json!({"note": note, "options": rows, "best": best,
                                 "opened_by": opener});
         advice = tag(advice, Some(&read), state, true);
         advice["timing_ms"] = json!({"model": py::round(ms_model, 1)});
+        if let Some((rec, ms)) = timing_noop {
+            advice["timing_ms"]["noop_select"] = json!(py::round(ms, 1));
+            advice["rules"] = json!({"noop_select": rec});
+        }
+        if let Some(d) = noop_fired {
+            advice["dominance"] = d;
+        }
         t.select_plan = Some(SelectPlan {
             floor,
             picks: picked.iter().map(|&j| want[j]).collect(),
@@ -2467,7 +2552,7 @@ impl AlphaDefect {
             }
         }
         let source_target = get(state, "source_target_index").as_u64();
-        Self::replay_opener(snap, want, source, source_target)
+        Self::replay_opener(snap, want, source, source_target, embedded)
     }
 
     /// A select a turn's hook opened (Toasty Mittens', Tyranny's exhaust,
@@ -2560,6 +2645,7 @@ impl AlphaDefect {
             map,
             opener: format!("hook:{kind:?}"),
             globals: Globals::save(),
+            from: None,
         })
     }
 
@@ -2596,7 +2682,33 @@ impl AlphaDefect {
         want: &[Ident],
         source: Option<&str>,
         target: Option<u64>,
+        embedded: &Value,
     ) -> Result<Opened, InstinctError> {
+        // The living enemies' HP the select's own board shows: which target
+        // the opener hit, when the mod names none (the fewest-actions check
+        // plays the turn on from it).
+        let shown_hp: Option<Vec<i64>> =
+            embedded.get("enemies").and_then(Value::as_array).map(|es| {
+                let mut v: Vec<i64> = es
+                    .iter()
+                    .filter_map(|e| get(e, "hp").as_i64())
+                    .filter(|&h| h > 0)
+                    .collect();
+                v.sort_unstable();
+                v
+            });
+        let hp_of = |rm: &RunManager| -> Option<Vec<i64>> {
+            let c = rm.combat.as_ref()?;
+            let mut v: Vec<i64> = c
+                .enemy_uids
+                .iter()
+                .filter_map(|u| c.creatures.iter().find(|x| x.id == u.0))
+                .map(|x| i64::from(x.current_hp))
+                .filter(|&h| h > 0)
+                .collect();
+            v.sort_unstable();
+            Some(v)
+        };
         let Some(st) = snap.rm.combat.as_ref() else {
             return Err(unavailable(tr(
                 "AlphaDefect has no board of this fight to replay the choice from",
@@ -2657,7 +2769,21 @@ impl AlphaDefect {
             else {
                 continue;
             };
-            if found.iter().any(|f| f.opener == opener) {
+            let from = taken_of(&snap.rm, *a).map(|t| (snap.host.clone(), snap.rm.clone(), t));
+            if let Some(at) = found.iter().position(|f| f.opener == opener) {
+                // Another target of the same opener: it stands in when only
+                // it leaves the enemies as the select shows them.
+                let fits = |r: &RunManager| shown_hp.is_some() && hp_of(r) == shown_hp;
+                if !fits(&found[at].rm) && fits(&rm) {
+                    found[at] = Opened {
+                        host,
+                        rm,
+                        map,
+                        opener,
+                        globals: snap.globals.clone(),
+                        from,
+                    };
+                }
                 continue;
             }
             found.push(Opened {
@@ -2666,6 +2792,7 @@ impl AlphaDefect {
                 map,
                 opener,
                 globals: snap.globals.clone(),
+                from,
             });
         }
         snap.globals.restore();

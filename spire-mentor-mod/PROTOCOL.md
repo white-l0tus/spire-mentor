@@ -1054,12 +1054,42 @@ no change:
   with no `card_index` (it marks nothing on the board, like a `choose`
   step).
 - **Veto a wasted move (rule 3):** when the engine proves that not making
-  the model's move dominates making it (the same turn without it, the
-  model's continuation copied, compared through the enemy turn: a potion
-  kept whose effect was lost, a play that only hurts), the move is vetoed
-  and the next-ranked move that is not takes the crown.
-  `advice.dominance = {"rule": "veto", "vetoed": [labels], "margin", "line"}`,
-  the `note` ends "vetoed: <move> (no effect)".
+  the model's move dominates making it, or equals it (the same turn without
+  it, the model's continuation copied, compared through the enemy turn: a
+  potion kept whose effect was lost, a play that only hurts, a play that
+  changes nothing such as Uproot on an enemy with no arrow), the move is
+  vetoed and the next-ranked move that is not (or the end of turn) takes
+  the crown. `advice.dominance = {"rule": "veto", "vetoed": [labels],
+  "equal": [bool per vetoed move], "margin", "line"}`, the `note` ends
+  "skip: <move> (no effect)" for a tie, "vetoed: <move> (worse)" for a
+  dominated move. `STS2_VETO_EQUAL=off` vetoes dominated moves only.
+- **Fewest actions (the tie-break policy):** *if the outcomes are equal,
+  take the line with the fewest actions.* Equal is the comparator's verdict
+  after its normalization: every relic counter (Letter Opener, Tuning Fork,
+  Pen Nib, Shuriken ...), power, pile, the play history a reader reads, the
+  discard order where something reads it and energy that carries over must
+  match, so a Skill played with Letter Opener or Tuning Fork held is not
+  equal. A potion is never equal (the belt shrinks) except Potion-Shaped
+  Rock under Petrified Toad. It is the one place a rule takes "equal" as
+  enough, in three places: rule 3 above; an in-fight choice that may take
+  zero cards (Neow's Fury's return from the discard pile, Purity, Guards,
+  Ashwater, Gambler's Brew): the smallest part of the model's picks whose
+  turn equals the model's, none first (every subset of up to 3 picks),
+  `best` `{"action": "skip"}` for none, on the `card_select` answer and on
+  the plan's `choose` step (`"cards": []`, label "select none"; the plan
+  ends at the step), `advice.dominance = {"rule": "noop_select", "kept",
+  "dropped", "margin", "line"?}`, the `note` ends "select none (picking
+  changes nothing)" or "pick only <cards> (<cards> changes nothing)"; and
+  the turn plan: a plan that ends the turn drops each step after the first,
+  from its end, whose leaving out is equal (or better),
+  `advice.dominance = {"rule": "fewest_steps", "dropped", "equal", "line"}`
+  (beside an earlier rule's as `advice.dominance.and`), the `note` ends
+  "skip: <steps> (no effect)". A dropped Ethereal pick takes strict
+  dominance: the comparator folds its exhaust against the discard pile.
+  `advice.rules.noop_select` / `advice.rules.fewest_steps` record every
+  check, `timing_ms.noop_select` / `timing_ms.fewest_steps` their time (600
+  ms budget, `STS2_NOOP_SELECT_BUDGET_MS`); `STS2_NOOP_SELECT=off` turns the
+  choice and plan passes off.
 - **Overblock (rule 5):** when the model's move is a block card the turn
   does not need (ending the turn now loses no HP) and a card of equal or
   lower cost in its place (Attacks first) is proven dominant through the

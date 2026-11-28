@@ -23,6 +23,19 @@
 //! a move that only the continuation wastes (a block potion the
 //! continuation's own block cards make redundant), never vetoes alone.
 //!
+//! **Fewest actions** ([`Cfg::equal`], on by default): the advisor's
+//! tie-break policy, "if the outcomes are equal, take the line with fewer
+//! actions". A move whose leaving out is equal to making it in every
+//! outcome ([`Verdict::is_equal`], the comparator's exact normalization:
+//! relic counters such as Letter Opener's, Tuning Fork's, Pen Nib's or
+//! Shuriken's, the powers, the piles, the discard order where something
+//! reads it, energy that carries) is skipped like a dominated one: a play
+//! that does nothing (Uproot on an enemy with no arrow in it). A potion is
+//! never equal (the belt shrinks), but for Potion-Shaped Rock under
+//! Petrified Toad, which the comparator leaves out. [`VetoOut::equal`]
+//! says which vetoes were ties ("skip: X (no effect)") and which were
+//! dominated ("vetoed: X (worse)").
+//!
 //! Every option keeps the model's probability; only the crown moves.
 
 use std::time::Instant;
@@ -51,6 +64,8 @@ pub struct VetoOut {
     pub checked: Vec<Checked>,
     /// The host candidates vetoed, in rank order.
     pub vetoed: Vec<usize>,
+    /// Per vetoed candidate: leaving it out was equal, not better.
+    pub equal: Vec<bool>,
     /// The candidate taken instead (`None`: nothing vetoed).
     pub pick: Option<usize>,
     /// The first veto's margin (what not making it keeps).
@@ -67,6 +82,8 @@ pub struct Cfg {
     pub max_checks: usize,
     /// No new check starts past this.
     pub budget_ms: f64,
+    /// Fewest actions: a move equal to its leaving out is vetoed too.
+    pub equal: bool,
     pub opts: Opts,
 }
 
@@ -75,6 +92,7 @@ impl Default for Cfg {
         Self {
             max_checks: 3,
             budget_ms: 400.0,
+            equal: true,
             opts: rule_opts(),
         }
     }
@@ -185,14 +203,17 @@ pub fn check(model: &Model, host: &Host, rm: &RunManager, probs: &[f64], cfg: &C
             break;
         }
         let t1 = Instant::now();
+        let passes = |v: &Verdict| v.is_dominant() || (cfg.equal && v.is_equal());
         let s = screen(&ctx, &[x], &[], &opts);
-        let f = s.is_dominant().then(|| full(&ctx, &[x], &[], &opts));
-        let vetoed = f.as_ref().is_some_and(Verdict::is_dominant);
+        let f = passes(&s).then(|| full(&ctx, &[x], &[], &opts));
+        let vetoed = f.as_ref().is_some_and(passes);
         if vetoed && out.margin.is_none() {
-            if let Some(Verdict::Dominant { margin }) = &f {
-                out.margin = Some(margin.clone());
-            }
+            out.margin = Some(match &f {
+                Some(Verdict::Dominant { margin }) => margin.clone(),
+                _ => "equal".into(),
+            });
         }
+        let tie = !f.as_ref().is_some_and(Verdict::is_dominant);
         out.checked.push(Checked {
             cand: c,
             screen: s,
@@ -201,6 +222,7 @@ pub fn check(model: &Model, host: &Host, rm: &RunManager, probs: &[f64], cfg: &C
         });
         if vetoed {
             out.vetoed.push(c);
+            out.equal.push(tie);
             continue;
         }
         if !out.vetoed.is_empty() {
