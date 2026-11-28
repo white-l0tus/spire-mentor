@@ -117,13 +117,12 @@ fn the_live_cases_fire_as_expected() {
             );
         }
         if got == "reorder" {
-            assert!(
-                a["note"]
-                    .as_str()
-                    .unwrap()
-                    .contains("order improved (proven no worse)"),
-                "{name}"
-            );
+            let note = if a["dominance"]["swap"].is_null() {
+                "order improved (proven no worse)"
+            } else {
+                "card swapped (proven no worse)"
+            };
+            assert!(a["note"].as_str().unwrap().contains(note), "{name}");
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

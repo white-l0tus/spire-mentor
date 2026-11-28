@@ -1035,10 +1035,18 @@ no change:
   plan, `best` its first move, `advice.dominance = {"rule": "reorder", "line",
   "margin", "retargets", "order"}`, and the `note` ends "order improved
   (proven no worse)". Both notes stay when draw first moved too.
+  The same search also tries the line with one play, card X, swapped for a
+  card Y in hand the line leaves (Y costing no more than X as the engine
+  prices them then, neither X-cost, Y without Retain or Exhaust), in every
+  order and target; one proven dominant the same way (a plain reorder first)
+  adds `"swap": {"out": X's label, "in": Y's label}` to `advice.dominance`
+  (`order` then indexes the swapped units), and the `note` ends "card
+  swapped (proven no worse)" instead. `STS2_RULES_SWAP=off` turns the swaps
+  off.
 - `advice.rules = {"lethal": {found, nodes, complete, fired, skip, potions,
   rock, potion_only, margin, search_ms, ms}, "reorder": {units, tail,
   candidates, distinct, screened, checked, dominant, fired, retargets, stop,
-  margin, ms}}` records every check; `timing_ms.lethal`, `timing_ms.reorder`
+  margin, ms, swap_candidates, swap_screened, swapped}}` records every check; `timing_ms.lethal`, `timing_ms.reorder`
   and `timing_ms.rules` (both rules and draw first) their times. One 300 ms
   budget covers them; a check past it stops with `skip`/`stop` "budget" and the
   model's pick stands. Every `prob` stays the model's.

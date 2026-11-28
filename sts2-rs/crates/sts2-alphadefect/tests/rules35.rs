@@ -444,13 +444,24 @@ fn overblock_on_the_sleeping_matriarch_takes_wah_touch() {
 
 #[test]
 fn the_advice_on_the_sleeping_matriarch_is_wah_touch() {
-    // The same board end to end: no rule before them fires (no lethal, the
-    // model's line reordered proves nothing better), so rule 5 crowns Wah
-    // Touch.
+    // The same board end to end: no lethal, and the model's line
+    // reordered proves nothing better. Rule 2's card swap (Wah Touch in for
+    // Cho Ready+) now finds what rule 5 found before it (rule 5 with the
+    // swaps off); either way Wah Touch is crowned in Cho Ready+'s place.
     let Some(a) = advise(&board("rules35", "a218")) else {
         return;
     };
     eprintln!("{}", a["dominance"]);
+    assert_eq!(a["dominance"]["rule"], "reorder", "{}", a["dominance"]);
+    assert_eq!(a["dominance"]["swap"]["out"], "초 준비+");
+    assert_eq!(a["dominance"]["swap"]["in"], "와 터치");
+    let best = a["best"]["label"].as_str().unwrap();
+    assert!(best.starts_with("와 터치"), "{best}");
+    std::env::set_var("STS2_RULES_SWAP", "off");
+    let Some(a) = advise(&board("rules35", "a218")) else {
+        return;
+    };
+    std::env::remove_var("STS2_RULES_SWAP");
     assert_eq!(a["dominance"]["rule"], "overblock", "{}", a["dominance"]);
     let best = a["best"]["label"].as_str().unwrap();
     assert!(best.starts_with("와 터치"), "{best}");

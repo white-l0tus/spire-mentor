@@ -65,6 +65,29 @@
 //! * of the dominant candidates, the closest is taken unless another
 //!   dominant one dominates it (checked as the screen is).
 //!
+//! ## Card swaps ([`Cfg::swap`])
+//!
+//! The same search also tries the line with one of its plays, card X,
+//! replaced by a card Y in hand now that no unit plays:
+//!
+//! * Y costs no more than X, both priced by the engine
+//!   (`hooks::effective_card_cost`: melodies, discounts, Snecko) in A's
+//!   fight just before X's play; neither is an X-cost card, and Y is
+//!   playable;
+//! * Y has neither Retain nor Exhaust (Ethereal is allowed): X then stays
+//!   in hand and goes to the discard pile at the end of the turn where Y
+//!   went in A, so the piles hold the same cards in both lines;
+//! * one Y per identity ([`replay::card_key`]); Y keeps X's target when it
+//!   takes one there, else its first legal target;
+//! * the swapped units are then permuted and retargeted as above (a swap
+//!   counts 1 in the distance), at most [`Cfg::max_swap_candidates`], and
+//!   screened and checked the same way, with a quota of their own. A swap
+//!   is advised only when no plain reorder dominates the model's line, or
+//!   when it dominates the reorder that does;
+//! * the proof is the same strict dominance: a swap that costs block or
+//!   energy the enemy turn shows, or moves a run-long counter (Pen Nib,
+//!   Iron Club, Shuriken ...), is not dominant.
+//!
 //! # Budget
 //!
 //! One deadline, [`Cfg::budget_ms`] from the start, holds over both rules;
@@ -96,6 +119,10 @@ pub struct Cfg {
     pub lethal_soft_ms: f64,
     pub lethal_hard_ms: f64,
     pub max_candidates: usize,
+    /// Rule 2 also tries card swaps (module doc).
+    pub swap: bool,
+    /// Swap candidates at most.
+    pub max_swap_candidates: usize,
     /// Compare energy always (the dominance check's option).
     pub energy_always: bool,
 }
@@ -111,6 +138,8 @@ impl Default for Cfg {
             lethal_soft_ms: 20.0,
             lethal_hard_ms: 200.0,
             max_candidates: 720,
+            swap: true,
+            max_swap_candidates: 1440,
             energy_always: false,
         }
     }
@@ -517,7 +546,23 @@ pub struct ReorderRec {
     pub margin: Option<String>,
     /// Why none is advised (`None` when one is).
     pub stop: Option<String>,
+    /// Swap candidates generated, and of the distinct ones, those past the
+    /// screen ([`Cfg::swap`]).
+    pub swap_candidates: usize,
+    pub swap_screened: usize,
+    /// The advised line swaps a card (`order` then indexes the swapped
+    /// units: the combined list with `out`'s unit holding `in`'s play).
+    pub swap: Option<Swap>,
     pub ms: f64,
+}
+
+/// A card swap: the play of `out` (unit `unit` of the combined list)
+/// replaced by a play of `inn`, a card in hand the model's line leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Swap {
+    pub unit: usize,
+    pub out: CardUid,
+    pub inn: CardUid,
 }
 
 /// A candidate: the units in this order, the targeted units' targets.
@@ -526,6 +571,10 @@ struct Cand {
     order: Vec<usize>,
     targets: Vec<Option<u8>>,
     dist: usize,
+    /// Targets changed from the units' own.
+    retargets: usize,
+    /// The swap its units carry (`None`: the model's units).
+    swap: Option<Swap>,
 }
 
 fn permutations(n: usize) -> Vec<Vec<usize>> {
@@ -584,8 +633,16 @@ fn moves_of(units: &[Unit], c: &Cand) -> Vec<Taken> {
         .collect()
 }
 
-/// The candidates around the model's line (module doc), closest first.
-fn candidates(start: &CombatState, units: &[Unit], cap: usize) -> Vec<Cand> {
+/// The candidates around the model's line (module doc), closest first;
+/// `base`: the distance the units already carry (1 for a swap). The
+/// model's own order and targets are left out when `base` is 0.
+fn candidates(
+    start: &CombatState,
+    units: &[Unit],
+    cap: usize,
+    base: usize,
+    swap: Option<Swap>,
+) -> Vec<Cand> {
     let n = units.len().min(MAX_PERMUTED);
     let living: Vec<u8> = start
         .enemy_uids
@@ -645,7 +702,7 @@ fn candidates(start: &CombatState, units: &[Unit], cap: usize) -> Vec<Cand> {
         order.extend(n..units.len());
         for a in &assigns {
             let changed = a.iter().zip(&orig).filter(|(x, y)| x != y).count();
-            let dist = inversions(&p) + changed;
+            let dist = base + inversions(&p) + changed;
             if dist == 0 {
                 continue;
             }
@@ -653,11 +710,112 @@ fn candidates(start: &CombatState, units: &[Unit], cap: usize) -> Vec<Cand> {
                 order: order.clone(),
                 targets: a.clone(),
                 dist,
+                retargets: changed,
+                swap,
             });
         }
     }
     out.sort_by_key(|c| c.dist);
     out.truncate(cap);
+    out
+}
+
+/// A card a swap may bring in: playable, not X-cost, neither Retain nor
+/// Exhaust.
+fn swappable_in(st: &CombatState, uid: CardUid) -> bool {
+    use sts2_core::card_effects::{card_exhausts_inst, card_retain_inst, card_unplayable_inst};
+    sts2_core::card_by_uid(&st.cards, uid).is_some_and(|c| {
+        !c.is_x_cost()
+            && c.base_cost() >= 0
+            && !card_unplayable_inst(c)
+            && !card_retain_inst(c)
+            && !card_exhausts_inst(c)
+    })
+}
+
+/// The swapped unit lists of `all` (module doc, card swaps): for each play
+/// of the line, each identity of a hand card no unit plays that may come
+/// in for it.
+fn swaps(start: &CombatState, all: &[Unit]) -> Vec<(Swap, Vec<Unit>)> {
+    let played: Vec<CardUid> = all
+        .iter()
+        .flat_map(|u| u.actions.iter())
+        .filter_map(|t| match *t {
+            Taken::Play { uid, .. } => Some(uid),
+            _ => None,
+        })
+        .collect();
+    let spare: Vec<CardUid> = start
+        .player
+        .hand
+        .iter()
+        .copied()
+        .filter(|u| !played.contains(u) && swappable_in(start, *u))
+        .collect();
+    if spare.is_empty() {
+        return Vec::new();
+    }
+    // Each spare card's legal targets at the start.
+    let targets = |uid: CardUid| -> Vec<Option<u8>> {
+        let mut v = Vec::new();
+        for a in sts2_core::legal_actions(start) {
+            if let Action::PlayCard { hand_index, target } = a {
+                if start.player.hand.get(usize::from(hand_index)) == Some(&uid)
+                    && !v.contains(&target)
+                {
+                    v.push(target);
+                }
+            }
+        }
+        v
+    };
+    let mut out = Vec::new();
+    let mut st = start.clone();
+    for (i, u) in all.iter().enumerate() {
+        if let Some(&Taken::Play { uid: x, target: xt }) = u.actions.first() {
+            let x_ok = sts2_core::card_by_uid(&st.cards, x).is_some_and(|c| !c.is_x_cost());
+            if x_ok && st.player.hand.contains(&x) {
+                let cx = sts2_core::hooks::effective_card_cost(&st, x);
+                let mut seen: Vec<String> = Vec::new();
+                for &y in &spare {
+                    if !st.player.hand.contains(&y)
+                        || sts2_core::hooks::effective_card_cost(&st, y) > cx
+                    {
+                        continue;
+                    }
+                    let key = card_key(start, y);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                    let ts = targets(y);
+                    let Some(&first) = ts.first() else {
+                        continue;
+                    };
+                    let target = if ts.contains(&xt) { xt } else { first };
+                    let mut units = all.to_vec();
+                    units[i] = Unit {
+                        actions: vec![Taken::Play { uid: y, target }],
+                        steps: 1,
+                        drew: 0,
+                    };
+                    out.push((
+                        Swap {
+                            unit: i,
+                            out: x,
+                            inn: y,
+                        },
+                        units,
+                    ));
+                }
+            }
+        }
+        for &t in &u.actions {
+            if replay::exec(&mut st, t).is_err() {
+                return out;
+            }
+        }
+    }
     out
 }
 
@@ -722,21 +880,41 @@ fn reorder_inner(
         rec.stop = Some("the model's line does not replay".into());
         return rec;
     };
-    let cands = candidates(start, &all, cfg.max_candidates);
+    let cands = candidates(start, &all, cfg.max_candidates, 0, None);
     rec.candidates = cands.len();
-    if cands.is_empty() {
+    // (candidate, its moves): the plain reorders, then the swaps.
+    let mut gen: Vec<(Cand, Vec<Taken>)> = cands
+        .into_iter()
+        .map(|c| {
+            let m = moves_of(&all, &c);
+            (c, m)
+        })
+        .collect();
+    if cfg.swap {
+        let mut sw: Vec<(Cand, Vec<Taken>)> = Vec::new();
+        for (s, su) in swaps(start, &all) {
+            for c in candidates(start, &su, cfg.max_swap_candidates, 1, Some(s)) {
+                let m = moves_of(&su, &c);
+                sw.push((c, m));
+            }
+        }
+        sw.sort_by_key(|(c, _)| c.dist);
+        sw.truncate(cfg.max_swap_candidates);
+        rec.swap_candidates = sw.len();
+        gen.extend(sw);
+    }
+    if gen.is_empty() {
         rec.stop = Some("nothing to reorder".into());
         return rec;
     }
     let a_key = key_of(&a_end);
     let mut keys = vec![a_key];
     let mut distinct = Vec::new();
-    for c in cands {
+    for (c, moves) in gen {
         if Instant::now() > deadline {
             rec.stop = Some(dominance::BUDGET.into());
             return rec;
         }
-        let moves = moves_of(&all, &c);
         let Some(end) = replayed(start, &moves) else {
             continue;
         };
@@ -765,12 +943,27 @@ fn reorder_inner(
         ..screen_opts.clone()
     };
     let final_is_screen = exact && tail.is_empty();
+    // Past the screen: up to 8 plain reorders, then up to 8 swaps.
     let mut passed: Vec<(Cand, Vec<Taken>, String)> = Vec::new();
     let mut stop = None;
+    let (mut plain, mut swapped) = (0usize, 0usize);
     for (c, moves) in &distinct {
+        let is_swap = c.swap.is_some();
+        if (is_swap && swapped >= 8) || (!is_swap && plain >= 8) {
+            if plain >= 8 && (swapped >= 8 || !cfg.swap) {
+                break;
+            }
+            continue;
+        }
         let s = dominance::dominates(&bare, &a_full, moves, &screen_opts);
         match s.verdict {
             Verdict::Dominant { margin } => {
+                if is_swap {
+                    swapped += 1;
+                    rec.swap_screened += 1;
+                } else {
+                    plain += 1;
+                }
                 rec.screened += 1;
                 passed.push((c.clone(), moves.clone(), margin));
             }
@@ -779,9 +972,6 @@ fn reorder_inner(
                 break;
             }
             _ => {}
-        }
-        if passed.len() >= 8 {
-            break;
         }
     }
     let mut dominant: Vec<(Cand, Vec<Taken>, String)> = Vec::new();
@@ -835,15 +1025,9 @@ fn reorder_inner(
         }
         best = (c.clone(), moves.clone(), margin.clone());
     }
-    let orig: Vec<Option<u8>> = all.iter().map(|u| target_of(u).flatten()).collect();
-    rec.retargets = best
-        .0
-        .targets
-        .iter()
-        .zip(&orig)
-        .filter(|(x, y)| x != y)
-        .count();
+    rec.retargets = best.0.retargets;
     rec.fired = true;
+    rec.swap = best.0.swap;
     rec.order = best.0.order.clone();
     rec.line = Some(best.1);
     rec.margin = Some(best.2);

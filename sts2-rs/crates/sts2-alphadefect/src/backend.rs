@@ -1588,7 +1588,8 @@ fn board_view(st: &sts2_core::CombatState) -> Value {
 const MAX_CHOICE_PICKS: usize = 12;
 
 /// The rules' knobs in the live advisor: every rule on, the 300 ms budget
-/// (`STS2_RULES_BUDGET_MS` overrides it; `STS2_RULES=off` turns them off).
+/// (`STS2_RULES_BUDGET_MS` overrides it; `STS2_RULES=off` turns them off,
+/// `STS2_RULES_SWAP=off` rule 2's card swaps).
 #[must_use]
 pub fn live_rules_cfg() -> crate::rules::Cfg {
     let mut cfg = crate::rules::Cfg::default();
@@ -1601,6 +1602,9 @@ pub fn live_rules_cfg() -> crate::rules::Cfg {
     if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
         cfg.lethal = false;
         cfg.reorder = false;
+    }
+    if std::env::var("STS2_RULES_SWAP").is_ok_and(|v| v == "off") {
+        cfg.swap = false;
     }
     cfg
 }
@@ -1773,7 +1777,36 @@ fn reorder_record(r: &crate::rules::ReorderRec) -> Value {
         "distinct": r.distinct, "screened": r.screened, "checked": r.checked,
         "dominant": r.dominant, "fired": r.fired, "retargets": r.retargets,
         "stop": r.stop, "margin": r.margin, "ms": py::round(r.ms, 1),
+        "swap_candidates": r.swap_candidates, "swap_screened": r.swap_screened,
+        "swapped": r.swap.is_some(),
     })
+}
+
+/// The request's name of hand card `uid` (the engine's hand mapped to the
+/// request's by `stable_idx`), else its engine id.
+fn hand_card_label(
+    st: &sts2_core::CombatState,
+    wire: &Value,
+    state: &Value,
+    uid: sts2_core::CardUid,
+) -> Value {
+    let name = st
+        .player
+        .hand
+        .iter()
+        .position(|&u| u == uid)
+        .and_then(|ei| py::list(get(wire, "deck"), "hand").get(ei).cloned())
+        .and_then(|c| get(&c, "stable_idx").as_i64())
+        .and_then(|m| usize::try_from(m).ok())
+        .and_then(|m| py::list(state, "hand").get(m).cloned())
+        .map(|h| py::str_of(get(&h, "name")))
+        .filter(|n| !n.is_empty());
+    match name {
+        Some(n) => json!(n),
+        None => {
+            json!(sts2_core::card_by_uid(&st.cards, uid).map_or("?", |c| c.card_id.to_python_name()))
+        }
+    }
 }
 
 /// Rules 1 and 2 and draw-first on the model's plan ([`crate::rules`]):
@@ -1842,7 +1875,15 @@ fn apply_rules(
                     d["margin"] = json!(x.margin);
                     d["retargets"] = json!(x.retargets);
                     d["order"] = json!(x.order);
-                    add_note(advice, tr("order improved (proven no worse)"));
+                    if let Some(s) = x.swap {
+                        d["swap"] = json!({
+                            "out": hand_card_label(st, wire, state, s.out),
+                            "in": hand_card_label(st, wire, state, s.inn),
+                        });
+                        add_note(advice, tr("card swapped (proven no worse)"));
+                    } else {
+                        add_note(advice, tr("order improved (proven no worse)"));
+                    }
                 }
                 advice["dominance"] = d;
                 plan = steps;
