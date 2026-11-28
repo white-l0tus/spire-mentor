@@ -91,6 +91,18 @@ pub fn rule_opts() -> Opts {
     }
 }
 
+/// `opts` with [`Opts::deadline`] at most `budget_ms` past `t0`: one check
+/// stops "not proven: budget" there instead of running on past the rule's
+/// budget (an earlier deadline of the caller's stands).
+#[must_use]
+pub fn with_deadline(opts: &Opts, t0: Instant, budget_ms: f64) -> Opts {
+    let end = t0 + std::time::Duration::from_secs_f64(budget_ms.max(0.0) / 1000.0);
+    Opts {
+        deadline: Some(opts.deadline.map_or(end, |d| d.min(end))),
+        ..opts.clone()
+    }
+}
+
 /// The model's candidates in rank order (probability, then index).
 #[must_use]
 pub fn ranked(probs: &[f64]) -> Vec<usize> {
@@ -147,6 +159,7 @@ pub fn check(model: &Model, host: &Host, rm: &RunManager, probs: &[f64], cfg: &C
         return out;
     }
     let ctx = Ctx::with_model(model, host, rm);
+    let opts = with_deadline(&cfg.opts, t0, cfg.budget_ms);
     for c in ranked(probs) {
         let Some(x) = move_at(host, rm, c) else {
             // The end of turn (or a move that is no play): never vetoed.
@@ -172,8 +185,8 @@ pub fn check(model: &Model, host: &Host, rm: &RunManager, probs: &[f64], cfg: &C
             break;
         }
         let t1 = Instant::now();
-        let s = screen(&ctx, &[x], &[], &cfg.opts);
-        let f = s.is_dominant().then(|| full(&ctx, &[x], &[], &cfg.opts));
+        let s = screen(&ctx, &[x], &[], &opts);
+        let f = s.is_dominant().then(|| full(&ctx, &[x], &[], &opts));
         let vetoed = f.as_ref().is_some_and(Verdict::is_dominant);
         if vetoed && out.margin.is_none() {
             if let Some(Verdict::Dominant { margin }) = &f {

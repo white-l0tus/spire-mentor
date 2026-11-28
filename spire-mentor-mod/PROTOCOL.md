@@ -1026,7 +1026,8 @@ no change:
 - **Reorder (rule 2):** otherwise, after draw first, the model's line (its
   draw-first order) is tried in other orders and with other targets; one the
   engine proves dominant (every outcome at least as good: HP, enemies' HP and
-  block, potions, melodies, everything else equal; better in one) becomes the
+  block, potions, everything else equal; better in one; the turn's melodies
+  are not compared once it ends, their readers being in-turn hooks) becomes the
   plan, `best` its first move, `advice.dominance = {"rule": "reorder", "line",
   "margin", "retargets", "order"}`, and the `note` ends "order improved
   (proven no worse)". Both notes stay when draw first moved too.
@@ -1064,6 +1065,10 @@ no change:
   Both rules keep every `prob` the model's; the plan is the model's greedy
   plan from the new move. `advice.rules.veto` / `advice.rules.overblock`
   record every check, `timing_ms.veto` / `timing_ms.overblock` their time.
+  They run only when rules 1 and 2 left the model's move standing (no
+  `advice.dominance`, `best` the argmax), each within its own budget (veto
+  400 ms, overblock 500 ms; `STS2_RULES35_BUDGET_MS` sets both): a check
+  still running at it stops "not proven: budget".
 - A surface it does not read yet (`reward_screen`, `crystal_sphere`, a
   multi-relic chest, co-op) is answered by the search with
   `advice.instinct_unavailable` set, as an Instinct fallback is.

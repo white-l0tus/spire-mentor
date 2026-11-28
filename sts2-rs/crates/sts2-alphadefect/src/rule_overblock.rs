@@ -200,6 +200,7 @@ fn run(
     }
     alts.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
     let ctx = Ctx::with_model(model, host, rm);
+    let opts = crate::rule_veto::with_deadline(&cfg.opts, t0, cfg.budget_ms);
     for (_, _, c, _) in alts {
         if out.tried.len() >= cfg.max_alts {
             out.stop = Some("cap".into());
@@ -213,7 +214,7 @@ fn run(
             continue;
         };
         let t1 = Instant::now();
-        let v = full(&ctx, &[tx], &[ty], &cfg.opts);
+        let v = full(&ctx, &[tx], &[ty], &opts);
         let won = v.is_dominant();
         if let Verdict::Dominant { margin } = &v {
             out.margin = Some(margin.clone());

@@ -50,10 +50,18 @@ impl Default for Cfg {
 impl Cfg {
     /// The live advisor's: both on; `STS2_RULES=off` (every rule) or
     /// `STS2_RULES35=off` turns them off, `STS2_RULES35=veto` /
-    /// `overblock` keeps one.
+    /// `overblock` keeps one. `STS2_RULES35_BUDGET_MS` sets both rules'
+    /// budgets (400 ms and 500 ms by default).
     #[must_use]
     pub fn live() -> Self {
         let mut c = Self::default();
+        if let Some(ms) = std::env::var("STS2_RULES35_BUDGET_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            c.veto_cfg.budget_ms = ms;
+            c.overblock_cfg.budget_ms = ms;
+        }
         if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
             c.veto = false;
             c.overblock = false;
