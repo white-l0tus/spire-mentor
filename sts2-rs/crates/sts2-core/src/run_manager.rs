@@ -2069,6 +2069,27 @@ impl RunManager {
         self.phase = Phase::Rewards;
     }
 
+    /// Put `entries` on the reward screen behind the open card pick, each at
+    /// the set position it was first listed at (`(index, reward)`), the
+    /// phase left as it is: the rewards a live set still holds while one of
+    /// its card rewards is open. The pick resolved, the screen comes back
+    /// with them, as after a card reward taken off the screen. No entries
+    /// clears the screen.
+    ///
+    /// Reconstruction surface, never call on a recorded or parity-pinned run.
+    pub fn debug_set_reward_screen(
+        &mut self,
+        entries: Vec<(usize, crate::runstate::ScreenReward)>,
+    ) {
+        self.reward_screen_must_take = false;
+        self.reward_screen = (!entries.is_empty()).then(|| {
+            entries
+                .into_iter()
+                .map(|(index, reward)| RewardScreenEntry { index, reward })
+                .collect()
+        });
+    }
+
     /// Open [`Phase::BossRelic`] offering `relics` — the post-boss relic pick,
     /// which is also how this engine models the Act 2/3 Ancient's choice.
     ///

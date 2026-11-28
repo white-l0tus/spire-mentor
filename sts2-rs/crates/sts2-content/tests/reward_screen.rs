@@ -605,3 +605,38 @@ fn neows_bones_set_must_be_taken_whole() {
         .count();
     assert_eq!(curses, 1, "the curse lands after the set");
 }
+
+/// A rebuilt card pick off the reward screen (`debug_set_reward_screen`):
+/// the set's other rewards wait behind the open pick at their set positions,
+/// and the pick resolved, the screen comes back with them.
+#[test]
+fn the_rewards_behind_an_open_card_pick_come_back_after_it() {
+    let mut rm = agent_run("REWARDSCREEN1", true);
+    let card =
+        |id| sts2_core::build_card_for_version(id, false, rm.run_state.game_version).unwrap();
+    let offer = [card(CardId::PommelStrike), card(CardId::Anger)];
+    rm.debug_open_card_offer(&offer, true, false, None);
+    rm.debug_set_reward_screen(vec![
+        (0, ScreenReward::Potion(PotionKind::FirePotion)),
+        (
+            2,
+            ScreenReward::Card(CardReward {
+                options: vec![CardId::ShrugItOff],
+                ..CardReward::empty()
+            }),
+        ),
+    ]);
+    assert_eq!(rm.phase(), Phase::CardReward, "the pick stays open");
+    let idx: Vec<usize> = rm
+        .reward_screen()
+        .unwrap()
+        .iter()
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(idx, [0, 2], "each reward keeps its set position");
+    rm.take_action(RunAction::PickCardReward { idx: Some(0) });
+    assert_eq!(rm.phase(), Phase::Rewards);
+    assert_eq!(listed(&rm).len(), 2);
+    rm.debug_set_reward_screen(Vec::new());
+    assert!(rm.reward_screen().is_none(), "no entries clears the screen");
+}
