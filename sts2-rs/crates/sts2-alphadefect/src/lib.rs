@@ -23,6 +23,7 @@ pub mod draw_first;
 pub mod model;
 pub mod overrides;
 pub mod replay;
+pub mod symmetry;
 pub mod turn_history;
 
 use std::path::Path;

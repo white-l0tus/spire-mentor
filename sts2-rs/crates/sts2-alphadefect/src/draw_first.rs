@@ -50,6 +50,12 @@
 //! not" (every later play's number is past it); and in the event log, the
 //! card an event is attributed to and a hit's blocked / unblocked split.
 //!
+//! Up to symmetry: when the exact comparison differs, the two end states
+//! may still be the same fight up to which of several identical cards is
+//! which (a random pick among them that fell on another one in the other
+//! order): [`crate::symmetry::same_end`] relabels the card uids and compares
+//! again, the hand as a multiset.
+//!
 //! A draw that would reshuffle (the draw pile holds fewer cards than D
 //! draws) is not proven: the reshuffled pile holds the cards the line
 //! already played in one order and not in the other. More than
@@ -172,7 +178,23 @@ fn run(st: &mut CombatState, units: &[&Unit]) -> Result<(), String> {
     Ok(())
 }
 
+/// The end states are the same, exactly or up to which identical card is
+/// which ([`crate::symmetry::same_end`]: a random pick among identical
+/// cards that fell on another of them in the other order).
 fn same_end(a: &CombatState, b: &CombatState, relax: bool, rows: usize) -> Result<(), String> {
+    same_end_exact(a, b, relax, rows).or_else(|e| {
+        crate::symmetry::same_end(a, b, relax, rows)
+            .then_some(())
+            .ok_or(e)
+    })
+}
+
+fn same_end_exact(
+    a: &CombatState,
+    b: &CombatState,
+    relax: bool,
+    rows: usize,
+) -> Result<(), String> {
     let (ca, cb) = (canon(a, relax), canon(b, relax));
     if ca != cb {
         return Err(format!("different end: {}", difference(&ca, &cb)));
