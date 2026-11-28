@@ -22,10 +22,12 @@ pub mod dominance;
 pub mod draw_first;
 pub mod model;
 pub mod overrides;
+#[cfg(unix)]
+pub mod remote;
 pub mod replay;
-pub mod rules;
 pub mod rule_overblock;
 pub mod rule_veto;
+pub mod rules;
 pub mod rules35;
 pub mod symmetry;
 pub mod turn_history;

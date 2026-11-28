@@ -1,17 +1,32 @@
 //! The AlphaDefect Fool model (`fool_v32260.onnx`, the single-frame export of
-//! `experiments/advisor/framenet.py`) through tract.
+//! `experiments/advisor/framenet.py`) through tract, or through a remote
+//! batched GPU server ([`crate::remote`], `run_eval --infer remote:SOCKET`).
+//!
+//! Every caller holds a `&Model` and calls [`Model::eval`]; the backend is
+//! chosen when the model is opened, so the plan rollouts, the draw-first
+//! continuation and the dominance lines all use the same one.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fool_alphadefect_adapter::obs::{self, Frame};
 use tract_onnx::prelude::*;
 
 type Plan = std::sync::Arc<TypedSimplePlan>;
 
-/// The loaded, optimized model.
+/// The loaded model: tract's optimized plan (the default, the in-game
+/// advisor's), or a connection to a remote inference server.
 #[derive(Debug)]
 pub struct Model {
-    plan: Plan,
+    backend: Backend,
+    calls: AtomicU64,
+}
+
+#[derive(Debug)]
+enum Backend {
+    Tract(Plan),
+    #[cfg(unix)]
+    Remote(crate::remote::Remote),
 }
 
 /// The model's read of one frame.
@@ -79,7 +94,72 @@ impl Model {
             .and_then(|m| m.into_optimized())
             .and_then(|m| m.into_runnable())
             .map_err(|e| format!("{e:#}"))?;
-        Ok(Self { plan })
+        Ok(Self::with(Backend::Tract(plan)))
+    }
+
+    fn with(backend: Backend) -> Self {
+        Self {
+            backend,
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Connect to a remote inference server (`gpu/infer_server.py`) on the
+    /// Unix socket at `socket`.
+    ///
+    /// A remote model never falls back: once connected, a lost server or a
+    /// failed batch ends the process with the reason on stderr (exit code
+    /// 75), so no run is played on a different model or silently degraded.
+    ///
+    /// # Errors
+    ///
+    /// No server answers at `socket`, or it speaks another frame layout (or
+    /// this is not a Unix platform).
+    pub fn remote(socket: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            crate::remote::Remote::connect(socket).map(|r| Self::with(Backend::Remote(r)))
+        }
+        #[cfg(not(unix))]
+        {
+            Err(format!(
+                "remote inference at {} needs a Unix socket",
+                socket.display()
+            ))
+        }
+    }
+
+    /// Open the model a backend spec names: `tract` (the ONNX file at
+    /// `onnx`) or `remote:SOCKET`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown spec, or the backend's own failure ([`Model::load`],
+    /// [`Model::remote`]).
+    pub fn open(spec: &str, onnx: &Path) -> Result<Self, String> {
+        match spec.split_once(':') {
+            None if spec == "tract" => Self::load(onnx),
+            Some(("remote", sock)) if !sock.is_empty() => Self::remote(Path::new(sock)),
+            _ => Err(format!(
+                "unknown inference backend {spec:?} (tract | remote:SOCKET)"
+            )),
+        }
+    }
+
+    /// The backend's name: `tract` or `remote:SOCKET`.
+    #[must_use]
+    pub fn backend(&self) -> String {
+        match &self.backend {
+            Backend::Tract(_) => "tract".into(),
+            #[cfg(unix)]
+            Backend::Remote(r) => format!("remote:{}", r.socket().display()),
+        }
+    }
+
+    /// Model evaluations so far (every backend counts its calls).
+    #[must_use]
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
     }
 
     /// Run the model on one encoded frame (privileged features zeroed).
@@ -88,67 +168,75 @@ impl Model {
     ///
     /// A frame with no candidates, or a tract failure.
     pub fn eval(&self, f: &Frame) -> Result<Output, String> {
-        let s = f.ti.len() / obs::TOK_INTS;
         let c = f.ci.len() / obs::CAND_INTS;
         if c == 0 {
             return Err("a frame with no candidates".into());
         }
-        let ints = |v: &[i32]| v.iter().map(|&x| i64::from(x)).collect::<Vec<i64>>();
-        let e = |e: tract_ndarray::ShapeError| e.to_string();
-        let inputs: TVec<TValue> = tvec!(
-            tract_ndarray::Array1::from(ints(&f.header))
-                .into_tensor()
-                .into(),
-            tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ints(&f.ti))
-                .map_err(e)?
-                .into_tensor()
-                .into(),
-            tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), f.tf.clone())
-                .map_err(e)?
-                .into_tensor()
-                .into(),
-            tract_ndarray::Array2::from_shape_vec(
-                (s, obs::TOK_PRIV),
-                vec![0f32; s * obs::TOK_PRIV]
-            )
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        match &self.backend {
+            Backend::Tract(plan) => eval_tract(plan, f),
+            #[cfg(unix)]
+            Backend::Remote(r) => Ok(r.eval(f)),
+        }
+    }
+}
+
+/// One frame through tract (privileged features zeroed).
+fn eval_tract(plan: &Plan, f: &Frame) -> Result<Output, String> {
+    let s = f.ti.len() / obs::TOK_INTS;
+    let c = f.ci.len() / obs::CAND_INTS;
+    let ints = |v: &[i32]| v.iter().map(|&x| i64::from(x)).collect::<Vec<i64>>();
+    let e = |e: tract_ndarray::ShapeError| e.to_string();
+    let inputs: TVec<TValue> = tvec!(
+        tract_ndarray::Array1::from(ints(&f.header))
+            .into_tensor()
+            .into(),
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ints(&f.ti))
             .map_err(e)?
             .into_tensor()
             .into(),
-            tract_ndarray::Array2::from_shape_vec((c, obs::CAND_INTS), ints(&f.ci))
-                .map_err(e)?
-                .into_tensor()
-                .into(),
-            tract_ndarray::Array2::from_shape_vec((c, obs::CAND_FEATS), f.cf.clone())
-                .map_err(e)?
-                .into_tensor()
-                .into(),
-        );
-        let out = self.plan.run(inputs).map_err(|e| format!("{e:#}"))?;
-        let view = |i: usize| -> Result<Vec<f32>, String> {
-            Ok(out[i]
-                .to_plain_array_view::<f32>()
-                .map_err(|e| format!("{e:#}"))?
-                .iter()
-                .copied()
-                .collect())
-        };
-        let logits = view(0)?;
-        let value = view(1)?.first().copied().unwrap_or(0.0);
-        let aux = view(2)?;
-        let fh = view(3)?;
-        if logits.len() != c || fh.len() != c * 5 || aux.len() != 2 {
-            return Err(format!(
-                "model output shapes: {} logits, {} fh, {} aux for {c} candidates",
-                logits.len(),
-                fh.len(),
-                aux.len()
-            ));
-        }
-        Ok(Output {
-            logits,
-            value,
-            aux: [aux[0], aux[1]],
-            fh: fh.as_chunks::<5>().0.to_vec(),
-        })
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), f.tf.clone())
+            .map_err(e)?
+            .into_tensor()
+            .into(),
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_PRIV), vec![0f32; s * obs::TOK_PRIV])
+            .map_err(e)?
+            .into_tensor()
+            .into(),
+        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_INTS), ints(&f.ci))
+            .map_err(e)?
+            .into_tensor()
+            .into(),
+        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_FEATS), f.cf.clone())
+            .map_err(e)?
+            .into_tensor()
+            .into(),
+    );
+    let out = plan.run(inputs).map_err(|e| format!("{e:#}"))?;
+    let view = |i: usize| -> Result<Vec<f32>, String> {
+        Ok(out[i]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("{e:#}"))?
+            .iter()
+            .copied()
+            .collect())
+    };
+    let logits = view(0)?;
+    let value = view(1)?.first().copied().unwrap_or(0.0);
+    let aux = view(2)?;
+    let fh = view(3)?;
+    if logits.len() != c || fh.len() != c * 5 || aux.len() != 2 {
+        return Err(format!(
+            "model output shapes: {} logits, {} fh, {} aux for {c} candidates",
+            logits.len(),
+            fh.len(),
+            aux.len()
+        ));
     }
+    Ok(Output {
+        logits,
+        value,
+        aux: [aux[0], aux[1]],
+        fh: fh.as_chunks::<5>().0.to_vec(),
+    })
 }

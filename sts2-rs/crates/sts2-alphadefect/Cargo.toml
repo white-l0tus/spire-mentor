@@ -26,6 +26,10 @@ path = "examples/fidelity.rs"
 name = "run_eval"
 path = "examples/run_eval.rs"
 
+[[example]]
+name = "infer_check"
+path = "examples/infer_check.rs"
+
 [dependencies]
 sts2-core = { path = "../sts2-core" }
 sts2-content = { path = "../sts2-content" }
