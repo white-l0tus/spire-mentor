@@ -23,6 +23,7 @@ pub mod ad_live;
 pub mod ad_search;
 pub mod ad_world;
 pub mod backend;
+pub mod choice_order;
 pub mod dominance;
 pub mod draw_first;
 pub mod model;

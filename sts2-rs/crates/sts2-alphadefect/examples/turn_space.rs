@@ -94,6 +94,8 @@ struct Walk {
     /// `potion_order` pruning (None: every potion action anywhere)
     rules: Option<PotionRules>,
     free_cap: Option<u8>,
+    /// `choice_order`: one pick per outcome on selection screens
+    choice: bool,
     edges: usize,
     leaves: BTreeMap<&'static str, usize>,
     max_depth: usize,
@@ -213,6 +215,9 @@ impl Walk {
             if !self.potions && is_potion(&a) {
                 continue;
             }
+            if self.choice && !sts2_alphadefect::choice_order::allowed(s, &a) {
+                continue;
+            }
             let next = match &self.rules {
                 Some(r) => match ph.step(r, s, &a, self.free_cap) {
                     Some(n) => n,
@@ -262,7 +267,7 @@ impl Walk {
             if let Some(k) = kind {
                 if k == "won" {
                     self.won = true;
-                } else if k.starts_with("chance") && self.rules.is_some() {
+                } else if k.starts_with("chance") && (self.rules.is_some() || self.choice) {
                     self.chance_states
                         .entry(sts2_core::tt_hash_v2(&c))
                         .or_insert_with(|| features(&c));
@@ -282,6 +287,9 @@ impl Walk {
 #[derive(Clone, Copy)]
 enum Mode {
     None,
+    NoneChoice,
+    RulesChoice,
+    RulesChoiceCap1,
     All,
     Rules,
     RulesCap1,
@@ -290,12 +298,19 @@ enum Mode {
 fn measure(st: &CombatState, mode: Mode, cap: usize, seed: u64) -> (Value, Walk) {
     let mut root = st.clone();
     sts2_core::blindfold::belief_root(&mut root, seed);
-    let rules =
-        matches!(mode, Mode::Rules | Mode::RulesCap1).then(|| PotionRules::for_state(&root));
+    let rules = matches!(
+        mode,
+        Mode::Rules | Mode::RulesCap1 | Mode::RulesChoice | Mode::RulesChoiceCap1
+    )
+    .then(|| PotionRules::for_state(&root));
     let mut w = Walk {
         cap,
-        potions: !matches!(mode, Mode::None),
-        free_cap: matches!(mode, Mode::RulesCap1).then_some(1),
+        potions: !matches!(mode, Mode::None | Mode::NoneChoice),
+        free_cap: matches!(mode, Mode::RulesCap1 | Mode::RulesChoiceCap1).then_some(1),
+        choice: matches!(
+            mode,
+            Mode::NoneChoice | Mode::RulesChoice | Mode::RulesChoiceCap1
+        ),
         rules,
         ..Walk::default()
     };
@@ -402,7 +417,11 @@ fn play(
                 if turns.is_multiple_of(args.stride.max(1)) {
                     measured += 1;
                     let s = u64::from(sts2_alphadefect::ad_search::decision_seed(seed, turns));
-                    let (without, _) = measure(c, Mode::None, args.cap, s);
+                    let (without, nw) = measure(c, Mode::None, args.cap, s);
+                    let (without_c, nwc) = measure(c, Mode::NoneChoice, args.cap, s);
+                    let loss_none_choice =
+                        (!nw.capped && !nwc.capped && nw.end_states.len() <= 50_000)
+                            .then(|| loss(&nw, &nwc, 200));
                     let has_potion = !c.player.potions.is_empty();
                     let (with, full) = measure(c, Mode::All, args.cap, s);
                     let (rules, rw) = measure(c, Mode::Rules, args.cap, s);
@@ -411,6 +430,12 @@ fn play(
                         has_potion && !full.capped && !rw.capped && full.end_states.len() <= 50_000;
                     let loss_rules = comparable.then(|| loss(&full, &rw, 200));
                     let loss_rules1 = (comparable && !rw1.capped).then(|| loss(&full, &rw1, 200));
+                    let (rules_c, rwc) = measure(c, Mode::RulesChoice, args.cap, s);
+                    let (rules_c1, rwc1) = measure(c, Mode::RulesChoiceCap1, args.cap, s);
+                    let loss_rules_choice =
+                        (comparable && !rwc.capped).then(|| loss(&full, &rwc, 200));
+                    let loss_rules_choice1 =
+                        (comparable && !rwc1.capped).then(|| loss(&full, &rwc1, 200));
                     let rec = json!({
                         "seed": seed, "idx": idx, "room": room, "act": header[hdr::ACT], "floor": header[hdr::FLOOR],
                         "turn": c.turn_number(), "hand": c.player.hand.len(), "energy": c.player.energy,
@@ -419,6 +444,9 @@ fn play(
                         "with_potions": with, "no_potions": without, "rules": rules, "rules_cap1": rules1,
                         "potion_kinds": c.player.potions.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
                         "loss_rules": loss_rules, "loss_rules_cap1": loss_rules1,
+                        "no_potions_choice": without_c, "rules_choice": rules_c, "rules_choice_cap1": rules_c1,
+                        "loss_none_choice": loss_none_choice, "loss_rules_choice": loss_rules_choice,
+                        "loss_rules_choice_cap1": loss_rules_choice1,
                     });
                     writeln!(out, "{rec}").expect("write");
                 }
