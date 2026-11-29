@@ -38,6 +38,7 @@ pub mod rule_overblock;
 pub mod rule_veto;
 pub mod rules;
 pub mod rules35;
+pub mod segment;
 pub mod symmetry;
 pub mod turn_history;
 
