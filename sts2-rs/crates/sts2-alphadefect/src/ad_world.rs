@@ -39,6 +39,69 @@ use sts2_core::DotNetRng as Rng;
 
 use crate::ad_search::Worlds;
 
+/// Where the worlds' time goes (`STS2_AD_PROF=1`): nanoseconds and calls
+/// per part, summed over the process. Off, every probe is one branch.
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    /// The parts, in [`PARTS`] order.
+    pub const PARTS: [&str; 10] = [
+        "clone_rm",
+        "clone_host",
+        "globals",
+        "reseed",
+        "step_play",
+        "step_end_turn",
+        "step_other",
+        "observe",
+        "clone_combat",
+        "start_total",
+    ];
+    pub const CLONE_RM: usize = 0;
+    pub const CLONE_HOST: usize = 1;
+    pub const GLOBALS: usize = 2;
+    pub const RESEED: usize = 3;
+    pub const STEP_PLAY: usize = 4;
+    pub const STEP_END: usize = 5;
+    pub const STEP_OTHER: usize = 6;
+    pub const OBSERVE: usize = 7;
+    pub const CLONE_COMBAT: usize = 8;
+    pub const START: usize = 9;
+
+    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+    #[must_use]
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("STS2_AD_PROF").is_ok_and(|v| v == "1"))
+    }
+
+    /// Run `f`, its time added to `part` when profiling.
+    pub fn time<T>(part: usize, f: impl FnOnce() -> T) -> T {
+        if !on() {
+            return f();
+        }
+        let t = Instant::now();
+        let out = f();
+        NS[part].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        N[part].fetch_add(1, Relaxed);
+        out
+    }
+
+    /// (part, total ns, calls), the counters read and zeroed.
+    #[must_use]
+    pub fn take() -> Vec<(&'static str, u64, u64)> {
+        PARTS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (*p, NS[i].swap(0, Relaxed), N[i].swap(0, Relaxed)))
+            .collect()
+    }
+}
+
 /// Redraw the hidden future of `rm` from `seed` (see the module docs).
 pub fn reseed(rm: &mut RunManager, seed: u32) {
     let s = splitmix64(u64::from(seed) ^ 0xAD5E_ED00_0000_0000);
@@ -106,16 +169,26 @@ impl Drop for EngineWorlds<'_> {
 /// Take candidate `i`, then every single-candidate frame after it, as the
 /// original's `auto_single` does: the frames received, counted.
 fn advance(host: &mut Host, rm: &mut RunManager, i: usize) -> Result<(HostFrame, usize), String> {
-    host.step(rm, i)?;
+    timed_step(host, rm, i)?;
     let mut n = 1;
     loop {
-        let f = host.observe(rm, true)?;
+        let f = prof::time(prof::OBSERVE, || host.observe(rm, true))?;
         if f.choices.len() != 1 || f.frame.header[crate::ad_search::hdr::DONE] != 0 {
             return Ok((f, n));
         }
-        host.step(rm, 0)?;
+        timed_step(host, rm, 0)?;
         n += 1;
     }
+}
+
+fn timed_step(host: &mut Host, rm: &mut RunManager, i: usize) -> Result<(), String> {
+    use sts2_core::run_manager::RunAction as A;
+    let part = match host.actions().get(i) {
+        Some(A::EndTurn) => prof::STEP_END,
+        Some(A::PlayCard { .. }) => prof::STEP_PLAY,
+        _ => prof::STEP_OTHER,
+    };
+    prof::time(part, || host.step(rm, i))
 }
 
 fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -126,28 +199,35 @@ impl Worlds for EngineWorlds<'_> {
     type W = World;
 
     fn start(&mut self, seed: u32, first: usize) -> Result<World, String> {
-        let mut rm = self.rm.clone();
-        let mut host = self.host.clone();
-        self.root.restore();
-        if !self.oracle {
-            reseed(&mut rm, seed);
-        }
-        let (frame, steps) = guarded(|| advance(&mut host, &mut rm, first))?;
-        Ok(World {
-            rm,
-            host,
-            globals: Globals::save(),
-            frame,
-            steps,
+        prof::time(prof::START, || {
+            if prof::on() {
+                // What a fight-only copy would cost (measured, not used).
+                let c = prof::time(prof::CLONE_COMBAT, || self.rm.combat.clone());
+                drop(c);
+            }
+            let mut rm = prof::time(prof::CLONE_RM, || self.rm.clone());
+            let mut host = prof::time(prof::CLONE_HOST, || self.host.clone());
+            prof::time(prof::GLOBALS, || self.root.restore());
+            if !self.oracle {
+                prof::time(prof::RESEED, || reseed(&mut rm, seed));
+            }
+            let (frame, steps) = guarded(|| advance(&mut host, &mut rm, first))?;
+            Ok(World {
+                rm,
+                host,
+                globals: prof::time(prof::GLOBALS, Globals::save),
+                frame,
+                steps,
+            })
         })
     }
 
     fn step(&mut self, w: &mut World, i: usize) -> Result<(), String> {
-        w.globals.restore();
+        prof::time(prof::GLOBALS, || w.globals.restore());
         let (frame, n) = guarded(|| advance(&mut w.host, &mut w.rm, i))?;
         w.frame = frame;
         w.steps += n;
-        w.globals = Globals::save();
+        w.globals = prof::time(prof::GLOBALS, Globals::save);
         Ok(())
     }
 

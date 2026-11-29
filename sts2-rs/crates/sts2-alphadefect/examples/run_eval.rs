@@ -1023,6 +1023,14 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "rules": rules,
         "rules35": if args.veto || args.overblock { r35.to_value() } else { Value::Null },
         "ad": if args.ad { ad.to_value() } else { Value::Null },
+        "ad_prof": if sts2_alphadefect::ad_world::prof::on() {
+            json!(sts2_alphadefect::ad_world::prof::take()
+                .into_iter()
+                .map(|(p, ns, n)| (p.to_string(), json!([ns, n])))
+                .collect::<serde_json::Map<_, _>>())
+        } else {
+            Value::Null
+        },
         "time": tm.to_value(),
         "death": death,
         "bosses": bosses,
