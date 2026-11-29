@@ -5,7 +5,9 @@
 //! The root is the fight state seen through `blindfold::belief_root`, so a
 //! draw from the unknown part of the pile (and every other random roll)
 //! consumes an RNG stream: a step whose `rng_fingerprint` moves is a chance
-//! point, and the walk stops there. Equal states (`state_hash`) are merged.
+//! point, and the walk stops there. Equal states (`tt_hash_v2`: it keys the
+//! potion belt and the player's powers as the game holds them, which
+//! `state_hash` does not) are merged.
 //!
 //! Per turn: distinct states, edges, the action sequences they stand for,
 //! the leaves by kind (end turn, chance after a draw, other chance, fight
@@ -26,7 +28,8 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::hdr;
 use sts2_alphadefect::model::Model;
-use sts2_core::run_manager::Phase;
+use sts2_alphadefect::potion_order::{Phase, PotionRules};
+use sts2_core::run_manager::Phase as RunPhase;
 use sts2_core::{Action, CombatPhase, CombatState, StepResult};
 
 struct Args {
@@ -79,10 +82,18 @@ fn parse() -> Args {
 
 #[derive(Default)]
 struct Walk {
-    /// state hash -> action sequences from it to a leaf
+    /// (state, phase) key -> action sequences from it to a leaf
     memo: BTreeMap<u64, f64>,
-    /// distinct states that can end the turn
-    end_states: BTreeSet<u64>,
+    /// distinct states that can end the turn, with their outcome features
+    end_states: BTreeMap<u64, Vec<i32>>,
+    /// the states right after a chance point, with their features (a kept
+    /// walk's line may stop there: it still covers what it beats)
+    chance_states: BTreeMap<u64, Vec<i32>>,
+    /// some line wins the fight this turn
+    won: bool,
+    /// `potion_order` pruning (None: every potion action anywhere)
+    rules: Option<PotionRules>,
+    free_cap: Option<u8>,
     edges: usize,
     leaves: BTreeMap<&'static str, usize>,
     max_depth: usize,
@@ -92,17 +103,100 @@ struct Walk {
 }
 
 fn is_potion(a: &Action) -> bool {
-    matches!(
-        a,
-        Action::DrinkPotion { .. } | Action::UsePotion { .. } | Action::DrinkPotionAtAlly { .. }
-    ) || format!("{a:?}").contains("Potion")
+    sts2_alphadefect::potion_order::is_potion_action(a)
+}
+
+/// What a turn's end state is worth, each component "higher is better", for
+/// the dominance check (an end state the pruning drops is covered when a kept
+/// one is at least as good in every component).
+fn features(s: &CombatState) -> Vec<i32> {
+    use sts2_core::PowerKind as P;
+    let enemy = |k: Option<P>| -> i32 {
+        s.enemy_uids
+            .iter()
+            .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
+            .filter(|c| c.current_hp > 0)
+            .map(|c| match k {
+                None => c.current_hp,
+                Some(k) => c
+                    .powers
+                    .iter()
+                    .filter_map(|&p| {
+                        s.powers
+                            .get_by_id(p.0)
+                            .filter(|p| p.kind == k)
+                            .map(|p| p.amount)
+                    })
+                    .sum(),
+            })
+            .sum()
+    };
+    let alive = s
+        .enemy_uids
+        .iter()
+        .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
+        .filter(|c| c.current_hp > 0)
+        .count() as i32;
+    let enemy_block: i32 = s
+        .enemy_uids
+        .iter()
+        .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
+        .filter(|c| c.current_hp > 0)
+        .map(|c| c.block)
+        .sum();
+    let mut v = vec![
+        -enemy(None),
+        -alive,
+        -enemy(Some(P::Strength)),
+        -enemy_block,
+    ];
+    for k in [
+        P::Vulnerable,
+        P::Weak,
+        P::Poison,
+        P::Doom,
+        P::Demise,
+        P::Shrink,
+    ] {
+        v.push(enemy(Some(k)));
+    }
+    v.extend([
+        s.player.current_hp,
+        s.player.block,
+        s.player.potions.len() as i32,
+        i32::from(s.player.stars),
+        i32::from(s.player.orbs.capacity),
+    ]);
+    for k in [
+        P::Strength,
+        P::Dexterity,
+        P::Focus,
+        P::Plating,
+        P::Thorns,
+        P::Regen,
+        P::Intangible,
+        P::Buffer,
+        P::Ritual,
+        P::Metallicize,
+    ] {
+        v.push(s.player_power_amount(k));
+    }
+    v
 }
 
 impl Walk {
     /// The action sequences from `s` (depth `d`) to a leaf; every distinct
     /// state walked once.
-    fn walk(&mut self, s: &CombatState, d: usize) -> f64 {
-        let key = sts2_core::state_hash(s);
+    fn walk(&mut self, s: &CombatState, d: usize, ph: Phase) -> f64 {
+        let sh = sts2_core::tt_hash_v2(s);
+        let key = if self.rules.is_some() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (sh, ph).hash(&mut h);
+            h.finish()
+        } else {
+            sh
+        };
         if let Some(&n) = self.memo.get(&key) {
             return n;
         }
@@ -119,9 +213,16 @@ impl Walk {
             if !self.potions && is_potion(&a) {
                 continue;
             }
+            let next = match &self.rules {
+                Some(r) => match ph.step(r, s, &a, self.free_cap) {
+                    Some(n) => n,
+                    None => continue,
+                },
+                None => ph,
+            };
             self.edges += 1;
             if a == Action::EndTurn {
-                self.end_states.insert(key);
+                self.end_states.entry(sh).or_insert_with(|| features(s));
                 *self.leaves.entry("end_turn").or_default() += 1;
                 total += 1.0;
                 continue;
@@ -159,32 +260,82 @@ impl Walk {
                     .then_some("turn_over")
             });
             if let Some(k) = kind {
+                if k == "won" {
+                    self.won = true;
+                } else if k.starts_with("chance") && self.rules.is_some() {
+                    self.chance_states
+                        .entry(sts2_core::tt_hash_v2(&c))
+                        .or_insert_with(|| features(&c));
+                }
                 *self.leaves.entry(k).or_default() += 1;
                 total += 1.0;
                 continue;
             }
-            total += self.walk(&c, d + 1);
+            total += self.walk(&c, d + 1, next);
         }
         self.memo.insert(key, total);
         total
     }
 }
 
-fn measure(st: &CombatState, potions: bool, cap: usize, seed: u64) -> Value {
+/// How to treat potions in a walk.
+#[derive(Clone, Copy)]
+enum Mode {
+    None,
+    All,
+    Rules,
+    RulesCap1,
+}
+
+fn measure(st: &CombatState, mode: Mode, cap: usize, seed: u64) -> (Value, Walk) {
     let mut root = st.clone();
     sts2_core::blindfold::belief_root(&mut root, seed);
+    let rules =
+        matches!(mode, Mode::Rules | Mode::RulesCap1).then(|| PotionRules::for_state(&root));
     let mut w = Walk {
         cap,
-        potions,
+        potions: !matches!(mode, Mode::None),
+        free_cap: matches!(mode, Mode::RulesCap1).then_some(1),
+        rules,
         ..Walk::default()
     };
     let t = Instant::now();
-    let paths = w.walk(&root, 0);
-    json!({
+    let paths = w.walk(&root, 0, Phase::default());
+    let v = json!({
         "states": w.memo.len(), "edges": w.edges, "paths": paths, "end_states": w.end_states.len(),
         "leaves": w.leaves, "max_depth": w.max_depth, "capped": w.capped,
         "ms": (t.elapsed().as_secs_f64() * 1e4).round() / 10.0,
-    })
+        "demoted": w.rules.as_ref().map(|r| r.reasons.clone()),
+    });
+    (v, w)
+}
+
+/// The end states of `full` that `kept` lacks, and how many of a sample of
+/// them no kept end state covers (at least as good in every feature).
+fn loss(full: &Walk, kept: &Walk, sample: usize) -> Value {
+    let lost: Vec<&Vec<i32>> = full
+        .end_states
+        .iter()
+        .filter(|(h, _)| !kept.end_states.contains_key(h))
+        .map(|(_, f)| f)
+        .collect();
+    let step = (lost.len() / sample.max(1)).max(1);
+    let checked: Vec<&&Vec<i32>> = lost.iter().step_by(step).take(sample).collect();
+    let covers = |f: &Vec<i32>, pool: &BTreeMap<u64, Vec<i32>>| {
+        pool.values()
+            .any(|k| k.iter().zip(f.iter()).all(|(a, b)| a >= b))
+    };
+    // A kept line that wins the fight covers every end state.
+    let by_end = checked
+        .iter()
+        .filter(|f| !kept.won && !covers(f, &kept.end_states))
+        .count();
+    let uncovered = checked
+        .iter()
+        .filter(|f| !kept.won && !covers(f, &kept.end_states) && !covers(f, &kept.chance_states))
+        .count();
+    json!({"full_end": full.end_states.len(), "lost": lost.len(), "checked": checked.len(),
+           "uncovered_by_end": by_end, "uncovered": uncovered, "kept_won": kept.won})
 }
 
 #[allow(clippy::too_many_lines)]
@@ -228,7 +379,7 @@ fn play(
             break;
         }
         let fighting =
-            rm.phase() == Phase::Combat && rm.combat.as_ref().is_some_and(|c| !c.is_over);
+            rm.phase() == RunPhase::Combat && rm.combat.as_ref().is_some_and(|c| !c.is_over);
         if fighting && !in_fight {
             let c = rm.combat.as_ref().expect("fight");
             room = if c.is_boss {
@@ -251,14 +402,23 @@ fn play(
                 if turns.is_multiple_of(args.stride.max(1)) {
                     measured += 1;
                     let s = u64::from(sts2_alphadefect::ad_search::decision_seed(seed, turns));
-                    let with = measure(c, true, args.cap, s);
-                    let without = measure(c, false, args.cap, s);
+                    let (without, _) = measure(c, Mode::None, args.cap, s);
+                    let has_potion = !c.player.potions.is_empty();
+                    let (with, full) = measure(c, Mode::All, args.cap, s);
+                    let (rules, rw) = measure(c, Mode::Rules, args.cap, s);
+                    let (rules1, rw1) = measure(c, Mode::RulesCap1, args.cap, s);
+                    let comparable =
+                        has_potion && !full.capped && !rw.capped && full.end_states.len() <= 50_000;
+                    let loss_rules = comparable.then(|| loss(&full, &rw, 200));
+                    let loss_rules1 = (comparable && !rw1.capped).then(|| loss(&full, &rw1, 200));
                     let rec = json!({
                         "seed": seed, "idx": idx, "room": room, "act": header[hdr::ACT], "floor": header[hdr::FLOOR],
                         "turn": c.turn_number(), "hand": c.player.hand.len(), "energy": c.player.energy,
                         "draw_pile": c.player.draw.len(), "deck": c.player.draw.len() + c.player.hand.len() + c.player.discard.len() + c.player.exhaust.len(),
                         "potions": c.player.potions.len(), "enemies": c.enemy_uids.len(),
-                        "with_potions": with, "no_potions": without,
+                        "with_potions": with, "no_potions": without, "rules": rules, "rules_cap1": rules1,
+                        "potion_kinds": c.player.potions.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
+                        "loss_rules": loss_rules, "loss_rules_cap1": loss_rules1,
                     });
                     writeln!(out, "{rec}").expect("write");
                 }

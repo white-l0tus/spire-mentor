@@ -27,6 +27,7 @@ pub mod dominance;
 pub mod draw_first;
 pub mod model;
 pub mod overrides;
+pub mod potion_order;
 #[cfg(unix)]
 pub mod remote;
 pub mod replay;
