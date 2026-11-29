@@ -2389,30 +2389,80 @@ pub fn card_rarity_rank_csharp_in(card_id: CardId, version: sts2_core::GameVersi
 }
 
 /// The [`super::types::CardSpec`] registered for `card_id`, or `None` for an
-/// id with no spec in any of the seven slices. Linear scan over the static
-/// tables — fine for the low-frequency deck-management predicates below;
-/// do NOT call it per-card in a combat inner loop.
+/// id with no spec in any of the slices.
+///
+/// The factories are pure (static tables, no game state), so one `OnceLock`
+/// index built in the same slice order with first-match-wins replays the
+/// original linear scan exactly. The scan built every spec up to the match
+/// on each call; the AlphaDefect encoder calls this per card per frame
+/// (`card_is_removable_instance`), where it was most of the encoding time.
 #[must_use]
 pub fn spec_for_card_id(card_id: CardId) -> Option<super::types::CardSpec> {
-    let all_slices: [&[fn() -> super::types::CardSpec]; 8] = [
-        IRONCLAD_SPECS,
-        SILENT_SPECS,
-        DEFECT_SPECS,
-        REGENT_SPECS,
-        NECROBINDER_SPECS,
-        COLORLESS_SPECS,
-        STATUS_SPECS,
-        V0111_ONLY_SPECS,
-    ];
-    for slice in all_slices {
-        for factory in slice {
-            let spec = factory();
-            if spec.id == card_id {
-                return Some(spec);
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+    static INDEX: OnceLock<BTreeMap<CardId, super::types::CardSpec>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            let all_slices: [&[fn() -> super::types::CardSpec]; 8] = [
+                IRONCLAD_SPECS,
+                SILENT_SPECS,
+                DEFECT_SPECS,
+                REGENT_SPECS,
+                NECROBINDER_SPECS,
+                COLORLESS_SPECS,
+                STATUS_SPECS,
+                V0111_ONLY_SPECS,
+            ];
+            let mut map = BTreeMap::new();
+            for slice in all_slices {
+                for factory in slice {
+                    let spec = factory();
+                    map.entry(spec.id).or_insert(spec);
+                }
             }
-        }
+            map
+        })
+        .get(&card_id)
+        .copied()
+}
+
+#[cfg(test)]
+mod spec_for_card_id_index {
+    use super::*;
+
+    /// The pre-index lookup: build specs in slice order until the id matches.
+    fn scan(card_id: CardId) -> Option<super::super::types::CardSpec> {
+        let all_slices: [&[fn() -> super::super::types::CardSpec]; 8] = [
+            IRONCLAD_SPECS,
+            SILENT_SPECS,
+            DEFECT_SPECS,
+            REGENT_SPECS,
+            NECROBINDER_SPECS,
+            COLORLESS_SPECS,
+            STATUS_SPECS,
+            V0111_ONLY_SPECS,
+        ];
+        all_slices
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|f| f())
+            .find(|s| s.id == card_id)
     }
-    None
+
+    #[test]
+    fn the_index_replays_the_scan_for_every_id() {
+        let ids = CardId::all()
+            .iter()
+            .chain(&CardId::V0111_ONLY)
+            .chain(&CardId::V0113_ONLY)
+            .chain(&CardId::V0114_ONLY);
+        let mut n = 0;
+        for &id in ids {
+            assert_eq!(spec_for_card_id(id), scan(id), "{id:?}");
+            n += 1;
+        }
+        assert!(n > 500, "{n} ids");
+    }
 }
 
 /// C# `CardModel.IsRemovable => !Keywords.Contains(CardKeyword.Eternal)`
