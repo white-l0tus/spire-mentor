@@ -9,6 +9,7 @@
 #            | swap (--reorder --swap)
 #            | rules-nonext (--rules all --no-next-lethal: every rule but the next-turn lethal rule)
 #            | next-lethal (--next-lethal)
+#            | ad (--ad: AD tree search in Boss/Elite fights) | rules-ad (--rules all --ad)
 #            | mcts-be | mcts-all                                       (default: greedy df)
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
@@ -106,6 +107,8 @@ for v in "${VARIANTS[@]}"; do
     reorder) args=(--mode greedy --reorder) ;;
     vo) args=(--mode greedy --veto --overblock) ;;
     rules) args=(--mode greedy --rules all) ;;
+    ad) args=(--mode greedy --ad) ;;
+    rules-ad) args=(--mode greedy --rules all --ad) ;;
     rules-noswap) args=(--mode greedy --rules all --no-swap) ;;
     swap) args=(--mode greedy --swap) ;;
     rules-nonext) args=(--mode greedy --rules all --no-next-lethal) ;;
