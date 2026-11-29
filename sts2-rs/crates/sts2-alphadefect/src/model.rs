@@ -20,6 +20,49 @@ type Plan = std::sync::Arc<TypedSimplePlan>;
 pub struct Model {
     backend: Backend,
     calls: AtomicU64,
+    /// Wall time inside the model (tract's run, or the remote round
+    /// trip: sending, the server's batching wait, the GPU, the answer).
+    eval_ns: AtomicU64,
+    /// Model invocations: tract runs, or remote round trips.
+    trips: AtomicU64,
+    /// Outputs of frames already evaluated ([`FrameCache`]).
+    cache: std::sync::Mutex<FrameCache>,
+}
+
+/// Frames already evaluated and what the model said: a frame the model
+/// was given before (the rules' continuations re-read the same positions
+/// many times) is answered from here, not evaluated again. The model is a
+/// function of the frame, so this changes nothing but the time (a remote
+/// server's batch-dependent float noise aside). Keyed by two independent
+/// 64-bit hashes of everything the model reads; cleared when full.
+/// `STS2_MODEL_CACHE=off` turns it off.
+#[derive(Debug)]
+struct FrameCache {
+    on: bool,
+    map: std::collections::HashMap<(u64, u64), Output>,
+    hits: u64,
+}
+
+/// Entries kept before the cache starts over (an Output is under 1 KB).
+const CACHE_CAP: usize = 16_384;
+
+fn frame_key(f: &Frame) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let h = |salt: u64| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut h);
+        f.header.hash(&mut h);
+        f.ti[f.tok_base * obs::TOK_INTS..].hash(&mut h);
+        for x in &f.tf[f.tok_base * obs::TOK_FEATS..] {
+            x.to_bits().hash(&mut h);
+        }
+        f.ci[f.cand_base * obs::CAND_INTS..].hash(&mut h);
+        for x in &f.cf[f.cand_base * obs::CAND_FEATS..] {
+            x.to_bits().hash(&mut h);
+        }
+        h.finish()
+    };
+    (h(0x5EED_0001), h(0x5EED_0002))
 }
 
 #[derive(Debug)]
@@ -101,6 +144,15 @@ impl Model {
         Self {
             backend,
             calls: AtomicU64::new(0),
+            eval_ns: AtomicU64::new(0),
+            trips: AtomicU64::new(0),
+            cache: std::sync::Mutex::new(FrameCache {
+                on: std::env::var("STS2_MODEL_CACHE").map_or(true, |v| v != "off" && v != "0"),
+                // Keys are frame hashes: unbounded cardinality, capped by CACHE_CAP.
+                #[allow(clippy::disallowed_methods)]
+                map: std::collections::HashMap::new(),
+                hits: 0,
+            }),
         }
     }
 
@@ -162,6 +214,70 @@ impl Model {
         self.calls.load(Ordering::Relaxed)
     }
 
+    /// Wall nanoseconds spent inside the model so far.
+    #[must_use]
+    pub fn eval_ns(&self) -> u64 {
+        self.eval_ns.load(Ordering::Relaxed)
+    }
+
+    /// Model invocations so far (a remote batch of frames is one).
+    #[must_use]
+    pub fn trips(&self) -> u64 {
+        self.trips.load(Ordering::Relaxed)
+    }
+
+    /// Frames answered from the cache so far.
+    #[must_use]
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_guard().hits
+    }
+
+    /// Turn the frame cache on or off (the default: on unless
+    /// `STS2_MODEL_CACHE=off`).
+    pub fn set_cache(&self, on: bool) {
+        let mut c = self.cache_guard();
+        c.on = on;
+        c.map.clear();
+    }
+
+    fn cache_guard(&self) -> std::sync::MutexGuard<'_, FrameCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached(&self, k: (u64, u64)) -> Option<Output> {
+        let mut c = self.cache_guard();
+        if !c.on {
+            return None;
+        }
+        let o = c.map.get(&k).cloned();
+        if o.is_some() {
+            c.hits += 1;
+        }
+        o
+    }
+
+    fn remember(&self, k: (u64, u64), o: &Output) {
+        let mut c = self.cache_guard();
+        if !c.on {
+            return;
+        }
+        if c.map.len() >= CACHE_CAP {
+            c.map.clear();
+        }
+        c.map.insert(k, o.clone());
+    }
+
+    fn timed<T>(&self, f: impl FnOnce() -> T) -> T {
+        let t = std::time::Instant::now();
+        let out = f();
+        self.eval_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.trips.fetch_add(1, Ordering::Relaxed);
+        out
+    }
+
     /// Run the model on one encoded frame (privileged features zeroed).
     ///
     /// # Errors
@@ -173,11 +289,17 @@ impl Model {
             return Err("a frame with no candidates".into());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
-        match &self.backend {
+        let k = frame_key(f);
+        if let Some(o) = self.cached(k) {
+            return Ok(o);
+        }
+        let o = self.timed(|| match &self.backend {
             Backend::Tract(plan) => eval_tract(plan, f),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
-        }
+        })?;
+        self.remember(k, &o);
+        Ok(o)
     }
 }
 
@@ -198,7 +320,18 @@ impl Model {
             #[cfg(unix)]
             Backend::Remote(r) => {
                 self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
-                Ok(r.eval_many(fs))
+                let keys: Vec<(u64, u64)> = fs.iter().map(|f| frame_key(f)).collect();
+                let mut out: Vec<Option<Output>> = keys.iter().map(|&k| self.cached(k)).collect();
+                let miss: Vec<usize> = (0..fs.len()).filter(|&i| out[i].is_none()).collect();
+                if !miss.is_empty() {
+                    let send: Vec<&Frame> = miss.iter().map(|&i| fs[i]).collect();
+                    let got = self.timed(|| r.eval_many(&send));
+                    for (&i, o) in miss.iter().zip(got) {
+                        self.remember(keys[i], &o);
+                        out[i] = Some(o);
+                    }
+                }
+                Ok(out.into_iter().map(|o| o.expect("answered")).collect())
             }
         }
     }

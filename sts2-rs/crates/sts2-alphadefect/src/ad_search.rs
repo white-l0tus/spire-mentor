@@ -427,6 +427,14 @@ pub struct Out {
     pub max_depth: usize,
     /// Whether the pick's key differs from the greedy move's.
     pub changed: bool,
+    /// Wall milliseconds: the whole search, inside [`Worlds`] (copying the
+    /// root, reseeding, stepping the engine, encoding frames), inside
+    /// [`Eval`]; the rest is the tree (keys, signatures, selection).
+    pub ms: f64,
+    pub ms_worlds: f64,
+    pub ms_eval: f64,
+    /// Leaf batches evaluated.
+    pub batches: usize,
 }
 
 struct Live<W> {
@@ -471,6 +479,7 @@ pub fn search<WS: Worlds, E: Eval>(
     ctx: FightCtx,
     cfg: &Cfg,
 ) -> Result<Out, String> {
+    let t_all = std::time::Instant::now();
     let keys = frame_keys(root);
     let first = first_index(&keys);
     let prior = merged_prior(p, &keys);
@@ -578,6 +587,7 @@ pub fn search<WS: Worlds, E: Eval>(
         .iter()
         .filter_map(|k| rn.q(k).map(|q| (idx(k), q, rn.nq[k])))
         .collect();
+    o.ms = t_all.elapsed().as_secs_f64() * 1000.0;
     Ok(o)
 }
 
@@ -670,7 +680,10 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                 };
                 *self.nodes[0].n.entry(k0.clone()).or_insert(0) += 1;
                 let fi = first.iter().find(|(k, _)| *k == k0).map_or(0, |(_, i)| *i);
-                match self.worlds.start(seed, fi) {
+                let tw = std::time::Instant::now();
+                let started = self.worlds.start(seed, fi);
+                self.out.ms_worlds += tw.elapsed().as_secs_f64() * 1000.0;
+                match started {
                     Ok(w) => busy.push(Live {
                         w,
                         seed,
@@ -734,7 +747,10 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                 let (ka, ia) = fk[a].clone();
                 *self.nodes[node].n.entry(ka.clone()).or_insert(0) += 1;
                 busy[j].path.push((node, ka));
-                if self.worlds.step(&mut busy[j].w, ia).is_err() {
+                let tw = std::time::Instant::now();
+                let stepped = self.worlds.step(&mut busy[j].w, ia);
+                self.out.ms_worlds += tw.elapsed().as_secs_f64() * 1000.0;
+                if stepped.is_err() {
                     dead.push(j);
                 }
             }
@@ -743,7 +759,10 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
             if !js.is_empty() {
                 let frames: Vec<&Frame> =
                     js.iter().map(|&j| self.worlds.frame(&busy[j].w)).collect();
+                let te = std::time::Instant::now();
                 let got = self.eval.eval(&frames)?;
+                self.out.ms_eval += te.elapsed().as_secs_f64() * 1000.0;
+                self.out.batches += 1;
                 self.out.evals += js.len();
                 for (i, &j) in js.iter().enumerate() {
                     let (p, v) = &got[i];

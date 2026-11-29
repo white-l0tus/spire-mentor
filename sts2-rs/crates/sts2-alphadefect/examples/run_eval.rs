@@ -568,6 +568,8 @@ fn search_pick(
 fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     let t0 = Instant::now();
     let calls0 = model.calls();
+    let trips0 = model.trips();
+    let hits0 = model.cache_hits();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let mut fights: Vec<Fight> = Vec::new();
     let (mut host, mut rm) = match Host::new_run(&RunConfig {
@@ -610,12 +612,14 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     // plays changed, why a check was not proven, and the time.
     let mut r35 = Rules35::default();
     let mut ad = AdStats::default();
+    let mut tm = Laps::new(model);
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
         ..Default::default()
     };
     loop {
+        tm.lap(model, "other");
         let f = match host.observe(&mut rm, stepped) {
             Ok(f) => f,
             Err(e) => {
@@ -623,6 +627,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 break;
             }
         };
+        tm.lap(model, "observe");
         let n = f.frame.header.len().min(header.len());
         header[..n].copy_from_slice(&f.frame.header[..n]);
         // The host walks the ending screens after the last boss (C# does):
@@ -674,6 +679,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         } else {
             0
         };
+        tm.lap(model, "greedy");
         let mut act = greedy;
         if combat {
             if let Some(fl) = fights.last_mut() {
@@ -715,6 +721,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         // Rule 1 or 2 fired: rules 3 and 5 read the model's own move only.
         let mut rule_fired = false;
         let rules_on = args.lethal || args.reorder || args.next_lethal;
+        tm.lap(model, "other");
         if rules_on && fight_turn && nc > 1 {
             let cfg = sts2_alphadefect::rules::Cfg {
                 lethal: args.lethal,
@@ -801,6 +808,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 }
             }
         }
+        tm.lap(model, "rules");
         if (args.veto || args.overblock) && fight_turn && nc > 1 && act == greedy && !rule_fired {
             let cfg = sts2_alphadefect::rules35::Cfg {
                 veto: args.veto,
@@ -816,6 +824,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 }
             }
         }
+        tm.lap(model, "rules35");
         // AD search: a decision in a `--rooms` fight (its in-fight selects
         // too, as the original searched every in-combat frame) that no rule
         // changed or settled.
@@ -866,11 +875,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                 }
             }
         }
+        tm.lap(model, "ad");
         if let Err(e) = host.step(&mut rm, act) {
             err = Some(format!("step failed: {e}"));
             break;
         }
         stepped = true;
+        tm.lap(model, "step");
         steps += 1;
         if steps >= args.max_steps {
             err = Some("step cap".into());
@@ -1002,6 +1013,8 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "s": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "infer": model.backend(),
         "model_calls": model.calls() - calls0,
+        "model_trips": model.trips() - trips0,
+        "model_cache_hits": model.cache_hits() - hits0,
         "s_search": (search_ms / 100.0).round() / 10.0,
         "search_ms_p50": pct(0.5),
         "search_ms_p90": pct(0.9),
@@ -1010,11 +1023,66 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         "rules": rules,
         "rules35": if args.veto || args.overblock { r35.to_value() } else { Value::Null },
         "ad": if args.ad { ad.to_value() } else { Value::Null },
+        "time": tm.to_value(),
         "death": death,
         "bosses": bosses,
         "by_room": by_room,
         "fights": fights.iter().map(Fight::to_value).collect::<Vec<_>>(),
     })
+}
+
+/// Where a run's wall time went, by phase of the decision loop: wall
+/// seconds, the model's share of them (inside `Model::eval`: the remote
+/// round trips), and the process CPU seconds of the run.
+struct Laps {
+    t: Instant,
+    e: u64,
+    cpu0: f64,
+    wall: BTreeMap<&'static str, f64>,
+    model: BTreeMap<&'static str, f64>,
+}
+
+/// User + system CPU seconds of this process (`/proc/self/stat`).
+fn cpu_s() -> f64 {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let rest = s.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
+            let u: f64 = rest.get(11)?.parse().ok()?;
+            let k: f64 = rest.get(12)?.parse().ok()?;
+            Some((u + k) / 100.0)
+        })
+        .unwrap_or(0.0)
+}
+
+impl Laps {
+    fn new(model: &Model) -> Self {
+        Self {
+            t: Instant::now(),
+            e: model.eval_ns(),
+            cpu0: cpu_s(),
+            wall: BTreeMap::new(),
+            model: BTreeMap::new(),
+        }
+    }
+
+    fn lap(&mut self, model: &Model, name: &'static str) {
+        let e = model.eval_ns();
+        *self.wall.entry(name).or_default() += self.t.elapsed().as_secs_f64();
+        *self.model.entry(name).or_default() += (e - self.e) as f64 / 1e9;
+        self.t = Instant::now();
+        self.e = e;
+    }
+
+    fn to_value(&self) -> Value {
+        let r = |m: &BTreeMap<&str, f64>| -> Value {
+            json!(m
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), json!((v * 1000.0).round() / 1000.0)))
+                .collect::<serde_json::Map<_, _>>())
+        };
+        json!({"wall": r(&self.wall), "model": r(&self.model), "cpu_s": ((cpu_s() - self.cpu0) * 100.0).round() / 100.0})
+    }
 }
 
 /// The `--ad` record of a run: per-search sums, as the original's `tree`.
@@ -1031,6 +1099,10 @@ struct AdStats {
     errors: usize,
     depth: usize,
     max_depth: usize,
+    batches: usize,
+    ms: f64,
+    ms_worlds: f64,
+    ms_eval: f64,
 }
 
 impl AdStats {
@@ -1046,12 +1118,17 @@ impl AdStats {
         self.errors += o.errors;
         self.depth += o.depth;
         self.max_depth = self.max_depth.max(o.max_depth);
+        self.batches += o.batches;
+        self.ms += o.ms;
+        self.ms_worlds += o.ms_worlds;
+        self.ms_eval += o.ms_eval;
     }
 
     fn to_value(&self) -> Value {
         json!({"searches": self.searches, "changed": self.changed, "sims": self.sims, "evals": self.evals,
                "nodes": self.nodes, "chance": self.chance, "term": self.term, "post": self.post,
-               "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth})
+               "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth,
+               "batches": self.batches, "ms": self.ms.round(), "ms_worlds": self.ms_worlds.round(), "ms_eval": self.ms_eval.round()})
     }
 }
 
