@@ -210,6 +210,8 @@ fn the_turns_melodies_price_coda_and_cho_limbs() {
 fn advise_screen(path: PathBuf, state: &serde_json::Value, advice_for: &str) -> serde_json::Value {
     use sts2_advisor::instinct_advisor::Context;
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     let brain = AlphaDefect::new(path).with_lookahead(false);
     let names = sts2_advisor::display_names::Names::default();
     let ctx = Context {

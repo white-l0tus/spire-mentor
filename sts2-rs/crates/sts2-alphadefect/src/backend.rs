@@ -1150,6 +1150,19 @@ impl AlphaDefect {
                 line,
             );
         }
+        // AD search last: a Boss or Elite decision no rule settled.
+        crate::ad_live::apply(
+            &mut advice,
+            &mut timing,
+            model,
+            &t.host,
+            &rm,
+            state,
+            &wire,
+            &read,
+            room,
+            ctx.names,
+        );
         advice["timing_ms"] = timing;
         Ok(advice)
     }

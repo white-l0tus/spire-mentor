@@ -46,6 +46,8 @@ fn model_path() -> Option<PathBuf> {
 
 fn engine() {
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     sts2_core::event_log::arm_new_combats(true);
 }
 

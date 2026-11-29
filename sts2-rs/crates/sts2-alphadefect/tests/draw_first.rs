@@ -27,6 +27,8 @@ fn case(prefix: &str) -> Value {
 fn fight(board: &Value) -> CombatState {
     let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     let cfg = sts2_advisor::search::RecommendConfig::default();
     let (mut f, _, _) =
         sts2_advisor::instinct_combat::combat_fight_remapped(board, &cfg, None).expect("fight");

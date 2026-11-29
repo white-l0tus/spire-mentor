@@ -35,6 +35,8 @@ fn advise(path: &std::path::Path, request: &Value, budget_ms: f64) -> Value {
     std::env::set_var("STS2_RULES_BUDGET_MS", budget_ms.to_string());
     let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     sts2_core::event_log::arm_new_combats(true);
     let brain = AlphaDefect::new(path.to_path_buf());
     let names = Names::default();
@@ -223,6 +225,8 @@ fn on_live_line(
     let request = case(prefix);
     let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     sts2_core::event_log::arm_new_combats(true);
     let brain = AlphaDefect::new(path);
     let cfg = RecommendConfig::default();

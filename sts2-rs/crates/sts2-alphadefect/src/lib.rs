@@ -19,6 +19,7 @@
 //! (`--alphadefect-model PATH` overrides). The binary is a drop-in
 //! `SimAdvisor`: the same command line, plus the brain.
 
+pub mod ad_live;
 pub mod ad_search;
 pub mod ad_world;
 pub mod backend;

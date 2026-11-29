@@ -162,7 +162,7 @@ pub fn pick(
 }
 
 /// Host candidate `c` as a plan step on the request's board (labelled).
-fn step_of(host: &Host, wire: &Value, state: &Value, c: usize) -> Option<Value> {
+pub(crate) fn step_of(host: &Host, wire: &Value, state: &Value, c: usize) -> Option<Value> {
     let a = host.actions().get(c)?;
     let mut s = PlanWalk::new(wire, state)
         .to_step(&combat_form(&sts2_wire::emit::run_action_to_value(a)))?;
@@ -188,7 +188,7 @@ fn r1(x: f64) -> Value {
 }
 
 /// `step` takes the crown: `best` and `options[].is_best`.
-fn crown(advice: &mut Value, step: &Value) {
+pub(crate) fn crown(advice: &mut Value, step: &Value) {
     let Some(options) = advice.get_mut("options").and_then(Value::as_array_mut) else {
         return;
     };

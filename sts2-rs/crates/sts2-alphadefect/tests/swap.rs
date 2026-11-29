@@ -45,6 +45,8 @@ fn model_path(version: &str) -> Option<PathBuf> {
 fn brain_of(version: &str, board: &Value) -> Option<AlphaDefect> {
     let path = model_path(version)?;
     sts2_advisor::serve::install_engine();
+    // The rules on the model's own line: no AD search after them.
+    std::env::set_var("STS2_AD_SEARCH", "off");
     sts2_core::event_log::arm_new_combats(true);
     std::env::set_var("STS2_RULES_BUDGET_MS", "60000");
     std::env::set_var("STS2_RULES35_BUDGET_MS", "60000");
