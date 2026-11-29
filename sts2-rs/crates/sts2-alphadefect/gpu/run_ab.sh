@@ -22,6 +22,10 @@
 #   SEEDS   seed list                     [/root/mcts_eval/seeds/RV1.json]
 #   PY      python with torch             [python]
 #   SERVER_ARGS  extra infer_server.py flags (e.g. "--deadline-ms 3 --max-batch 256")
+#   SERVER_CPUS  comma list, one CPU per server in launch order: each server is pinned to its CPU, and the workers to
+#                every other CPU but those and their hyperthread siblings (a reply's wakeup otherwise lets the woken
+#                worker take the server's core; see experiments/advisor/throughput_rules_ad.md)
+#   CLIENT_NICE  niceness of the workers (e.g. 5), so a server is not preempted by them
 #   INFER=tract  plays the variants on tract instead (no servers): the baseline
 #
 # Output: OUTDIR/<variant>/s<k>.jsonl (+ .log), OUTDIR/server_<gpu>_<m>.log (batch sizes, frames/s), OUTDIR/gpu.log
@@ -74,13 +78,28 @@ trap cleanup EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
 socks=()
+srv_cpus=()
+[ -n "${SERVER_CPUS:-}" ] && IFS=, read -ra srv_cpus <<< "$SERVER_CPUS"
+client_cpus=""
+if [ ${#srv_cpus[@]} -gt 0 ]; then
+  declare -A taken=()
+  for c in "${srv_cpus[@]}"; do
+    taken[$c]=1
+    for s in $(tr ',' ' ' < "/sys/devices/system/cpu/cpu$c/topology/thread_siblings_list" | sed 's/-/ /'); do taken[$s]=1; done
+  done
+  for ((c = 0; c < $(nproc --all); c++)); do [ -z "${taken[$c]:-}" ] && client_cpus+="${client_cpus:+,}$c"; done
+fi
+srv_prefix() { [ ${#srv_cpus[@]} -gt 0 ] && echo "taskset -c ${srv_cpus[$1]}"; }
+client_prefix=()
+[ -n "$client_cpus" ] && client_prefix+=(taskset -c "$client_cpus")
+[ -n "${CLIENT_NICE:-}" ] && client_prefix+=(nice -n "$CLIENT_NICE")
 if [ "$INFER" = remote ]; then
   IFS=, read -ra gl <<< "$GPUS"
   for g in "${gl[@]}"; do
     for ((m = 0; m < M; m++)); do
       s="$SOCKDIR/ad${g}_$m.sock"
       # shellcheck disable=SC2086
-      "$PY" "$HERE/infer_server.py" --ckpt "$CKPT" --device "cuda:$g" --socket "$s" --log-every 30 ${SERVER_ARGS:-} \
+      $(srv_prefix ${#servers[@]}) "$PY" "$HERE/infer_server.py" --ckpt "$CKPT" --device "cuda:$g" --socket "$s" --log-every 30 ${SERVER_ARGS:-} \
         > "$OUT/server_${g}_$m.log" 2>&1 &
       servers+=($!)
       socks+=("$s")
@@ -133,7 +152,7 @@ for v in "${VARIANTS[@]}"; do
     else
       inf=tract
     fi
-    "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
+    "${client_prefix[@]}" "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
       "${args[@]}" --out "$OUT/$v/s$k.jsonl" "${extra[@]}" 2>>"$OUT/$v/s$k.log" &
     workers+=($!)
     n=$((n + 1))

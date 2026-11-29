@@ -347,6 +347,8 @@ def serve(a, net: Net) -> None:
     busy_since = None
     last_log = time.time()
     prof = collections.Counter()        # seconds per phase of the loop (logged)
+    cpu = collections.Counter()         # the loop thread's CPU seconds per phase (wall >> cpu: the thread was waiting for a core)
+    sub = collections.Counter()         # wall seconds inside answer/read/submit (collect, encode, send / recv, parse / split+stage, launch)
 
     def stop(*_):
         raise SystemExit(0)
@@ -376,6 +378,7 @@ def serve(a, net: Net) -> None:
             drop(c)
             return
         c.buf += d
+        t_p = time.perf_counter()
         while len(c.buf) >= c.need:
             if c.hdr is None:
                 S, C = struct.unpack_from("<II", c.buf)
@@ -390,6 +393,7 @@ def serve(a, net: Net) -> None:
                 if not pending:
                     oldest = time.perf_counter()
                 pending.append((c, parse_request(body, S, C)))
+        sub["read.parse"] += time.perf_counter() - t_p
 
     def send(c: Conn, data: bytes):
         try:
@@ -428,16 +432,23 @@ def serve(a, net: Net) -> None:
         try:
             if isinstance(job, Exception):
                 raise job
-            msgs = [encode_response(*o) for o in net.collect(job)]
+            t_0 = time.perf_counter()
+            res = net.collect(job)
+            t_1 = time.perf_counter()
+            msgs = [encode_response(*o) for o in res]
+            sub["answer.collect"] += t_1 - t_0
+            sub["answer.encode"] += time.perf_counter() - t_1
         except Exception as e:
             print(f"infer_server: batch of {len(batch)} failed: {e!r}", flush=True)
             msgs = [encode_error(f"inference failed: {e!r}")] * len(batch)
         if not inflight and busy_since is not None:
             stats["busy"] += time.perf_counter() - busy_since
             busy_since = None
+        t_s = time.perf_counter()
         for (c, _), m in zip(batch, msgs):
             if id(c) in conns:
                 send(c, m)
+        sub["answer.send"] += time.perf_counter() - t_s
 
     try:
         while True:
@@ -448,9 +459,12 @@ def serve(a, net: Net) -> None:
             else:
                 timeout = a.log_every or None
             t_a = time.perf_counter()
+            u_a = time.thread_time()
             events = sel.select(timeout)
             t_b = time.perf_counter()
+            u_b = time.thread_time()
             prof["select"] += t_b - t_a
+            cpu["select"] += u_b - u_a
             for key, _ in events:
                 if key.data is None:
                     try:
@@ -466,16 +480,21 @@ def serve(a, net: Net) -> None:
                 else:
                     read(key.data)
             t_c = time.perf_counter()
+            u_c = time.thread_time()
             prof["read"] += t_c - t_b
+            cpu["read"] += u_c - u_b
             while inflight and (isinstance(inflight[0][0], Exception) or net.ready(inflight[0][0])):
                 answer()
             t_d = time.perf_counter()
+            u_d = time.thread_time()
             prof["answer"] += t_d - t_c
+            cpu["answer"] += u_d - u_c
             if pending and len(inflight) < a.inflight:
                 if (len(pending) >= a.max_batch or len(pending) + n_inflight >= len(conns)
                         or time.perf_counter() - oldest >= deadline):
                     submit()
                     prof["submit"] += time.perf_counter() - t_d
+                    cpu["submit"] += time.thread_time() - u_d
                     if pending:
                         oldest = time.perf_counter()
             if a.log_every and time.time() - last_log >= a.log_every:
@@ -489,8 +508,12 @@ def serve(a, net: Net) -> None:
                       f"(mean {stats['frames'] / nb:.1f}, max {stats['max']}), {stats['frames'] / el:.0f} frames/s, "
                       f"device queue busy {100 * busy / el:.0f}%, batch-size log2 hist {stats['hist'].tolist()}, "
                       f"{len(net.graphs or ())} graphs ({net.capture_s:.1f} s capturing); loop s: "
-                      + " ".join(f"{k} {v:.1f}" for k, v in sorted(prof.items())), flush=True)
+                      + " ".join(f"{k} {v:.1f}" for k, v in sorted(prof.items()))
+                      + "; cpu s: " + " ".join(f"{k} {v:.1f}" for k, v in sorted(cpu.items()))
+                      + "; inside s: " + " ".join(f"{k} {v:.2f}" for k, v in sorted(sub.items())), flush=True)
                 prof.clear()
+                cpu.clear()
+                sub.clear()
                 stats.update(batches=0, frames=0, t0=now, max=0, busy=0.0)
                 stats["hist"][:] = 0
                 last_log = now
