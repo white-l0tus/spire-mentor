@@ -11,6 +11,8 @@
 #            | next-lethal (--next-lethal)
 #            | ad (--ad: AD tree search in Boss/Elite fights) | rules-ad (--rules all --ad)
 #            | mcts-be | mcts-all                                       (default: greedy df)
+#            | audit (examples/value_audit: the value head's Bellman residual and sibling ranks at
+#              Boss/Elite decisions; VA_WORLDS [16], VA_CANDS [4], VA_STRIDE [10])
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
 # Environment (defaults in brackets):
@@ -100,7 +102,14 @@ fi
 export RAYON_NUM_THREADS=1
 n=0
 for v in "${VARIANTS[@]}"; do
+  bin="$BIN"
+  extra=(-v)
   case "$v" in
+    audit)
+      bin="$(dirname "$BIN")/value_audit"
+      extra=()
+      args=(--worlds "${VA_WORLDS:-16}" --cands "${VA_CANDS:-4}" --stride "${VA_STRIDE:-10}")
+      ;;
     greedy) args=(--mode greedy) ;;
     df) args=(--mode greedy --draw-first) ;;
     lethal) args=(--mode greedy --lethal) ;;
@@ -124,8 +133,8 @@ for v in "${VARIANTS[@]}"; do
     else
       inf=tract
     fi
-    "$BIN" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
-      "${args[@]}" --out "$OUT/$v/s$k.jsonl" -v 2>>"$OUT/$v/s$k.log" &
+    "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
+      "${args[@]}" --out "$OUT/$v/s$k.jsonl" "${extra[@]}" 2>>"$OUT/$v/s$k.log" &
     workers+=($!)
     n=$((n + 1))
   done

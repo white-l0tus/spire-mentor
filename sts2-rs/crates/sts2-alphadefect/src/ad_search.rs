@@ -320,6 +320,54 @@ pub struct FightCtx {
     pub floor0: i32,
 }
 
+/// The run rewards a world has collected since the root (`_path_reward`).
+#[derive(Clone, Copy, Debug)]
+pub struct PathAcc {
+    pub acc: f64,
+    pub floor: i32,
+    pub act: i32,
+    pub b3: bool,
+}
+
+impl PathAcc {
+    /// Nothing collected yet, at the root's floor and act.
+    #[must_use]
+    pub fn new(root: &Frame) -> Self {
+        Self {
+            acc: 0.0,
+            floor: root.header[hdr::FLOOR],
+            act: root.header[hdr::ACT],
+            b3: false,
+        }
+    }
+
+    /// Add the rewards between the last frame seen and the frame whose
+    /// header is `h`.
+    pub fn add(&mut self, rw: &Rewards, ctx: &FightCtx, h: &[i32]) {
+        let (floor, act) = (h[hdr::FLOOR], h[hdr::ACT]);
+        if floor > self.floor {
+            self.acc += rw.floor * f64::from(floor - self.floor);
+        }
+        for a in (self.act + 1)..=act {
+            self.acc += match a {
+                1 => rw.act1_boss,
+                2 => rw.act2_boss,
+                _ => 0.0,
+            };
+        }
+        let done = h[hdr::DONE] != 0;
+        if ctx.boss3_first && !self.b3 && !done && (h[hdr::IN_COMBAT] == 0 || floor > ctx.floor0) {
+            self.acc += rw.act3_boss;
+            self.b3 = true;
+        }
+        if done && h[hdr::VICTORY] != 0 && h[hdr::STUCK] == 0 {
+            self.acc += rw.victory + rw.act3_boss2;
+        }
+        self.floor = self.floor.max(floor);
+        self.act = self.act.max(act);
+    }
+}
+
 /// Whether the model's policy `p` calls for a search (`boss_pimc.gated`):
 /// its top move under `tau`, and at least two of its top `k` at `pmin`.
 #[must_use]
@@ -802,32 +850,14 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
     /// The run rewards between the world's last frame and `h`
     /// (`_path_reward`).
     fn path_reward(&self, w: &mut Live<WS::W>, h: &[i32]) {
-        let rw = &self.cfg.rewards;
-        let (floor, act) = (h[hdr::FLOOR], h[hdr::ACT]);
-        if floor > w.floor {
-            w.acc += rw.floor * f64::from(floor - w.floor);
-        }
-        for a in (w.act + 1)..=act {
-            w.acc += match a {
-                1 => rw.act1_boss,
-                2 => rw.act2_boss,
-                _ => 0.0,
-            };
-        }
-        let done = h[hdr::DONE] != 0;
-        if self.ctx.boss3_first
-            && !w.b3
-            && !done
-            && (h[hdr::IN_COMBAT] == 0 || floor > self.ctx.floor0)
-        {
-            w.acc += rw.act3_boss;
-            w.b3 = true;
-        }
-        if done && h[hdr::VICTORY] != 0 && h[hdr::STUCK] == 0 {
-            w.acc += rw.victory + rw.act3_boss2;
-        }
-        w.floor = w.floor.max(floor);
-        w.act = w.act.max(act);
+        let mut p = PathAcc {
+            acc: w.acc,
+            floor: w.floor,
+            act: w.act,
+            b3: w.b3,
+        };
+        p.add(&self.cfg.rewards, &self.ctx, h);
+        (w.acc, w.floor, w.act, w.b3) = (p.acc, p.floor, p.act, p.b3);
     }
 
     fn backup(&mut self, path: &[(usize, Key)], key0: &Key, seed: u32, v: f64) {

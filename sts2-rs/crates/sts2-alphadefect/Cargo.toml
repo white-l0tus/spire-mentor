@@ -27,6 +27,10 @@ name = "run_eval"
 path = "examples/run_eval.rs"
 
 [[example]]
+name = "value_audit"
+path = "examples/value_audit.rs"
+
+[[example]]
 name = "infer_check"
 path = "examples/infer_check.rs"
 
