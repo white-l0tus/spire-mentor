@@ -27,6 +27,10 @@ name = "run_eval"
 path = "examples/run_eval.rs"
 
 [[example]]
+name = "turn_space"
+path = "examples/turn_space.rs"
+
+[[example]]
 name = "value_audit"
 path = "examples/value_audit.rs"
 
