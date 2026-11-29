@@ -89,6 +89,11 @@ struct Walk {
     /// the states right after a chance point, with their features (a kept
     /// walk's line may stop there: it still covers what it beats)
     chance_states: BTreeMap<u64, Vec<i32>>,
+    /// end state -> its group key for the dominance front (`group_key`)
+    end_groups: BTreeMap<u64, u64>,
+    /// chance leaves by (state before, what was played): the group key and
+    /// features of the state before, for the chance-leaf front
+    chance_pre: BTreeMap<(u64, u64), (u64, Vec<i32>)>,
     /// some line wins the fight this turn
     won: bool,
     /// `potion_order` pruning (None: every potion action anywhere)
@@ -106,6 +111,151 @@ struct Walk {
 
 fn is_potion(a: &Action) -> bool {
     sts2_alphadefect::potion_order::is_potion_action(a)
+}
+
+/// The parts of an end state the dominance front does not compare
+/// numerically: the cards in each pile (as multisets, uids left out), the
+/// orbs, the potions left. Only end states with equal keys are compared.
+fn group_key(s: &CombatState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let pile = |uids: &[sts2_core::CardUid]| -> Vec<u64> {
+        let mut v: Vec<u64> = uids
+            .iter()
+            .filter_map(|&u| sts2_core::card_by_uid(&s.cards, u).copied())
+            .map(|mut c| {
+                c.uid = sts2_core::CardUid::new(1).expect("uid");
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                c.hash(&mut h);
+                h.finish()
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pile(&s.player.hand).hash(&mut h);
+    pile(&s.player.draw).hash(&mut h);
+    pile(&s.player.discard).hash(&mut h);
+    pile(&s.player.exhaust).hash(&mut h);
+    s.player.orbs.slots.as_slice().hash(&mut h);
+    let mut pots: Vec<String> = s.player.potions.iter().map(|k| format!("{k:?}")).collect();
+    pots.sort();
+    pots.hash(&mut h);
+    h.finish()
+}
+
+/// What `a` plays at `s`, uids left out (the same card, potion or pick from
+/// two states is the same key).
+fn action_key(s: &CombatState, a: &Action) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let card_fp = |u: Option<&sts2_core::CardUid>| -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(mut c) = u.and_then(|&u| sts2_core::card_by_uid(&s.cards, u).copied()) {
+            c.uid = sts2_core::CardUid::new(1).expect("uid");
+            c.hash(&mut h);
+        }
+        h.finish()
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match a {
+        Action::PlayCard { hand_index, target } => {
+            (
+                0u8,
+                card_fp(s.player.hand.get(usize::from(*hand_index))),
+                *target,
+            )
+                .hash(&mut h);
+        }
+        Action::ResolveChoice { selection } => {
+            let pc = s.pending_choice.as_ref();
+            let picks: Vec<u64> = selection
+                .iter()
+                .map(|&i| {
+                    card_fp(
+                        pc.and_then(|p| p.options.get(usize::from(i)))
+                            .and_then(|o| o.card_uid.as_ref()),
+                    )
+                })
+                .collect();
+            (1u8, picks).hash(&mut h);
+        }
+        _ => match sts2_alphadefect::potion_order::potion_of(s, a) {
+            Some(k) => (
+                2u8,
+                format!("{k:?}"),
+                format!("{a:?}").contains("target: Some"),
+            )
+                .hash(&mut h),
+            None => (3u8, format!("{a:?}")).hash(&mut h),
+        },
+    }
+    h.finish()
+}
+
+/// Front of `items` (group, features): the items no other item of the same
+/// group dominates.
+fn front_of<'a>(items: impl Iterator<Item = (u64, &'a Vec<i32>)>) -> usize {
+    let mut groups: BTreeMap<u64, Vec<&Vec<i32>>> = BTreeMap::new();
+    for (g, f) in items {
+        groups.entry(g).or_default().push(f);
+    }
+    let mut n = 0usize;
+    for g in groups.values() {
+        if g.len() > 5000 {
+            n += g.len();
+            continue;
+        }
+        n += g
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                !g.iter().enumerate().any(|(j, o)| {
+                    j != *i && o.iter().zip(f.iter()).all(|(a, b)| a >= b) && (o != *f || j < *i)
+                })
+            })
+            .count();
+    }
+    n
+}
+
+/// The end states no other end state of the same group dominates (at least
+/// as good in every feature, better in one), and the leaves left to value:
+/// that front plus the distinct chance-point states.
+fn front(w: &Walk) -> Value {
+    let mut groups: BTreeMap<u64, Vec<&Vec<i32>>> = BTreeMap::new();
+    for (h, f) in &w.end_states {
+        groups.entry(w.end_groups[h]).or_default().push(f);
+    }
+    let mut front = 0usize;
+    let mut largest = 0usize;
+    for g in groups.values() {
+        largest = largest.max(g.len());
+        if g.len() > 5000 {
+            front += g.len();
+            continue;
+        }
+        front += g
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                !g.iter().enumerate().any(|(j, o)| {
+                    j != *i && o.iter().zip(f.iter()).all(|(a, b)| a >= b) && (o != *f || j < *i)
+                })
+            })
+            .count();
+    }
+    // Chance leaves: per (what was played), the states before it that no
+    // other state before the same play dominates.
+    let chance_front = front_of(w.chance_pre.iter().map(|((_, ak), (g, f))| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (g, ak).hash(&mut h);
+        (h.finish(), f)
+    }));
+    json!({"end": w.end_states.len(), "groups": groups.len(), "largest_group": largest,
+           "front": front, "chance": w.chance_states.len(), "chance_leaves": w.chance_pre.len(),
+           "chance_front": chance_front, "won": w.won,
+           "to_value": front + w.chance_states.len(), "to_value_front": front + chance_front})
 }
 
 /// What a turn's end state is worth, each component "higher is better", for
@@ -228,6 +378,7 @@ impl Walk {
             self.edges += 1;
             if a == Action::EndTurn {
                 self.end_states.entry(sh).or_insert_with(|| features(s));
+                self.end_groups.entry(sh).or_insert_with(|| group_key(s));
                 *self.leaves.entry("end_turn").or_default() += 1;
                 total += 1.0;
                 continue;
@@ -271,6 +422,9 @@ impl Walk {
                     self.chance_states
                         .entry(sts2_core::tt_hash_v2(&c))
                         .or_insert_with(|| features(&c));
+                    self.chance_pre
+                        .entry((sh, action_key(s, &a)))
+                        .or_insert_with(|| (group_key(s), features(s)));
                 }
                 *self.leaves.entry(k).or_default() += 1;
                 total += 1.0;
@@ -445,6 +599,8 @@ fn play(
                         "potion_kinds": c.player.potions.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
                         "loss_rules": loss_rules, "loss_rules_cap1": loss_rules1,
                         "no_potions_choice": without_c, "rules_choice": rules_c, "rules_choice_cap1": rules_c1,
+                        "front_none_choice": (!nwc.capped).then(|| front(&nwc)),
+                        "front_rules_choice": (has_potion && !rwc.capped).then(|| front(&rwc)),
                         "loss_none_choice": loss_none_choice, "loss_rules_choice": loss_rules_choice,
                         "loss_rules_choice_cap1": loss_rules_choice1,
                     });
