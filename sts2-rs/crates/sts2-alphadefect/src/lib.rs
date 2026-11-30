@@ -26,8 +26,10 @@ pub mod backend;
 pub mod choice_order;
 pub mod dominance;
 pub mod draw_first;
+pub mod fight_nnue;
 pub mod model;
 pub mod overrides;
+pub mod policy;
 pub mod potion_order;
 #[cfg(unix)]
 pub mod remote;
@@ -39,6 +41,7 @@ pub mod rule_veto;
 pub mod rules;
 pub mod rules35;
 pub mod segment;
+pub mod snapshot;
 pub mod symmetry;
 pub mod turn_history;
 

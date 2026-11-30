@@ -27,12 +27,40 @@ name = "run_eval"
 path = "examples/run_eval.rs"
 
 [[example]]
+name = "seg_audit"
+path = "examples/seg_audit.rs"
+
+[[example]]
 name = "seg_check"
 path = "examples/seg_check.rs"
 
 [[example]]
 name = "turn_space"
 path = "examples/turn_space.rs"
+
+[[example]]
+name = "fight_label"
+path = "examples/fight_label.rs"
+
+[[example]]
+name = "boss2_eval"
+path = "examples/boss2_eval.rs"
+
+[[example]]
+name = "seg_net_audit"
+path = "examples/seg_net_audit.rs"
+
+[[example]]
+name = "seg_net_check"
+path = "examples/seg_net_check.rs"
+
+[[example]]
+name = "fight_eval"
+path = "examples/fight_eval.rs"
+
+[[example]]
+name = "fight_nnue_check"
+path = "examples/fight_nnue_check.rs"
 
 [[example]]
 name = "value_audit"

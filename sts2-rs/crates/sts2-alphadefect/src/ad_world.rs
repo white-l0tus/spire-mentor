@@ -195,6 +195,14 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("engine panicked".into()))
 }
 
+impl EngineWorlds<'_> {
+    /// A world's host and run (to map a planned move onto its candidates).
+    #[must_use]
+    pub fn host_rm<'w>(&self, w: &'w World) -> (&'w Host, &'w RunManager) {
+        (&w.host, &w.rm)
+    }
+}
+
 impl Worlds for EngineWorlds<'_> {
     type W = World;
 
