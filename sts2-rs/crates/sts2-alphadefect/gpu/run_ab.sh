@@ -13,6 +13,18 @@
 #            | mcts-be | mcts-all                                       (default: greedy df)
 #            | audit (examples/value_audit: the value head's Bellman residual and sibling ranks at
 #              Boss/Elite decisions; VA_WORLDS [16], VA_CANDS [4], VA_STRIDE [10])
+#            | fight-label (examples/fight_label: fight-outcome labels for the fight value net; FL_ARGS extra flags;
+#              output OUTDIR/fight-label/s<k>.jsonl.gz)
+#            | fight-eval (examples/fight_eval: many-world labels and sibling moves for the fight net; FE_NET the
+#              net file, FE_ARGS extra flags)
+#            | boss2-eval (examples/boss2_eval: act-3 second boss from V(s) snapshots; SEEDS = the task file, FE_NET,
+#              FE_ARGS e.g. "--policies C --worlds 4")
+#            | seg-net-audit (examples/seg_net_audit: S2 for search_net: policy, greedy, search and AD plays played
+#              to the fight's end by greedy + rules; FE_NET, FE_ARGS)
+#            | seg-net-check (examples/seg_net_check: the segment search's direct leaf frames against the host's,
+#              and search_net's costs; FE_NET, FE_ARGS)
+#            | seg-audit (examples/seg_audit: greedy vs AD vs segment search picks at AD-gated
+#              Boss/Elite decisions, played to the fight's end; VA_WORLDS [16], VA_STRIDE [18])
 #   SHARDS:  run_eval processes per variant (default 200)
 #   GPUS:    comma list of GPU indices (default: every GPU nvidia-smi lists)
 # Environment (defaults in brackets):
@@ -129,6 +141,41 @@ for v in "${VARIANTS[@]}"; do
       extra=()
       args=(--worlds "${VA_WORLDS:-16}" --cands "${VA_CANDS:-4}" --stride "${VA_STRIDE:-10}")
       ;;
+    seg-audit)
+      bin="$(dirname "$BIN")/seg_audit"
+      extra=()
+      args=(--worlds "${VA_WORLDS:-16}" --stride "${VA_STRIDE:-18}")
+      ;;
+    fight-label)
+      bin="$(dirname "$BIN")/fight_label"
+      extra=()
+      # shellcheck disable=SC2206
+      args=(${FL_ARGS:-})
+      ;;
+    boss2-eval)
+      bin="$(dirname "$BIN")/boss2_eval"
+      extra=()
+      # shellcheck disable=SC2206
+      args=(--net "${FE_NET:?FE_NET: the fight net (fight_nnue.bin)}" ${FE_ARGS:-})
+      ;;
+    seg-net-audit)
+      bin="$(dirname "$BIN")/seg_net_audit"
+      extra=()
+      # shellcheck disable=SC2206
+      args=(--net "${FE_NET:?FE_NET: the fight net (fight_nnue.bin)}" ${FE_ARGS:-})
+      ;;
+    seg-net-check)
+      bin="$(dirname "$BIN")/seg_net_check"
+      extra=()
+      # shellcheck disable=SC2206
+      args=(--net "${FE_NET:?FE_NET: the fight net (fight_nnue.bin)}" ${FE_ARGS:-})
+      ;;
+    fight-eval)
+      bin="$(dirname "$BIN")/fight_eval"
+      extra=()
+      # shellcheck disable=SC2206
+      args=(--net "${FE_NET:?FE_NET: the fight net (fight_nnue.bin)}" ${FE_ARGS:-})
+      ;;
     greedy) args=(--mode greedy) ;;
     df) args=(--mode greedy --draw-first) ;;
     lethal) args=(--mode greedy --lethal) ;;
@@ -152,8 +199,14 @@ for v in "${VARIANTS[@]}"; do
     else
       inf=tract
     fi
-    "${client_prefix[@]}" "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
-      "${args[@]}" --out "$OUT/$v/s$k.jsonl" "${extra[@]}" 2>>"$OUT/$v/s$k.log" &
+    if [ "$v" = fight-label ]; then
+      # Large output (AD frames): gzip it on the fly.
+      "${client_prefix[@]}" "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
+        "${args[@]}" --out /dev/stdout 2>>"$OUT/$v/s$k.log" | gzip -1 > "$OUT/$v/s$k.jsonl.gz" &
+    else
+      "${client_prefix[@]}" "$bin" --seeds "$SEEDS" --start "$START" --count "$COUNT" --shard "$k/$K" --model "$MODEL" --infer "$inf" \
+        "${args[@]}" --out "$OUT/$v/s$k.jsonl" "${extra[@]}" 2>>"$OUT/$v/s$k.log" &
+    fi
     workers+=($!)
     n=$((n + 1))
   done

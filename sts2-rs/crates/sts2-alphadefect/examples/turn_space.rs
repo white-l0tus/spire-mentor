@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::hdr;
 use sts2_alphadefect::model::Model;
 use sts2_alphadefect::potion_order::{Phase, PotionRules};
+use sts2_alphadefect::segment::{action_key, features, group_key};
 use sts2_core::run_manager::Phase as RunPhase;
 use sts2_core::{Action, CombatPhase, CombatState, StepResult};
 
@@ -113,84 +114,7 @@ fn is_potion(a: &Action) -> bool {
     sts2_alphadefect::potion_order::is_potion_action(a)
 }
 
-/// The parts of an end state the dominance front does not compare
-/// numerically: the cards in each pile (as multisets, uids left out), the
-/// orbs, the potions left. Only end states with equal keys are compared.
-fn group_key(s: &CombatState) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let pile = |uids: &[sts2_core::CardUid]| -> Vec<u64> {
-        let mut v: Vec<u64> = uids
-            .iter()
-            .filter_map(|&u| sts2_core::card_by_uid(&s.cards, u).copied())
-            .map(|mut c| {
-                c.uid = sts2_core::CardUid::new(1).expect("uid");
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                c.hash(&mut h);
-                h.finish()
-            })
-            .collect();
-        v.sort_unstable();
-        v
-    };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    pile(&s.player.hand).hash(&mut h);
-    pile(&s.player.draw).hash(&mut h);
-    pile(&s.player.discard).hash(&mut h);
-    pile(&s.player.exhaust).hash(&mut h);
-    s.player.orbs.slots.as_slice().hash(&mut h);
-    let mut pots: Vec<String> = s.player.potions.iter().map(|k| format!("{k:?}")).collect();
-    pots.sort();
-    pots.hash(&mut h);
-    h.finish()
-}
 
-/// What `a` plays at `s`, uids left out (the same card, potion or pick from
-/// two states is the same key).
-fn action_key(s: &CombatState, a: &Action) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let card_fp = |u: Option<&sts2_core::CardUid>| -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some(mut c) = u.and_then(|&u| sts2_core::card_by_uid(&s.cards, u).copied()) {
-            c.uid = sts2_core::CardUid::new(1).expect("uid");
-            c.hash(&mut h);
-        }
-        h.finish()
-    };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    match a {
-        Action::PlayCard { hand_index, target } => {
-            (
-                0u8,
-                card_fp(s.player.hand.get(usize::from(*hand_index))),
-                *target,
-            )
-                .hash(&mut h);
-        }
-        Action::ResolveChoice { selection } => {
-            let pc = s.pending_choice.as_ref();
-            let picks: Vec<u64> = selection
-                .iter()
-                .map(|&i| {
-                    card_fp(
-                        pc.and_then(|p| p.options.get(usize::from(i)))
-                            .and_then(|o| o.card_uid.as_ref()),
-                    )
-                })
-                .collect();
-            (1u8, picks).hash(&mut h);
-        }
-        _ => match sts2_alphadefect::potion_order::potion_of(s, a) {
-            Some(k) => (
-                2u8,
-                format!("{k:?}"),
-                format!("{a:?}").contains("target: Some"),
-            )
-                .hash(&mut h),
-            None => (3u8, format!("{a:?}")).hash(&mut h),
-        },
-    }
-    h.finish()
-}
 
 /// Front of `items` (group, features): the items no other item of the same
 /// group dominates.
@@ -258,83 +182,6 @@ fn front(w: &Walk) -> Value {
            "to_value": front + w.chance_states.len(), "to_value_front": front + chance_front})
 }
 
-/// What a turn's end state is worth, each component "higher is better", for
-/// the dominance check (an end state the pruning drops is covered when a kept
-/// one is at least as good in every component).
-fn features(s: &CombatState) -> Vec<i32> {
-    use sts2_core::PowerKind as P;
-    let enemy = |k: Option<P>| -> i32 {
-        s.enemy_uids
-            .iter()
-            .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
-            .filter(|c| c.current_hp > 0)
-            .map(|c| match k {
-                None => c.current_hp,
-                Some(k) => c
-                    .powers
-                    .iter()
-                    .filter_map(|&p| {
-                        s.powers
-                            .get_by_id(p.0)
-                            .filter(|p| p.kind == k)
-                            .map(|p| p.amount)
-                    })
-                    .sum(),
-            })
-            .sum()
-    };
-    let alive = s
-        .enemy_uids
-        .iter()
-        .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
-        .filter(|c| c.current_hp > 0)
-        .count() as i32;
-    let enemy_block: i32 = s
-        .enemy_uids
-        .iter()
-        .filter_map(|&u| sts2_core::creature_by_id(&s.creatures, u.0))
-        .filter(|c| c.current_hp > 0)
-        .map(|c| c.block)
-        .sum();
-    let mut v = vec![
-        -enemy(None),
-        -alive,
-        -enemy(Some(P::Strength)),
-        -enemy_block,
-    ];
-    for k in [
-        P::Vulnerable,
-        P::Weak,
-        P::Poison,
-        P::Doom,
-        P::Demise,
-        P::Shrink,
-    ] {
-        v.push(enemy(Some(k)));
-    }
-    v.extend([
-        s.player.current_hp,
-        s.player.block,
-        s.player.potions.len() as i32,
-        i32::from(s.player.stars),
-        i32::from(s.player.orbs.capacity),
-    ]);
-    for k in [
-        P::Strength,
-        P::Dexterity,
-        P::Focus,
-        P::Plating,
-        P::Thorns,
-        P::Regen,
-        P::Intangible,
-        P::Buffer,
-        P::Ritual,
-        P::Metallicize,
-    ] {
-        v.push(s.player_power_amount(k));
-    }
-    v
-}
 
 impl Walk {
     /// The action sequences from `s` (depth `d`) to a leaf; every distinct
