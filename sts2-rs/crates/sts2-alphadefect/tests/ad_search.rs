@@ -10,11 +10,11 @@ use fool_alphadefect_adapter::obs::{Frame, CAND_FEATS, CAND_INTS, TOK_FEATS, TOK
 use serde_json::Value;
 use sts2_alphadefect::ad_search::{
     completed, crc32, decision_seed, frame_keys, gated, hdr, search, select, sigma, Cfg, Desc,
-    Eval, FightCtx, Key, Node, Worlds,
+    Eval, FightCtx, Key, Node, Out, Reduce, Slot, Worlds,
 };
 
 fn key(i: i64) -> Key {
-    Key(0, i as i32, Desc::None, Desc::None)
+    Key(0, i as i32, Desc::None, Desc::None, 0)
 }
 
 fn node_of(c: &Value) -> Node {
@@ -356,4 +356,138 @@ fn width_batches_the_leaves() {
     .unwrap();
     assert_eq!((o1.best, o1.evals, o1.nodes), (o2.best, o2.evals, o2.nodes));
     let _ = o;
+}
+
+// ─────────────────────── `Cfg::opt`: the engine's reductions ───────────────────────
+
+/// The toy game with an engine reduction: `root` at the root, `node` below.
+struct OptToy {
+    toy: Toy,
+    root: Reduce,
+    node: Option<Reduce>,
+}
+
+impl Worlds for OptToy {
+    type W = ToyWorld;
+    fn start(&mut self, seed: u32, first: usize) -> Result<ToyWorld, String> {
+        self.toy.start(seed, first)
+    }
+    fn step(&mut self, w: &mut ToyWorld, i: usize) -> Result<(), String> {
+        self.toy.step(w, i)
+    }
+    fn frame<'a>(&self, w: &'a ToyWorld) -> &'a Frame {
+        self.toy.frame(w)
+    }
+    fn steps(&self, w: &ToyWorld) -> usize {
+        self.toy.steps(w)
+    }
+    fn reduce(&self, w: Option<&ToyWorld>) -> Option<Reduce> {
+        match w {
+            None => Some(self.root.clone()),
+            Some(_) => self.node.clone(),
+        }
+    }
+}
+
+fn opt_run(cands: usize, p: &[f64], root: Reduce, node: Option<Reduce>, opt: bool) -> Out {
+    let mut w = OptToy {
+        toy: Toy {
+            cands,
+            fail_first: None,
+            started: 0,
+        },
+        root,
+        node,
+    };
+    let cfg = Cfg {
+        opt,
+        ..Cfg::default()
+    };
+    search(
+        &mut w,
+        &toy_eval(),
+        &frame(cands, true, false, 50),
+        p,
+        1000,
+        FightCtx::default(),
+        &cfg,
+    )
+    .expect("search")
+}
+
+fn digest(o: &Out) -> String {
+    format!(
+        "{} {} {:?} {:?} {} {} {} {} {}",
+        o.best,
+        o.greedy,
+        o.cands,
+        o.q.iter().map(|(c, q, n)| (*c, q.to_bits(), *n)).collect::<Vec<_>>(),
+        o.sims,
+        o.evals,
+        o.nodes,
+        o.chance,
+        o.changed
+    )
+}
+
+fn potion_slots_1_2(n: usize) -> Reduce {
+    Reduce {
+        slots: (0..n)
+            .map(|i| if i == 1 || i == 2 { Slot::Class(7) } else { Slot::Frame })
+            .collect(),
+        win: vec![],
+    }
+}
+
+#[test]
+fn opt_off_ignores_the_reduction() {
+    let p = [0.4, 0.3, 0.2, 0.1];
+    let plain = run(4, &p, &Cfg::default(), None);
+    let red = Reduce {
+        slots: vec![Slot::Masked, Slot::Class(1), Slot::Class(1), Slot::Frame],
+        win: vec![3],
+    };
+    let off = opt_run(4, &p, red.clone(), Some(red), false);
+    assert_eq!(digest(&plain), digest(&off));
+    assert!(!off.kill && off.merged == 0 && off.masked == 0);
+}
+
+#[test]
+fn opt_s7_takes_the_win_without_simulations() {
+    let o = opt_run(4, &[0.4, 0.3, 0.2, 0.1], potion_slots_1_2(4), None, true);
+    assert!(!o.kill && o.sims > 0);
+    let mut red = potion_slots_1_2(4);
+    red.win = vec![3, 2];
+    let o = opt_run(4, &[0.4, 0.3, 0.2, 0.1], red, None, true);
+    // Of the wins, the likeliest action: 2 (merged with 1, 0.5) over 3 (0.1),
+    // taken as its representative 1.
+    assert!(o.kill && o.changed);
+    assert_eq!((o.best, o.greedy, o.sims, o.evals), (1, 0, 0, 0));
+}
+
+#[test]
+fn opt_potion_slots_pool_their_prior_and_visits() {
+    let p = [0.4, 0.3, 0.2, 0.1];
+    let off = opt_run(4, &p, potion_slots_1_2(4), None, false);
+    assert!(off.cands.contains(&1) && off.cands.contains(&2));
+    let on = opt_run(4, &p, potion_slots_1_2(4), Some(potion_slots_1_2(4)), true);
+    assert!(on.cands.contains(&1) && !on.cands.contains(&2), "{:?}", on.cands);
+    assert_eq!(on.merged, 1);
+    assert_eq!(on.errors, 0);
+    // The pooled action (0.5) is now above the model's own (0.4).
+    let visits = |o: &Out, c: usize| o.q.iter().find(|x| x.0 == c).map_or(0, |x| x.2);
+    assert!(visits(&on, 1) >= visits(&off, 1));
+}
+
+#[test]
+fn opt_a_masked_greedy_move_stands_down() {
+    let red = Reduce {
+        slots: vec![Slot::Masked, Slot::Frame, Slot::Frame, Slot::Frame],
+        win: vec![],
+    };
+    let o = opt_run(4, &[0.5, 0.3, 0.15, 0.05], red, None, true);
+    assert_eq!(o.masked, 1);
+    assert!(!o.cands.contains(&0), "{:?}", o.cands);
+    assert!(o.changed && o.best != 0 && o.greedy == 0);
+    assert_eq!(o.errors, 0);
 }

@@ -7,6 +7,9 @@ use sts2_alphadefect::ad_search::{hdr, Worlds};
 use sts2_alphadefect::ad_world::{reseed, EngineWorlds};
 use sts2_core::run_manager::{RunAction, RunManager};
 
+// 각 테스트가 독점적으로 호스트의 프로세스 전역 관측 상태를 사용한다.
+static HOST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A fresh run walked (first candidate each time) to its first fight turn
 /// with a draw pile to shuffle.
 fn first_fight(seed: &str) -> (Host, RunManager) {
@@ -60,6 +63,7 @@ fn end_turn(host: &Host) -> usize {
 
 #[test]
 fn a_reseed_keeps_the_public_frame() {
+    let _host_lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for seed in ["W1_0", "W1_1", "W1_2"] {
         let (host, rm) = first_fight(seed);
         let f0 = observe(&host, &rm);
@@ -77,6 +81,7 @@ fn a_reseed_keeps_the_public_frame() {
 
 #[test]
 fn worlds_differ_by_seed_and_repeat_by_seed() {
+    let _host_lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (host, rm) = first_fight("W1_3");
     let _ = observe(&host, &rm);
     let mut probe = host.clone();
@@ -101,6 +106,7 @@ fn worlds_differ_by_seed_and_repeat_by_seed() {
 
 #[test]
 fn the_true_future_does_not_leak() {
+    let _host_lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Two roots that differ only in what the player cannot see: the same
     // world seed gives the same world.
     let (host, rm) = first_fight("W1_4");
@@ -127,6 +133,7 @@ fn the_true_future_does_not_leak() {
 
 #[test]
 fn worlds_step_on_and_count_their_frames() {
+    let _host_lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (host, rm) = first_fight("W1_5");
     let mut probe = host.clone();
     let mut prm = rm.clone();
@@ -149,6 +156,7 @@ fn worlds_step_on_and_count_their_frames() {
 
 #[test]
 fn the_reward_streams_are_redrawn_in_the_fight_and_the_run() {
+    let _host_lock = HOST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_host, rm) = first_fight("W1_6");
     let draw = |s: u32| {
         let mut r = rm.clone();

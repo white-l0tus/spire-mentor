@@ -3,11 +3,56 @@
 //! run 18L1N6SQYNUB, floor 2, the Shrinker Beetle, a Monster room). The
 //! tests skip without the v36500 model file.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
 use sts2_advisor::instinct_advisor::{Context, ExternalBrain};
 use sts2_alphadefect::backend::AlphaDefect;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestEnv {
+    saved: Vec<(&'static str, Option<OsString>)>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl TestEnv {
+    fn new(settings: &[(&str, &str)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = Vec::new();
+        for key in [
+            "STS2_RULES",
+            "STS2_AD_SEARCH",
+            "STS2_AD_SEARCH_OPT",
+            "STS2_AD_SEARCH_ROOMS",
+            "STS2_AD_SEARCH_SIMS",
+            "STS2_RULES_BUDGET_MS",
+            "STS2_RULES35_BUDGET_MS",
+        ] {
+            saved.push((key, std::env::var_os(key)));
+            std::env::remove_var(key);
+        }
+        let guard = Self { saved, _lock: lock };
+        for &(key, value) in settings {
+            std::env::set_var(key, value);
+        }
+        guard
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+}
 
 fn cases() -> Vec<Value> {
     include_str!("fixtures/next_lethal_cases.jsonl")
@@ -59,7 +104,7 @@ fn advise(prefix: &str) -> Option<Value> {
 
 #[test]
 fn a_monster_fight_is_not_searched_by_default() {
-    std::env::set_var("STS2_RULES", "off");
+    let _env = TestEnv::new(&[("STS2_RULES", "off")]);
     let Some(a) = advise("a11") else { return };
     assert!(
         a.get("search").is_none_or(Value::is_null),
@@ -70,8 +115,7 @@ fn a_monster_fight_is_not_searched_by_default() {
 
 #[test]
 fn every_room_searches_an_unsure_decision() {
-    std::env::set_var("STS2_RULES", "off");
-    std::env::set_var("STS2_AD_SEARCH_ROOMS", "all");
+    let _env = TestEnv::new(&[("STS2_RULES", "off"), ("STS2_AD_SEARCH_ROOMS", "all")]);
     let Some(a) = advise("a11") else { return };
     let s = &a["search"];
     assert_eq!(s["ran"], true, "{s}");
@@ -93,9 +137,11 @@ fn every_room_searches_an_unsure_decision() {
 #[test]
 fn a_rule_that_settled_the_move_stands() {
     // The next-turn lethal rule takes this decision: no search after it.
-    std::env::set_var("STS2_AD_SEARCH_ROOMS", "all");
-    std::env::set_var("STS2_RULES_BUDGET_MS", "60000");
-    std::env::set_var("STS2_RULES35_BUDGET_MS", "60000");
+    let _env = TestEnv::new(&[
+        ("STS2_AD_SEARCH_ROOMS", "all"),
+        ("STS2_RULES_BUDGET_MS", "60000"),
+        ("STS2_RULES35_BUDGET_MS", "60000"),
+    ]);
     let Some(a) = advise("a11") else { return };
     assert!(!a["dominance"].is_null(), "{}", a["note"]);
     assert!(
@@ -107,9 +153,11 @@ fn a_rule_that_settled_the_move_stands() {
 
 #[test]
 fn off_is_off() {
-    std::env::set_var("STS2_RULES", "off");
-    std::env::set_var("STS2_AD_SEARCH_ROOMS", "all");
-    std::env::set_var("STS2_AD_SEARCH", "off");
+    let _env = TestEnv::new(&[
+        ("STS2_RULES", "off"),
+        ("STS2_AD_SEARCH_ROOMS", "all"),
+        ("STS2_AD_SEARCH", "off"),
+    ]);
     let Some(a) = advise("a11") else { return };
     assert!(a.get("search").is_none_or(Value::is_null));
 }

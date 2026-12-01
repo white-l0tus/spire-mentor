@@ -60,6 +60,11 @@
 //! Many processes share one server, which batches their frames; a lost
 //! server ends the process (no fallback). See `gpu/README.md`.
 //!
+//! `--fight-net FILE` (별칭 `--net`)은 지정한 방에서 `boss2_eval`의 정책 C처럼
+//! 규칙 적용 후 세그먼트 탐색을 실행한다. 선택된 수순은 합법인 동안 따르고,
+//! 탐색이 변경을 제안하지 않으면 규칙 또는 greedy 결정을 유지한다.
+//! `--boundary act3-boss2`는 마지막 액트의 두 번째 보스에서만 사용한다.
+//!
 //! One run at a time per process (the encoder's per-run state is process-
 //! wide): shard seeds over processes with `--shard K/N`.
 //!
@@ -82,7 +87,11 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_advisor::instinct::combat_form;
 use sts2_advisor::search::RecommendConfig;
+use sts2_alphadefect::ad_search::{first_index, frame_keys};
+use sts2_alphadefect::boundary_utility::BoundaryArg;
+use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
+use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::GameVersion;
 
@@ -129,6 +138,11 @@ struct Args {
     ad: bool,
     ad_sims: usize,
     ad_width: usize,
+    /// `--ad-opt`: AD search's sound action-set reductions (S-2, E-1, P-6,
+    /// S-7; `ad_search::Cfg::opt`). Off, the measured search.
+    ad_opt: bool,
+    fight_net: Option<PathBuf>,
+    net_cfg: NetCfg,
 }
 
 fn usage() -> ! {
@@ -137,7 +151,8 @@ fn usage() -> ! {
          [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
-         [--ad] [--ad-sims 32] [--ad-width 7] [-v]"
+         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-opt] [--fight-net FILE | --net FILE] \
+         [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] [-v]"
     );
     std::process::exit(2)
 }
@@ -174,8 +189,16 @@ fn parse_args() -> Args {
         ad: false,
         ad_sims: 32,
         ad_width: 7,
+        ad_opt: false,
+        fight_net: None,
+        net_cfg: NetCfg {
+            screen: 4096,
+            pot_cost: 0.0,
+            ..NetCfg::default()
+        },
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut net_options = false;
     let mut i = 0;
     while i < v.len() {
         let next = || v.get(i + 1).cloned().unwrap_or_else(|| usage());
@@ -288,10 +311,41 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--fight-net" | "--net" => a.fight_net = Some(next().into()),
+            flag @ ("--ad-top-k" | "--front" | "--margin" | "--lcb-beta" | "--hp-weight" | "--boundary") => {
+                net_options = true;
+                let value = next();
+                match flag {
+                    "--front" => {
+                        a.net_cfg.front = sts2_alphadefect::front::FrontMode::parse(&value)
+                            .unwrap_or_else(|_| usage())
+                    }
+                    "--ad-top-k" => a.net_cfg.ad_top_k = value.parse().unwrap_or_else(|_| usage()),
+                    "--margin" => a.net_cfg.margin = value.parse().unwrap_or_else(|_| usage()),
+                    "--lcb-beta" => a.net_cfg.lcb_beta = value.parse().unwrap_or_else(|_| usage()),
+                    "--hp-weight" => {
+                        a.net_cfg.hp_weight = value.parse().unwrap_or_else(|_| usage())
+                    }
+                    _ => {
+                        a.net_cfg.boundary = match value.as_str() {
+                            "legacy" => None,
+                            "act3-boss2" => {
+                                BoundaryArg::Act3Boss2.resolve().expect("built-in boundary")
+                            }
+                            _ => usage(),
+                        }
+                    }
+                }
+            }
             "--ad-sims" => a.ad_sims = next().parse().unwrap_or_else(|_| usage()),
             "--ad-width" => a.ad_width = next().parse().unwrap_or_else(|_| usage()),
             "-v" | "--verbose" => {
                 a.verbose = true;
+                i += 1;
+                continue;
+            }
+            "--ad-opt" => {
+                a.ad_opt = true;
                 i += 1;
                 continue;
             }
@@ -304,6 +358,14 @@ fn parse_args() -> Args {
     }
     if a.no_next_lethal {
         a.next_lethal = false;
+    }
+    if (net_options && a.fight_net.is_none())
+        || (a.fight_net.is_some() && (a.ad || a.mode != Mode::Greedy))
+        || !a.net_cfg.margin.is_finite()
+        || !(a.net_cfg.lcb_beta.is_finite() && a.net_cfg.lcb_beta >= 0.0)
+        || !(0.0..=1.0).contains(&a.net_cfg.hp_weight)
+    {
+        usage();
     }
     let rules = a.draw_first || a.lethal || a.reorder || a.next_lethal || a.veto || a.overblock;
     if a.seeds.as_os_str().is_empty() || ((rules || a.ad) && a.mode != Mode::Greedy) {
@@ -565,7 +627,7 @@ fn search_pick(
 }
 
 #[allow(clippy::too_many_lines)]
-fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
+fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net>) -> Value {
     let t0 = Instant::now();
     let calls0 = model.calls();
     let trips0 = model.trips();
@@ -611,11 +673,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
     // `--veto` / `--overblock`: positions checked, the rules' checks, the
     // plays changed, why a check was not proven, and the time.
     let mut r35 = Rules35::default();
+    let mut line = std::collections::VecDeque::<segment::Move>::new();
     let mut ad = AdStats::default();
     let mut tm = Laps::new(model);
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
+        opt: args.ad_opt,
         ..Default::default()
     };
     loop {
@@ -828,6 +892,55 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
         // AD search: a decision in a `--rooms` fight (its in-fight selects
         // too, as the original searched every in-combat frame) that no rule
         // changed or settled.
+        if let Some(net) = net {
+            if !fighting || !wanted {
+                line.clear();
+            } else if nc > 1 {
+                if let Some(pick) = line
+                    .pop_front()
+                    .and_then(|m| segment::host_move(&host, &rm, &m))
+                {
+                    act = pick;
+                } else {
+                    line.clear();
+                    if fight_turn
+                        && sts2_alphadefect::ad_search::gated(&probs, &ad_cfg)
+                        && first_index(&frame_keys(&f.frame)).len() > 1
+                    {
+                        let mut cfg = args.net_cfg.clone();
+                        if !(rs.act_index == 3 && room == "Boss" && rs.at_second_boss_point()) {
+                            cfg.boundary = None;
+                        }
+                        let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
+                        let globals = fool_alphadefect_adapter::obs::Globals::save();
+                        let ts = Instant::now();
+                        let result = segment::search_net(&host, &rm, &probs, model, net, dec, &cfg);
+                        globals.restore();
+                        let ms = ts.elapsed().as_secs_f64() * 1000.0;
+                        search_ms += ms;
+                        searched.push(ms);
+                        let fl = fights.last_mut().expect("active fight");
+                        fl.searches += 1;
+                        fl.search_ms += ms;
+                        match result {
+                            Ok((out, _)) if out.changed => {
+                                fl.changed += 1;
+                                act = out.best;
+                                line.extend(out.line.into_iter().skip(1));
+                            }
+                            Ok(_) => {}
+                            Err(e) => *errors.entry(format!("fight-net: {e}")).or_default() += 1,
+                        }
+                    }
+                }
+            } else if line
+                .front()
+                .is_some_and(|m| segment::host_move(&host, &rm, m) == Some(0))
+            {
+                line.pop_front();
+            }
+            tm.lap(model, "fight_net");
+        }
         if args.ad
             && header[11] != 0
             && wanted
@@ -1111,6 +1224,9 @@ struct AdStats {
     ms: f64,
     ms_worlds: f64,
     ms_eval: f64,
+    kills: usize,
+    merged: usize,
+    masked: usize,
 }
 
 impl AdStats {
@@ -1130,13 +1246,17 @@ impl AdStats {
         self.ms += o.ms;
         self.ms_worlds += o.ms_worlds;
         self.ms_eval += o.ms_eval;
+        self.kills += usize::from(o.kill);
+        self.merged += o.merged;
+        self.masked += o.masked;
     }
 
     fn to_value(&self) -> Value {
         json!({"searches": self.searches, "changed": self.changed, "sims": self.sims, "evals": self.evals,
                "nodes": self.nodes, "chance": self.chance, "term": self.term, "post": self.post,
                "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth,
-               "batches": self.batches, "ms": self.ms.round(), "ms_worlds": self.ms_worlds.round(), "ms_eval": self.ms_eval.round()})
+               "batches": self.batches, "ms": self.ms.round(), "ms_worlds": self.ms_worlds.round(), "ms_eval": self.ms_eval.round(),
+               "kills": self.kills, "merged": self.merged, "masked": self.masked})
     }
 }
 
@@ -1245,6 +1365,12 @@ fn main() {
             .map(str::to_string)
             .collect(),
     };
+    let net = args.fight_net.as_ref().map(|p| {
+        Net::load(p).unwrap_or_else(|e| {
+            eprintln!("run_eval: fight-net: {e}");
+            std::process::exit(2)
+        })
+    });
     let model = Model::open(&args.infer, &args.model).unwrap_or_else(|e| {
         eprintln!("run_eval: model: {e}");
         std::process::exit(2)
@@ -1285,16 +1411,28 @@ fn main() {
         if done.contains(seed) {
             continue;
         }
-        let rec = std::panic::catch_unwind(AssertUnwindSafe(|| play_run(seed, idx, &args, &model)))
-            .unwrap_or_else(|p| {
-                let why = p
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                    .unwrap_or_default();
-                json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1,
+        let mut rec = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            play_run(seed, idx, &args, &model, net.as_ref())
+        }))
+        .unwrap_or_else(|p| {
+            let why = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default();
+            json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1,
                        "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
+        });
+        rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
+        if let Some(path) = &args.fight_net {
+            let cfg = &args.net_cfg;
+            rec["fight_net"] = json!({
+                "path": path, "front": format!("{:?}", cfg.front).to_lowercase(),
+                "margin": cfg.margin, "lcb_beta": cfg.lcb_beta, "hp_weight": cfg.hp_weight,
+                "boundary": if cfg.boundary.is_some() { "act3-boss2" } else { "legacy" },
+                "rooms": if args.rooms == Rooms::All { "all" } else { "boss,elite" }
             });
+        }
         writeln!(out, "{rec}").expect("write");
         out.flush().expect("flush");
         if args.verbose {

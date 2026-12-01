@@ -506,6 +506,57 @@ pub struct WireInstanceState<'a> {
 }
 
 impl MonsterAi {
+    /// 세그먼트 안에서 달라질 수 있는 AI 진행 상태와 이동표의 구성값.
+    pub fn hash_segment_state<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        (
+            self.initial,
+            self.current,
+            &self.state_log,
+            self.performed_first_move,
+            self.initial_resolved,
+            self.performed_at_least_once,
+            self.owner_uid,
+            self.counter,
+            self.forced_next_state,
+            self.current_forced,
+            self.performing_forced,
+            self.slot,
+        )
+            .hash(h);
+        self.after_death.is_some().hash(h);
+        // 콘텐츠 콜백은 몬스터·이동 ID에 고정된다. 스턴 삽입과 버프량 변경은
+        // 같은 ID의 복제본에서도 일어나므로 표의 실제 데이터도 읽는다.
+        for (id, st) in self.states.iter() {
+            id.hash(h);
+            std::mem::discriminant(st).hash(h);
+            match st {
+                MonsterState::Move(m) => {
+                    (m.id, &m.intents, m.follow_up, m.must_perform_once).hash(h)
+                }
+                MonsterState::RandomBranch(r) => {
+                    r.branches.len().hash(h);
+                    for b in &r.branches {
+                        (
+                            b.state_id,
+                            b.repeat_type,
+                            b.max_times,
+                            b.weight.to_bits(),
+                            b.cooldown,
+                        )
+                            .hash(h);
+                    }
+                }
+                MonsterState::ConditionalBranch(c) => {
+                    c.branches.len().hash(h);
+                    for b in &c.branches {
+                        b.state_id.hash(h);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn new(states: BTreeMap<StateId, MonsterState>, initial: StateId) -> Self {
         let mut ai = Self {
             states: std::sync::Arc::new(StateTable::from(states)),

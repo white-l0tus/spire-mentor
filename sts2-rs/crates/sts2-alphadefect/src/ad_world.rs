@@ -246,4 +246,19 @@ impl Worlds for EngineWorlds<'_> {
     fn steps(&self, w: &World) -> usize {
         w.steps
     }
+
+    /// The engine's reduction ([`crate::ad_opt::reduce`]) where the frame is
+    /// a fight decision whose candidates are the host's actions.
+    fn reduce(&self, w: Option<&World>) -> Option<crate::ad_search::Reduce> {
+        let (host, rm, n) = match w {
+            Some(w) => (&w.host, &w.rm, Some(w.frame.frame.num_cands())),
+            None => (self.host, self.rm, None),
+        };
+        let c = rm.combat.as_ref().filter(|c| !c.is_over)?;
+        let acts = host.actions();
+        if n.is_some_and(|n| n != acts.len()) {
+            return None;
+        }
+        guarded(|| Ok(crate::ad_opt::reduce(c, acts, w.is_none()))).ok()
+    }
 }

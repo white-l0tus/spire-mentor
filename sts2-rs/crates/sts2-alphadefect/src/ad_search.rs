@@ -134,9 +134,11 @@ fn desc(f: &Frame, t: i32, en: &[usize]) -> Desc {
 }
 
 /// A candidate's semantic key (`sim_pimc.cand_keys` without its
-/// duplicate counter): action kind, vocabulary id, records A and B.
+/// duplicate counter): action kind, vocabulary id, records A and B, and a
+/// tag that is 0 unless [`Cfg::opt`] tells two candidates with equal frame
+/// keys apart ([`effective_keys`]: an S-2 copy whose guard fails).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Key(pub i32, pub i32, pub Desc, pub Desc);
+pub struct Key(pub i32, pub i32, pub Desc, pub Desc, pub u32);
 
 /// Every candidate's key, in frame order (`tree_search.frame_keys`).
 #[must_use]
@@ -153,6 +155,7 @@ pub fn frame_keys(f: &Frame) -> Vec<Key> {
                 ci(f, c, 3),
                 desc(f, ci(f, c, 1), &en),
                 desc(f, b, &en),
+                0,
             )
         })
         .collect()
@@ -217,6 +220,116 @@ pub fn merged_prior(p: &[f64], keys: &[Key]) -> BTreeMap<Key, f64> {
     out
 }
 
+// ─────────────────────── the optimised action set ───────────────────────
+
+/// What the engine says one candidate is, under [`Cfg::opt`]
+/// ([`crate::ad_opt`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Its frame key, as without `opt` (equal frame keys are one action).
+    Frame,
+    /// 동형 적의 대표를 대상으로 하는 같은 카드의 프레임 키.
+    FrameOf(usize),
+    /// An engine class: candidates of one class are one action (S-2 copies,
+    /// E-1 isomorphic targets); a class never merges with another class or
+    /// with a [`Slot::Frame`] candidate, even where their frame keys agree.
+    Class(u64),
+    /// A move that changes nothing (P-6): not searched, its prior dropped.
+    Masked,
+}
+
+/// The engine's reduction of one frame's candidates ([`Worlds::reduce`]).
+#[derive(Clone, Debug, Default)]
+pub struct Reduce {
+    /// Per candidate, in frame order.
+    pub slots: Vec<Slot>,
+    /// S-7 (the root only): candidates that win the fight now, no potion
+    /// spent, the win not a roll.
+    pub win: Vec<usize>,
+}
+
+/// The candidates' actions under `red` (`None`: masked). A class (or a
+/// frame key) stands for its first candidate's frame key; a representative
+/// whose frame key an earlier, different representative already took is
+/// tagged with its own index + 1. Without `red`, the frame keys.
+#[must_use]
+pub fn effective_keys(keys: &[Key], red: Option<&Reduce>) -> Vec<Option<Key>> {
+    let Some(red) = red.filter(|r| r.slots.len() == keys.len()) else {
+        return keys.iter().cloned().map(Some).collect();
+    };
+    #[derive(PartialEq)]
+    enum G<'a> {
+        Frame(&'a Key),
+        Class(u64),
+    }
+    // (group, its representative's effective key)
+    let mut groups: Vec<(G, Key)> = Vec::new();
+    let mut out = Vec::with_capacity(keys.len());
+    for (i, (k, sl)) in keys.iter().zip(&red.slots).enumerate() {
+        let g = match sl {
+            Slot::Masked => {
+                out.push(None);
+                continue;
+            }
+            Slot::Frame => G::Frame(k),
+            Slot::FrameOf(j) => G::Frame(keys.get(*j).unwrap_or(k)),
+            Slot::Class(h) => G::Class(*h),
+        };
+        if let Some((_, ek)) = groups.iter().find(|(x, _)| *x == g) {
+            out.push(Some(ek.clone()));
+            continue;
+        }
+        let mut ek = k.clone();
+        if groups.iter().any(|(_, x)| *x == ek) {
+            ek.4 = i as u32 + 1;
+        }
+        groups.push((g, ek.clone()));
+        out.push(Some(ek));
+    }
+    // Everything masked: nothing to drop to.
+    if out.iter().all(Option::is_none) {
+        return keys.iter().cloned().map(Some).collect();
+    }
+    out
+}
+
+/// [`first_index`] over the actions left.
+#[must_use]
+pub fn first_index_eff(eff: &[Option<Key>]) -> Vec<(Key, usize)> {
+    let mut out: Vec<(Key, usize)> = Vec::new();
+    for (i, k) in eff.iter().enumerate() {
+        if let Some(k) = k {
+            if !out.iter().any(|(x, _)| x == k) {
+                out.push((k.clone(), i));
+            }
+        }
+    }
+    out
+}
+
+/// [`merged_prior`] over the actions left: the copies' prior summed into
+/// their representative, the masked moves' dropped and the rest
+/// renormalized to the mass the policy had (`renorm`).
+#[must_use]
+pub fn prior_eff(p: &[f64], eff: &[Option<Key>], renorm: bool) -> BTreeMap<Key, f64> {
+    let mut out = BTreeMap::new();
+    for (i, k) in eff.iter().enumerate() {
+        if let Some(k) = k {
+            *out.entry(k.clone()).or_insert(0.0) += p.get(i).copied().unwrap_or(0.0);
+        }
+    }
+    if renorm && eff.iter().any(Option::is_none) {
+        let total: f64 = p.iter().take(eff.len()).sum();
+        let kept: f64 = out.values().sum();
+        if kept > 0.0 && total > 0.0 {
+            for v in out.values_mut() {
+                *v *= total / kept;
+            }
+        }
+    }
+    out
+}
+
 // ───────────────────────────── the tree ─────────────────────────────
 
 /// One public position; edge statistics per action key.
@@ -265,6 +378,12 @@ pub struct Cfg {
     pub max_depth: usize,
     pub max_steps: usize,
     pub rewards: Rewards,
+    /// The engine's sound reductions of the action set ([`Worlds::reduce`],
+    /// [`crate::ad_opt`]): S-2 copies and E-1 isomorphic targets merged
+    /// (prior summed), P-6 no-op potions masked (prior renormalized), S-7 a
+    /// potion-free win at the root taken without simulations. Off, the
+    /// search is the measured one, bit for bit.
+    pub opt: bool,
 }
 
 impl Default for Cfg {
@@ -282,6 +401,7 @@ impl Default for Cfg {
             max_depth: 200,
             max_steps: 600,
             rewards: Rewards::default(),
+            opt: false,
         }
     }
 }
@@ -430,6 +550,11 @@ pub trait Worlds {
     fn frame<'a>(&self, w: &'a Self::W) -> &'a Frame;
     /// Frames the world has received, each auto-walked step counted.
     fn steps(&self, w: &Self::W) -> usize;
+    /// The engine's reduction of the candidates of world `w`'s frame (the
+    /// root's with `None`), read only under [`Cfg::opt`]. `None`: none.
+    fn reduce(&self, _w: Option<&Self::W>) -> Option<Reduce> {
+        None
+    }
 }
 
 /// The model over a batch of frames: per frame, the policy over its
@@ -483,6 +608,13 @@ pub struct Out {
     pub ms_eval: f64,
     /// Leaf batches evaluated.
     pub batches: usize,
+    /// [`Cfg::opt`]: S-7 took a potion-free win at the root.
+    pub kill: bool,
+    /// [`Cfg::opt`], at the root: actions merged beyond the frame keys'
+    /// own merge (S-2 potion slots, E-1 targets; net of split copies), and
+    /// candidates masked (P-6).
+    pub merged: usize,
+    pub masked: usize,
 }
 
 struct Live<W> {
@@ -495,8 +627,8 @@ struct Live<W> {
     floor: i32,
     act: i32,
     b3: bool,
-    /// The node this frame stands on, and its keys (a leaf).
-    node: Option<(usize, Vec<Key>)>,
+    /// The node this frame stands on, and its actions (a leaf).
+    node: Option<(usize, Vec<Option<Key>>)>,
 }
 
 struct Search<'a, WS: Worlds, E: Eval> {
@@ -529,10 +661,23 @@ pub fn search<WS: Worlds, E: Eval>(
 ) -> Result<Out, String> {
     let t_all = std::time::Instant::now();
     let keys = frame_keys(root);
-    let first = first_index(&keys);
-    let prior = merged_prior(p, &keys);
+    let red = if cfg.opt { worlds.reduce(None) } else { None };
+    let eff = effective_keys(&keys, red.as_ref());
+    let first = first_index_eff(&eff);
+    let prior = prior_eff(p, &eff, cfg.opt);
     let greedy = argmax(p);
-    let gk = keys[greedy].clone();
+    // The model's move as an action; a masked one stands down for the
+    // likeliest action left.
+    let model_key = eff[greedy].clone();
+    let gk = model_key.clone().unwrap_or_else(|| {
+        let mut best: Option<&(Key, usize)> = None;
+        for x in &first {
+            if best.is_none_or(|b| prior[&x.0] > prior[&b.0]) {
+                best = Some(x);
+            }
+        }
+        best.expect("an action is left").0.clone()
+    });
     // Prior descending; ties in first-seen order (Python's stable sort over
     // the dict's insertion order).
     let mut order: Vec<Key> = first.iter().map(|(k, _)| k.clone()).collect();
@@ -549,11 +694,44 @@ pub fn search<WS: Worlds, E: Eval>(
     }
     let idx = |k: &Key| first.iter().find(|(x, _)| x == k).map_or(0, |(_, i)| *i);
     let mut out = Out {
-        best: greedy,
+        best: if model_key.is_some() { greedy } else { idx(&gk) },
         greedy,
         cands: cands.iter().map(idx).collect(),
+        changed: model_key.is_none(),
         ..Out::default()
     };
+    if cfg.opt {
+        out.masked = eff.iter().filter(|k| k.is_none()).count();
+        // The actions the frame keys alone leave among the unmasked moves,
+        // less the ones left now (a split copy counts back).
+        let unmasked: Vec<Key> = keys
+            .iter()
+            .zip(&eff)
+            .filter(|(_, e)| e.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        out.merged = first_index(&unmasked).len().saturating_sub(first.len());
+        // S-7: a potion-free win now is taken, the likeliest of them.
+        let mut win: Option<(f64, usize)> = None;
+        for &i in red.as_ref().map_or(&[][..], |r| &r.win[..]) {
+            let Some(k) = eff.get(i).cloned().flatten() else {
+                continue;
+            };
+            let pr = prior[&k];
+            if win.is_none_or(|(b, _)| pr > b) {
+                win = Some((pr, i));
+            }
+        }
+        if let Some((_, i)) = win {
+            let k = eff[i].clone().expect("kept");
+            out.best = if model_key.as_ref() == Some(&k) { greedy } else { idx(&k) };
+            out.changed = model_key.as_ref() != Some(&k);
+            out.cands = vec![idx(&k)];
+            out.kill = true;
+            out.ms = t_all.elapsed().as_secs_f64() * 1000.0;
+            return Ok(out);
+        }
+    }
     if cands.len() <= 1 || cfg.sims == 0 {
         return Ok(out);
     }
@@ -629,7 +807,9 @@ pub fn search<WS: Worlds, E: Eval>(
     o.best = idx(&bk);
     o.greedy = greedy;
     o.cands = out.cands.split_off(0);
-    o.changed = bk != gk;
+    o.changed = model_key.as_ref() != Some(&bk);
+    o.merged = out.merged;
+    o.masked = out.masked;
     o.nodes = s.nodes.len() - 1;
     o.q = cands
         .iter()
@@ -774,6 +954,12 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                 let f = self.worlds.frame(&busy[j].w);
                 let keys = frame_keys(f);
                 let sig = signature(f, &keys);
+                let red = if self.cfg.opt {
+                    self.worlds.reduce(Some(&busy[j].w))
+                } else {
+                    None
+                };
+                let keys = effective_keys(&keys, red.as_ref());
                 let (parent, k) = busy[j].path.last().cloned().expect("root edge");
                 let next = self.nodes.len();
                 let kids = self.nodes[parent].out.entry(k).or_default();
@@ -789,7 +975,7 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                     leaves.push(j);
                     continue;
                 }
-                let fk = first_index(&keys);
+                let fk = first_index_eff(&keys);
                 let legal: Vec<Key> = fk.iter().map(|(k, _)| k.clone()).collect();
                 let a = select(&self.nodes[node], &legal, self.cfg);
                 let (ka, ia) = fk[a].clone();
@@ -818,7 +1004,7 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                         if let Some((node, keys)) = &busy[j].node {
                             let nd = &mut self.nodes[*node];
                             if !nd.expanded {
-                                nd.prior = merged_prior(p, keys);
+                                nd.prior = prior_eff(p, keys, self.cfg.opt);
                                 nd.v0 = busy[j].acc + v;
                                 nd.expanded = true;
                             }

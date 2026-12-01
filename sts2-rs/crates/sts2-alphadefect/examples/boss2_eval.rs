@@ -15,14 +15,27 @@
 //! fight_nnue/boss2_tasks.py`). One output line per task: per policy the
 //! per-world `[won, hp_end, max_hp_end, decisions, searches, changed, steps, search_ms]`, and the model calls per policy.
 //!
+//! `--boundary legacy|act3-boss2|file:PATH` (default `legacy`) picks the
+//! search's leaf utility ([`sts2_alphadefect::boundary_utility`]): `legacy`
+//! is the linear end-HP fraction less `--pot-cost` per potion; `act3-boss2`
+//! is the final fight's pure `P(win)` (`U = [0, 1, …, 1]`, potions free);
+//! `--pessimism-pot` (default 1) scales a table's future-potion charge.
+//!
+//! `--margin F`는 정책 행동을 바꿀 최소 점수 차이의 기본값을,
+//! `--lcb-beta F`는 헤드 간 표준편차에 적용할 감점을 설정한다.
+//! `--hp-weight F`는 legacy 평가에서 종료 HP 비중을 정한다(기본 1).
+//! 나머지 비중은 전용 승리 헤드에 적용한다. 스위프 조합마다 별도 출력 파일을 사용한다.
+//!
 //! ```text
 //! cargo +1.99.1 run --release --example boss2_eval -- --tasks tasks.jsonl \
-//!     --net fight_nnue.bin --policies C --worlds 4 --infer remote:SOCK --out b2.jsonl
+//!     --net fight_nnue.bin --policies C --worlds 4 --infer remote:SOCK --out b2.jsonl \
+//!     --boundary act3-boss2
 //! ```
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write as _};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::obs::Globals;
@@ -30,6 +43,7 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{first_index, frame_keys, gated, hdr, Cfg as AdCfg};
 use sts2_alphadefect::ad_world::reseed;
+use sts2_alphadefect::boundary_utility::{BoundaryArg, BoundaryUtility};
 use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
 use sts2_alphadefect::policy;
@@ -38,6 +52,9 @@ use sts2_core::run_manager::{Phase, RunManager};
 use sts2_core::run_rng_set::splitmix64;
 
 struct Args {
+    cfg: NetCfg,
+    /// The dominance front (`--front legacy|hybrid|exact`).
+    front: sts2_alphadefect::front::FrontMode,
     tasks: PathBuf,
     start: usize,
     count: usize,
@@ -51,10 +68,17 @@ struct Args {
     screen: usize,
     pot_cost: f64,
     cap: usize,
+    /// The search's leaf utility (`--boundary`).
+    boundary: BoundaryArg,
+    boundary_table: Option<Arc<BoundaryUtility>>,
+    pessimism_pot: f32,
+    g1a: bool,
 }
 
 fn parse() -> Args {
     let mut a = Args {
+        cfg: NetCfg::default(),
+        front: sts2_alphadefect::front::FrontMode::default(),
         tasks: PathBuf::from("boss2_tasks.jsonl"),
         start: 0,
         count: usize::MAX,
@@ -68,8 +92,13 @@ fn parse() -> Args {
         screen: 4096,
         pot_cost: 0.0,
         cap: 800,
+        boundary: BoundaryArg::Legacy,
+        boundary_table: None,
+        pessimism_pot: 1.0,
+        g1a: false,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut margin: Option<f64> = None;
     let mut i = 0;
     while i < v.len() {
         let x = v.get(i + 1).cloned().unwrap_or_default();
@@ -88,13 +117,38 @@ fn parse() -> Args {
             "--out" => a.out = x.into(),
             "--worlds" => a.worlds = x.parse().expect("worlds"),
             "--policies" => a.policies = x.split(',').filter_map(|s| s.chars().next()).collect(),
+            "--front" => {
+                a.front = sts2_alphadefect::front::FrontMode::parse(&x).expect("--front");
+            }
+            "--ad-top-k" => a.cfg.ad_top_k = x.parse().expect("--ad-top-k"),
+            "--margin" => margin = Some(x.parse().expect("--margin")),
+            "--lcb-beta" => a.cfg.lcb_beta = x.parse().expect("--lcb-beta"),
+            "--hp-weight" => a.cfg.hp_weight = x.parse().expect("--hp-weight"),
             "--screen" => a.screen = x.parse().expect("screen"),
             "--pot-cost" => a.pot_cost = x.parse().expect("pot-cost"),
             "--cap" => a.cap = x.parse().expect("cap"),
+            "--g1a" => { a.g1a = true; i += 1; continue; }
+            "--boundary" => a.boundary = BoundaryArg::parse(&x).unwrap_or_else(|e| panic!("{e}")),
+            "--pessimism-pot" => a.pessimism_pot = x.parse().expect("pessimism-pot"),
             o => panic!("unknown argument {o}"),
         }
         i += 2;
     }
+    let preset = if a.g1a { NetCfg::g1a_full() } else { NetCfg::default() };
+    a.cfg = NetCfg {
+        margin: margin.unwrap_or(preset.margin),
+        hp_weight: a.cfg.hp_weight,
+        lcb_beta: a.cfg.lcb_beta,
+        ad_top_k: a.cfg.ad_top_k,
+        ..preset
+    };
+    assert!(a.cfg.margin.is_finite(), "--margin must be finite");
+    assert!(a.cfg.lcb_beta.is_finite() && a.cfg.lcb_beta >= 0.0, "--lcb-beta must be finite and nonnegative");
+    assert!((0.0..=1.0).contains(&a.cfg.hp_weight), "--hp-weight must be in [0, 1]");
+    a.boundary_table = a.boundary.resolve().unwrap_or_else(|e| {
+        eprintln!("boss2_eval: boundary: {e}");
+        std::process::exit(2)
+    });
     a
 }
 
@@ -110,7 +164,14 @@ fn fight(model: &Model, net: &Net, mut h: Host, mut r: RunManager, pol: char, ar
     let mut stepped = false;
     let mut line: Vec<Move> = Vec::new();
     let mut search_ms = 0f64;
-    let cfg = NetCfg { screen: args.screen, pot_cost: args.pot_cost, ..NetCfg::default() };
+    let cfg = NetCfg {
+        screen: args.screen,
+        pot_cost: args.pot_cost,
+        front: args.front,
+        boundary: args.boundary_table.clone(),
+        pessimism_pot: args.pessimism_pot,
+        ..args.cfg.clone()
+    };
     loop {
         let Ok(f) = h.observe(&mut r, stepped) else {
             err = true;
@@ -254,6 +315,7 @@ fn run_task(t: &Value, idx: usize, args: &Args, model: &Model, net: &Net) -> Val
     }
     g.restore();
     json!({"id": id, "boss": boss, "won_real": t["won"], "hp0": hp0, "mhp0": rm.run_state.max_hp,
+           "boundary": args.boundary.name(), "pessimism_pot": args.pessimism_pot,
            "out": outs, "ms": ms, "calls": calls, "traj_err": n_err, "unmapped": un.0, "secs": t0.elapsed().as_secs_f64()})
 }
 
@@ -287,7 +349,11 @@ fn main() {
         }
         // `n`: the task's index in the full list (its worlds), kept by a subset file.
         let wi = t["n"].as_u64().map_or(idx, |n| n as usize);
-        let rec = run_task(&t, wi, &args, &model, &net);
+        let mut rec = run_task(&t, wi, &args, &model, &net);
+        rec["ad_top_k"] = json!(args.cfg.ad_top_k);
+        rec["margin"] = json!(args.cfg.margin);
+        rec["lcb_beta"] = json!(args.cfg.lcb_beta);
+        rec["hp_weight"] = json!(args.cfg.hp_weight);
         writeln!(out, "{rec}").expect("write");
         out.flush().expect("flush");
         eprintln!("{idx} {}: {} err {} {:.0}s", rec["id"], rec["out"], rec["err"], rec["secs"].as_f64().unwrap_or(0.0));

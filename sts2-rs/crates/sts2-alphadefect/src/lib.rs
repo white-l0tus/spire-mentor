@@ -18,14 +18,22 @@
 //! (`data/alphadefect/fool_<version>.onnx`) under the data root
 //! (`--alphadefect-model PATH` overrides). The binary is a drop-in
 //! `SimAdvisor`: the same command line, plus the brain.
+//!
+//! Fight search: the AD search ([`ad_live`]) by default; with
+//! `STS2_FIGHT_NET=PATH` (an `FNN1`/`FNN2`/`FNN3` fight net) the segment
+//! search on that net in its place ([`seg_live`]: `STS2_SEG_MARGIN`,
+//! `STS2_SEG_LCB_BETA`, `STS2_SEG_HP_WEIGHT`, `STS2_SEG_FRONT`, ...).
 
 pub mod ad_live;
+pub mod ad_opt;
 pub mod ad_search;
 pub mod ad_world;
 pub mod backend;
+pub mod boundary_utility;
 pub mod choice_order;
 pub mod dominance;
 pub mod draw_first;
+pub mod front;
 pub mod fight_nnue;
 pub mod model;
 pub mod overrides;
@@ -40,9 +48,11 @@ pub mod rule_overblock;
 pub mod rule_veto;
 pub mod rules;
 pub mod rules35;
+pub mod seg_live;
 pub mod segment;
 pub mod snapshot;
 pub mod symmetry;
+pub mod turn_context;
 pub mod turn_history;
 
 use std::path::Path;
@@ -68,6 +78,9 @@ pub fn factory(
                 "realgame_alphadefect",
                 &format!("AlphaDefect brain: {b:?}"),
             );
+            // The fight net's segment search (`STS2_FIGHT_NET`, off when
+            // unset): loaded and logged once, here.
+            seg_live::init(Some(root), Some(log));
             Some(Arc::new(b))
         }
         None => {

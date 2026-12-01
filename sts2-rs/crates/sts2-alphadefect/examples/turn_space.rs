@@ -18,6 +18,13 @@
 //! cargo +1.99.1 run --release --example turn_space -- --seeds W1.json \
 //!     --start 0 --count 100 --shard 0/1 --infer remote:SOCK --out ts.jsonl
 //! ```
+//!
+//! `--front-compare` adds, per measured turn, the segment search's own walk
+//! with the Wave 1 front, the Wave 2 front and the hybrid (Wave 2 end
+//! leaves, Wave 1 chance leaves) side by side
+//! (`segment::front_compare`, key `front_compare`; `--seg-cap` its node cap,
+//! 50 000 as the search). `--front-only` writes that record alone and skips
+//! the other walks. Neither changes what the run plays.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -43,6 +50,9 @@ struct Args {
     out: PathBuf,
     cap: usize,
     stride: usize,
+    front_compare: bool,
+    front_only: bool,
+    seg_cap: usize,
 }
 
 fn parse() -> Args {
@@ -56,12 +66,22 @@ fn parse() -> Args {
         out: PathBuf::from("turn_space.jsonl"),
         cap: 200_000,
         stride: 1,
+        front_compare: false,
+        front_only: false,
+        seg_cap: 50_000,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
         let x = v.get(i + 1).cloned().unwrap_or_default();
         match v[i].as_str() {
+            "--front-compare" | "--front-only" => {
+                a.front_compare = true;
+                a.front_only |= v[i] == "--front-only";
+                i += 1;
+                continue;
+            }
+            "--seg-cap" => a.seg_cap = x.parse().expect("seg-cap"),
             "--seeds" => a.seeds = x.into(),
             "--start" => a.start = x.parse().expect("start"),
             "--count" => a.count = x.parse().expect("count"),
@@ -253,7 +273,7 @@ impl Walk {
                     if c.player.draw.len() < draw0 {
                         "chance_draw"
                     } else {
-                        "chance_other"
+                            "chance_other"
                     }
                 })
             });
@@ -354,6 +374,26 @@ fn loss(full: &Walk, kept: &Walk, sample: usize) -> Value {
            "uncovered_by_end": by_end, "uncovered": uncovered, "kept_won": kept.won})
 }
 
+/// The search's walk at this turn's belief root, both fronts measured.
+fn front_compare_json(c: &CombatState, seed: u64, cap: usize) -> Value {
+    let mut root = c.clone();
+    sts2_core::blindfold::belief_root(&mut root, seed);
+    let f = sts2_alphadefect::segment::front_compare(&root, cap);
+    let ms = |x: f64| (x * 10.0).round() / 10.0;
+    json!({
+        "nodes": f.nodes, "visits": f.visits, "applies": f.applies, "partial_order": f.partial_order, "por_blockers": f.por_blockers, "por_block": f.por_block, "por_attack": f.por_attack, "retried": f.retried, "capped": f.capped, "ends": f.ends, "chances": f.chances, "won": f.won,
+        "projected": f.projected,
+        "legacy": {"end": f.legacy_end, "chance": f.legacy_chance, "front": f.legacy_front},
+        "exact": {"end": f.exact_end, "chance": f.exact_chance, "front": f.exact_front},
+        "hybrid": {"front": f.hybrid_front},
+        "sure_win": f.sure_win,
+        "ms": {"walk": ms(f.walk_ms), "legacy": ms(f.legacy_ms), "exact": ms(f.exact_ms)},
+        "por": {"on_block": f.por_on_block, "on_attack": f.por_on_attack, "why": f.por_why, "legacy_blockers": f.por_legacy_blockers,
+                "audit_ok": f.por_audit_ok, "audit_strict": f.por_audit_strict, "audit_seen": f.por_audit_seen, "audit_applies": f.por_audit_applies},
+        "s9": {"in": f.s9_in, "out": f.s9_out, "ms": ms(f.s9_ms), "oracle_checked": f.s9_oracle_checked, "oracle_fail": f.s9_oracle_fail},
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn play(
     seed: &str,
@@ -418,6 +458,16 @@ fn play(
                 if turns.is_multiple_of(args.stride.max(1)) {
                     measured += 1;
                     let s = u64::from(sts2_alphadefect::ad_search::decision_seed(seed, turns));
+                    let fc = args.front_compare.then(|| front_compare_json(c, s, args.seg_cap));
+                    if args.front_only {
+                        let rec = json!({
+                            "seed": seed, "idx": idx, "room": room, "act": header[hdr::ACT], "floor": header[hdr::FLOOR],
+                            "turn": c.turn_number(), "hand": c.player.hand.len(), "energy": c.player.energy,
+                            "potions": c.player.potions.len(), "enemies": c.enemy_uids.len(),
+                            "front_compare": fc,
+                        });
+                        writeln!(out, "{rec}").expect("write");
+                    } else {
                     let (without, nw) = measure(c, Mode::None, args.cap, s);
                     let (without_c, nwc) = measure(c, Mode::NoneChoice, args.cap, s);
                     let loss_none_choice =
@@ -450,8 +500,10 @@ fn play(
                         "front_rules_choice": (has_potion && !rwc.capped).then(|| front(&rwc)),
                         "loss_none_choice": loss_none_choice, "loss_rules_choice": loss_rules_choice,
                         "loss_rules_choice_cap1": loss_rules_choice1,
+                        "front_compare": fc,
                     });
                     writeln!(out, "{rec}").expect("write");
+                    }
                 }
             }
         }

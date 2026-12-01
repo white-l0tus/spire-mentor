@@ -1150,19 +1150,37 @@ impl AlphaDefect {
                 line,
             );
         }
-        // AD search last: a Boss or Elite decision no rule settled.
-        crate::ad_live::apply(
-            &mut advice,
-            &mut timing,
-            model,
-            &t.host,
-            &rm,
-            state,
-            &wire,
-            &read,
-            room,
-            ctx.names,
-        );
+        // Search last. With a fight net (`STS2_FIGHT_NET`) the segment
+        // search stands in for the AD search, as in `run_eval --fight-net`
+        // (the two never run together); without one, the AD search on a
+        // Boss or Elite decision no rule settled.
+        if crate::seg_live::enabled() {
+            crate::seg_live::apply(
+                &mut advice,
+                &mut timing,
+                model,
+                &t.host,
+                &rm,
+                state,
+                &wire,
+                &read,
+                room,
+                ctx.names,
+            );
+        } else {
+            crate::ad_live::apply(
+                &mut advice,
+                &mut timing,
+                model,
+                &t.host,
+                &rm,
+                state,
+                &wire,
+                &read,
+                room,
+                ctx.names,
+            );
+        }
         advice["timing_ms"] = timing;
         Ok(advice)
     }
@@ -2110,6 +2128,29 @@ pub fn plan_rollout(
     first: usize,
     best: &Value,
 ) -> Result<PlanOut, String> {
+    plan_rollout_forced(model, host, rm, state, wire, first, best, &[])
+}
+
+/// [`plan_rollout`] whose moves after `first` follow `forced` (a segment
+/// search's line, [`crate::seg_live`]) while each is a candidate where it
+/// comes, then the model's greedy moves. An in-fight choice the plan opens
+/// is the model's pick, and ends the forced moves. `forced` empty is
+/// [`plan_rollout`].
+///
+/// # Errors
+///
+/// The model failed.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_rollout_forced(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    state: &Value,
+    wire: &Value,
+    first: usize,
+    best: &Value,
+    forced: &[crate::segment::Move],
+) -> Result<PlanOut, String> {
     use crate::draw_first::{Line, Unit};
     use sts2_advisor::turn_plan::{first_step, same_move, PlanWalk, MAX_PLAN_STEPS};
     use sts2_core::parity::combat_state_to_bridge_state;
@@ -2131,6 +2172,7 @@ pub fn plan_rollout(
         let mut sim = rm.clone();
         let mut h = host.clone();
         let mut choice = first;
+        let mut forced = forced.iter();
         for ply in 0..MAX_PLAN_STEPS {
             let Some(a) = h.actions().get(choice).cloned() else {
                 break;
@@ -2196,6 +2238,8 @@ pub fn plan_rollout(
                 let pc = open.pending_choice.clone().expect("an open choice");
                 let mut picks_taken = Vec::new();
                 let drawn1 = drawn(&sim);
+                // The model picks the choice: the forced line ends here.
+                forced = [].iter();
                 let Some(picks) = greedy_choice(model, &mut h, &mut sim, &mut picks_taken)? else {
                     break;
                 };
@@ -2259,7 +2303,16 @@ pub fn plan_rollout(
             if f.kind != "Combat" {
                 break;
             }
-            choice = model.eval(&f.frame)?.argmax();
+            choice = match forced
+                .next()
+                .and_then(|m| crate::segment::host_move(&h, &sim, m))
+            {
+                Some(i) => i,
+                None => {
+                    forced = [].iter();
+                    model.eval(&f.frame)?.argmax()
+                }
+            };
         }
         if walk.steps.is_empty() {
             return Ok(empty(alone()));

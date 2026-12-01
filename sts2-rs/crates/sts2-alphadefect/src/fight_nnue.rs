@@ -161,6 +161,15 @@ impl Out {
 }
 
 fn utility_raw(raw: &[f32], pot_cost: f64) -> f64 {
+    weighted_utility_raw(raw, pot_cost, 1.0)
+}
+
+pub(crate) fn blend_win_hp(win: f64, hp: f64, hp_weight: f32) -> f64 {
+    let w = f64::from(hp_weight);
+    (1.0 - w) * win + w * hp
+}
+
+pub(crate) fn weighted_utility_raw(raw: &[f32], pot_cost: f64, hp_weight: f32) -> f64 {
     let hp_slice = &raw[1..1 + N_BIN];
     let hm = hp_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut he = [0f32; N_BIN];
@@ -182,7 +191,13 @@ fn utility_raw(raw: &[f32], pot_cost: f64) -> f64 {
         ps += e;
     }
     let pots: f32 = pe.iter().enumerate().map(|(k, &e)| k as f32 * (e / ps)).sum();
-    f64::from(hp_frac) - pot_cost * f64::from(pots)
+    let value = if hp_weight == 1.0 {
+        f64::from(hp_frac)
+    } else {
+        let win = 1.0 / (1.0 + (-raw[0]).exp());
+        blend_win_hp(f64::from(win), f64::from(hp_frac), hp_weight)
+    };
+    value - pot_cost * f64::from(pots)
 }
 
 /// Ensemble evaluation with lower confidence bound over per-head utilities.
@@ -771,9 +786,17 @@ impl Net {
     /// For `FNN1`/`FNN2`, `std = 0.0` and `lcb = mean = out.utility(pot_cost)`.
     #[must_use]
     pub fn head_lcb(&self, acc: &[f32], pot_cost: f64, beta: f64) -> LcbOut {
+        self.head_lcb_by(acc, |raw| utility_raw(raw, pot_cost), beta)
+    }
+
+    /// [`Self::head_lcb`] with any per-head utility of the raw outputs (export
+    /// order), e.g. the G2 boundary utility
+    /// ([`crate::boundary_utility::BoundaryUtility::leaf_value_raw`]).
+    #[must_use]
+    pub fn head_lcb_by(&self, acc: &[f32], util: impl Fn(&[f32]) -> f64, beta: f64) -> LcbOut {
         if self.fmt != Format::Fnn3 {
             let out = self.head(acc);
-            let mean = out.utility(pot_cost);
+            let mean = util(&out.raw);
             return LcbOut {
                 mean,
                 std: 0.0,
@@ -826,7 +849,7 @@ impl Net {
             for (dst, &src) in mean_raw.iter_mut().zip(tmp.iter()) {
                 *dst += src;
             }
-            utils[idx] = utility_raw(tmp, pot_cost);
+            utils[idx] = util(tmp);
         }
 
         let inv_k = 1.0 / k as f32;
@@ -1551,6 +1574,21 @@ pub const NET_RELPATH: &str = "data/alphadefect/fight_nnue.bin";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hp_weight_keeps_legacy_bits_and_blends_dedicated_win() {
+        let out = Out { raw: (0..7 + 2 * N_BIN).map(|i| (i % 7) as f32 - 2.0).collect() };
+        let cost = 0.125;
+        let legacy = crate::segment::utility(&out, cost);
+        let default = crate::segment::NetCfg::default().hp_weight;
+        assert_eq!(weighted_utility_raw(&out.raw, cost, default).to_bits(), legacy.to_bits());
+        assert_eq!(weighted_utility_raw(&out.raw, 0.0, 0.0), f64::from(out.win()));
+        let w = 0.2_f32;
+        let potion_charge = f64::from(out.hp_frac()) - legacy;
+        let expected = (1.0 - f64::from(w)) * f64::from(out.win())
+            + f64::from(w) * f64::from(out.hp_frac()) - potion_charge;
+        assert!((weighted_utility_raw(&out.raw, cost, w) - expected).abs() < 1e-12);
+    }
+
     use super::*;
 
     /// A small random net image (`d` = `h` = 16).
@@ -2001,6 +2039,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cascade_reranks_only_the_shortlist_in_each_world() {
+        use crate::ad_search::{hdr, Eval};
+        use crate::segment::{search_net, NetCfg};
+        use fool_alphadefect_adapter::{Host, RunConfig};
+        use std::cell::RefCell;
+
+        struct Audit(RefCell<Vec<usize>>);
+        impl Eval for Audit {
+            fn eval(&self, frames: &[&Frame]) -> Result<Vec<(Vec<f64>, f64)>, String> {
+                self.0.borrow_mut().push(frames.len());
+                Ok(frames.iter().enumerate().map(|(i, f)| {
+                    let n = f.header[hdr::NUM_ACTIONS] as usize;
+                    (vec![1.0 / n as f64; n], 10.0 + i as f64)
+                }).collect())
+            }
+        }
+
+        let (mut host, mut rm) = Host::new_run(&RunConfig {
+            seed: "CASCADE".into(), ascension: 10, ..RunConfig::default()
+        }).unwrap();
+        let mut f = host.observe(&mut rm, false).unwrap();
+        for _ in 0..100 {
+            if f.frame.header[hdr::IN_COMBAT] != 0 && f.choices.len() > 1 {
+                break;
+            }
+            host.step(&mut rm, 0).unwrap();
+            f = host.observe(&mut rm, true).unwrap();
+        }
+        assert_ne!(f.frame.header[hdr::IN_COMBAT], 0);
+        let probs = vec![1.0 / f.choices.len() as f64; f.choices.len()];
+        let net = Net::from_bytes(&image_fnn3(32, 16, 10, 4, 32, 42, false).0).unwrap();
+        let audit = Audit(RefCell::default());
+        let cfg = NetCfg { worlds: 2, ad_top_k: 1, ..NetCfg::default() };
+        let (result, stats) = search_net(&host, &rm, &probs, &audit, &net, 42, &cfg).unwrap();
+        assert!(result.screened > 2);
+        assert_eq!(audit.0.borrow().iter().filter(|&&n| n > 1).copied().collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(stats.greedy_u, 10.0);
+        assert_eq!(stats.best_u, 11.0);
+
+        audit.0.borrow_mut().clear();
+        let cfg = NetCfg { ad_top_k: 0, ..cfg };
+        let (_, stats) = search_net(&host, &rm, &probs, &audit, &net, 42, &cfg).unwrap();
+        assert!(audit.0.borrow().iter().all(|&n| n == 1));
+        assert!(stats.best_u < 10.0);
     }
 
     #[test]

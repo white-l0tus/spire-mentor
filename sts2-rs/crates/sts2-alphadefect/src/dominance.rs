@@ -937,7 +937,7 @@ fn enemy_turn(st: &mut CombatState, seed: u64, who: &str) -> Res<()> {
 // ─────────────────────────────── checkpoints ───────────────────────────────
 
 /// Unspent energy outlives the turn (module doc).
-fn energy_carries(st: &CombatState) -> bool {
+pub(crate) fn energy_carries(st: &CombatState) -> bool {
     st.relics.owns(RelicKind::IceCream) || st.relics.owns(RelicKind::PaelsTears)
 }
 
@@ -976,10 +976,22 @@ fn hp_block(c: &sts2_core::Creature) -> (i32, i32) {
 }
 
 /// Block outlives the next turn's start (module doc).
-fn block_carries(st: &CombatState) -> bool {
+pub(crate) fn block_carries(st: &CombatState) -> bool {
     st.player_power_amount(PowerKind::Barricade) > 0
         || st.player_power_amount(PowerKind::Blur) > 0
         || st.relics.owns(RelicKind::SturdyClamp)
+}
+
+/// S-9(`front::s9_keep`): 적 턴 뒤 상태 `b`가 `a` 이상인가(checkpoint 2 그대로:
+/// 플레이어 HP·최대 HP ≥, 이월 방어도 ≥, 적 HP·방어도 ≤, 포션 ⊇, 나머지 같음).
+pub(crate) fn post_turn_ge(a: &CombatState, b: &CombatState, relax: bool) -> bool {
+    checkpoint2(a, b, relax).is_ok()
+}
+
+/// S-9: 오라클(`compare_world`)이 턴 종료·적 턴 뒤에 거는 가드(맞으면 반응하는 적을
+/// 더 때림, 처치 반응, HP 경계, 어둠 구체)를 통과하나.
+pub(crate) fn oracle_guard(a: &CombatState, b: &CombatState) -> bool {
+    guard(a, b).is_ok()
 }
 
 /// Checkpoint 2: what B has more of, or why B is worse or merely different.
@@ -1121,7 +1133,7 @@ fn checkpoint2(a: &CombatState, b: &CombatState, relax: bool) -> Res<Vec<String>
 
 /// The potions a comparison counts: Potion-Shaped Rock is left out while
 /// Petrified Toad is held (module doc).
-fn counted_potions(st: &CombatState) -> Vec<String> {
+pub(crate) fn counted_potions(st: &CombatState) -> Vec<String> {
     let toad = st.relics.owns(RelicKind::PetrifiedToad);
     st.player
         .potions
@@ -1696,7 +1708,7 @@ fn next_turn_kill(
 }
 
 /// [`replay::canon`] and the checkpoint-2 normalization (module doc).
-fn canon2(s: &CombatState, relax: bool) -> CombatState {
+pub(crate) fn canon2(s: &CombatState, relax: bool) -> CombatState {
     let mut c = replay::canon(s, relax);
     c.combat_log.card_play_log.clear();
     c.combat_log.reset_per_turn();
@@ -1757,58 +1769,7 @@ fn canon2(s: &CombatState, relax: bool) -> CombatState {
 
 // ───────────────────────────────── guard ─────────────────────────────────
 
-const ON_HIT_POWERS: &[PowerKind] = &[
-    PowerKind::Asleep,
-    PowerKind::CurlUp,
-    PowerKind::Flutter,
-    PowerKind::HardenedShell,
-    PowerKind::Plow,
-    PowerKind::Slippery,
-    PowerKind::Shriek,
-    PowerKind::Slumber,
-    PowerKind::PersonalHive,
-    PowerKind::HardToKill,
-    PowerKind::Burrowed,
-];
-
-const ON_DEATH_POWERS: &[PowerKind] = &[
-    PowerKind::Adaptable,
-    PowerKind::CrabRage,
-    PowerKind::Covered,
-    PowerKind::Heist,
-    PowerKind::Illusion,
-    PowerKind::Dampen,
-    PowerKind::MagicBomb,
-    PowerKind::PossessStrength,
-    PowerKind::PossessSpeed,
-    PowerKind::Guarded,
-    PowerKind::DieForYou,
-    PowerKind::Reattach,
-    PowerKind::Infested,
-    PowerKind::SteamEruption,
-    PowerKind::Swipe,
-    PowerKind::Surprise,
-    PowerKind::Stock,
-    PowerKind::Ravenous,
-    PowerKind::Shrink,
-    PowerKind::Surrounded,
-    PowerKind::Explosive,
-];
-
-/// Monsters whose own code reacts to a death or to the living count.
-const ON_DEATH_MONSTERS: &[&str] = &[
-    "DecimillipedeSegment",
-    "TestSubject",
-    "Queen",
-    "KinPriest",
-    "WaterfallGiant",
-    "Nibbit",
-    "LivingShield",
-    "Toadpole",
-    "Fabricator",
-    "Ovicopter",
-    "TwoTailedRat",
-];
+use crate::turn_context::{ON_DEATH_MONSTERS, ON_DEATH_POWERS, ON_HIT_POWERS};
 
 /// `(monster, below)`: the HP threshold events; `below(hp, max)` is true
 /// past the threshold.
@@ -1852,7 +1813,7 @@ fn guard(a: &CombatState, b: &CombatState) -> Res<()> {
     }
     if b_kills {
         let reacts = |s: &CombatState| {
-            s.enemy_uids
+            s.player_power_amount(PowerKind::Hex) > 0 || s.enemy_uids
                 .iter()
                 .filter_map(|u| creature(s, u.0))
                 .any(|c| {

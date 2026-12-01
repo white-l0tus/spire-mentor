@@ -9,7 +9,10 @@
 //!   "AD search", `advice.search` holds the root's Q values and visits.
 //! - `STS2_AD_SEARCH=off` turns it off; `STS2_AD_SEARCH_SIMS` sets the
 //!   simulations (default 32); `STS2_AD_SEARCH_ROOMS=all` searches every
-//!   fight (default Boss and Elite, as measured).
+//!   fight (default Boss and Elite, as measured);
+//!   `STS2_AD_SEARCH_OPT=on|1` turns on the sound action-set reductions
+//!   ([`crate::ad_opt`]: S-2, E-1, P-6, S-7; default off, the measured
+//!   search).
 //!
 //! Measured on W1 0–9999 (v36500, Rust engine, the shared GPU server):
 //! search alone +7.2pp over greedy, every rule plus search +6.4pp over
@@ -49,6 +52,7 @@ impl Live {
                 sims: var("STS2_AD_SEARCH_SIMS")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(32),
+                opt: var("STS2_AD_SEARCH_OPT").is_some_and(|v| v == "on" || v == "1"),
                 ..Cfg::default()
             },
         }
@@ -56,7 +60,7 @@ impl Live {
 }
 
 /// The frame the model read (the request's own encoding).
-fn frame_of(read: &Read) -> Frame {
+pub(crate) fn frame_of(read: &Read) -> Frame {
     let mut f = Frame::default();
     for (d, s) in f.header.iter_mut().zip(&read.frame.header) {
         *d = *s;
@@ -70,7 +74,7 @@ fn frame_of(read: &Read) -> Frame {
 }
 
 /// A seed per position: the same request searches the same worlds.
-fn position_seed(f: &Frame) -> u32 {
+pub(crate) fn position_seed(f: &Frame) -> u32 {
     let mut b: Vec<u8> = Vec::new();
     for x in f.header.iter().chain(&f.ti).chain(&f.ci) {
         b.extend_from_slice(&x.to_le_bytes());
@@ -168,6 +172,7 @@ pub fn apply(
         "model": label(o.greedy),
         "q": o.q.iter().map(|(c, q, n)| json!({"move": label(*c), "q": py::round(*q, 3), "visits": n})).collect::<Vec<_>>(),
         "sims": o.sims, "nodes": o.nodes, "chance": o.chance, "errors": o.errors,
+        "opt": live.cfg.opt, "kill": o.kill, "merged": o.merged, "masked": o.masked,
         "ms": py::round(ms, 1),
     });
     if !o.changed {
@@ -191,15 +196,19 @@ pub fn apply(
     name_steps(&mut plan, names);
     advice["plan"] = Value::Array(plan);
     let note = format!(
-        "AD search: {} instead of {} ({} sims)",
+        "AD search: {} instead of {} ({})",
         py::str_of(&step["label"]),
         py::str_of(&first["label"]),
-        o.sims
+        if o.kill {
+            "S-7 potion-free win".to_string()
+        } else {
+            format!("{} sims", o.sims)
+        }
     );
     add_note(advice, &note);
 }
 
-fn add_note(advice: &mut Value, note: &str) {
+pub(crate) fn add_note(advice: &mut Value, note: &str) {
     if let Some(n) = advice.get("note").and_then(Value::as_str) {
         advice["note"] = json!(format!("{n} · {note}"));
     }

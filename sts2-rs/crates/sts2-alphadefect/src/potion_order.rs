@@ -120,6 +120,8 @@ impl PotionRules {
             r.free.extend_from_slice(ks);
             r.reasons.push(why);
         };
+        let ctx = crate::turn_context::TurnContext::at_root(s);
+        use crate::turn_context::Rule;
         if s.relics.owns(RelicKind::ReptileTrinket) {
             // every drink gives strength: no potion waits for the end
             r.end_free = true;
@@ -135,11 +137,13 @@ impl PotionRules {
         if enemy_has(s, PowerKind::Artifact) {
             demote(&mut r, &DEBUFFS, "enemy_artifact");
         }
-        let helmet_armed = s
-            .relics
-            .iter()
-            .any(|x| x.kind == RelicKind::RuinedHelmet && x.counter == 0);
-        if helmet_armed {
+        if !ctx.allows(Rule::PrefixDebuff) {
+            demote(&mut r, &DEBUFFS, "death_spawn_or_unsettling_lamp");
+        }
+        if !ctx.allows(Rule::PrefixBlock) {
+            demote(&mut r, &[K::BlockPotion, K::ShipInABottle], "shadowmeld");
+        }
+        if !ctx.allows(Rule::PrefixStrength) {
             demote(
                 &mut r,
                 &[K::StrengthPotion, K::FlexPotion, K::FyshOil],
@@ -194,6 +198,10 @@ pub struct Phase {
     pub last_prefix: u16,
     /// `Free` potions taken this turn.
     pub free_used: u8,
+    /// 거대화를 마신 직후. 이미 루트에 있던 래치는 미룰 수 없다.
+    pub attack_latch: bool,
+    /// 직전 플레이 앞으로 카드 생성 포션을 옮길 수 있는 경우.
+    pub generator_before: bool,
 }
 
 /// The potion `a` drinks at `s`, if it drinks one.
@@ -217,6 +225,45 @@ pub fn is_potion_action(a: &Action) -> bool {
         a,
         Action::DrinkPotion { .. } | Action::UsePotion { .. } | Action::DrinkPotionAtAlly { .. }
     ) || format!("{a:?}").contains("Potion")
+}
+
+fn generation_count(k: K) -> usize {
+    match k {
+        K::AttackPotion | K::SkillPotion | K::PowerPotion | K::ColorlessPotion => 1,
+        K::PotOfGhouls => 2,
+        K::OrobicAcid | K::CosmicConcoction | K::BottledSong | K::CunningPotion => 3,
+        _ => 0,
+    }
+}
+
+// 연무에서 스킬 외 카드는 여전히 사용할 수 있다.
+fn locked_generator(s: &CombatState, k: K) -> bool {
+    generation_count(k) != 0
+        && ((s.player.card_plays_started_this_turn > 0
+            && s.player_power_amount(PowerKind::Ringing) > 0)
+            || (matches!(k, K::SkillPotion | K::PotOfGhouls)
+                && s.player.cards_played_this_turn[sts2_core::cards::CardType::Skill.index()] > 0
+                && s.player_power_amount(PowerKind::Smoggy) > 0))
+}
+
+fn simple_potion_order(s: &CombatState) -> bool {
+    s.allies.is_empty()
+        && s.relics
+            .iter()
+            .all(|r| r.is_melted || crate::turn_context::passive_during_play(r.kind))
+        && s.powers.as_slice().iter().all(|p| {
+            matches!(
+                p.kind,
+                PowerKind::Aim
+                    | PowerKind::Strength
+                    | PowerKind::Dexterity
+                    | PowerKind::Ringing
+                    | PowerKind::Smoggy
+                    | PowerKind::Gigantification
+                    | PowerKind::Vigor
+                    | PowerKind::Artifact
+            )
+        })
 }
 
 impl Phase {
@@ -274,30 +321,71 @@ impl Phase {
             if *a == Action::EndTurn {
                 return Some(self);
             }
+            let played = match a {
+                Action::PlayCard { hand_index, .. } => s
+                    .player
+                    .hand
+                    .get(usize::from(*hand_index))
+                    .and_then(|&u| sts2_core::card_by_uid(&s.cards, u)),
+                _ => None,
+            };
+            if self.attack_latch
+                && simple_potion_order(s)
+                && played.is_some_and(|c| {
+                    crate::turn_context::plain_basic(c)
+                        && c.card_type == sts2_core::cards::CardType::Skill
+                })
+            {
+                return None;
+            }
+            let generator_before = s.player.potions.iter().any(|&k| generation_count(k) != 0)
+                && (s.player_power_amount(PowerKind::Ringing) > 0
+                    || s.player_power_amount(PowerKind::Smoggy) > 0)
+                && simple_potion_order(s)
+                && s.player.hand.len() + 3 <= sts2_core::cards::HAND_LIMIT
+                && played.is_some_and(|c| {
+                    let mut plain = *c;
+                    plain.affliction = None;
+                    crate::turn_context::plain_basic(&plain)
+                })
+                && crate::turn_context::TurnContext::at_root(s).flags
+                    & crate::turn_context::HAND_SIZE_READER
+                    == 0;
             return (!self.ending).then_some(Self {
                 started: true,
+                attack_latch: false,
+                generator_before,
                 ..self
             });
+        };
+        if self.generator_before && locked_generator(s, k) {
+            return None;
+        }
+        // 포션이 끼면 자동 플레이 가능성까지 고려해 기존 정렬 제약을 푼다.
+        let next = Self {
+            generator_before: false,
+            attack_latch: k == K::GigantificationPotion && simple_potion_order(s),
+            ..self
         };
         match rules.class(k) {
             Class::Prefix => {
                 let ord = k as u16;
                 (!self.started && !self.ending && ord >= self.last_prefix).then_some(Self {
                     last_prefix: ord,
-                    ..self
+                    ..next
                 })
             }
             Class::End => Some(Self {
                 started: true,
                 ending: true,
-                ..self
+                ..next
             }),
             Class::Free => {
                 let under = free_cap.is_none_or(|c| self.free_used < c);
                 (!self.ending && under).then_some(Self {
                     started: true,
                     free_used: self.free_used + 1,
-                    ..self
+                    ..next
                 })
             }
         }

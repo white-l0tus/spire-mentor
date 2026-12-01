@@ -14,14 +14,29 @@
 //! when dead) and what the search predicted. `experiments/advisor/
 //! fight_nnue/seg_net_audit.py` reads them.
 //!
+//! `--boundary legacy|act3-boss2` (default `legacy`) picks the searches'
+//! leaf utility at the final fight (the act-3 second boss) only
+//! ([`sts2_alphadefect::boundary_utility`]): `act3-boss2` values its leaves by
+//! pure `P(win)` (`U = [0, 1, …, 1]`, potions free); every other fight keeps
+//! the legacy linear end-HP utility. Each search record carries the
+//! `boundary` it used; `--pessimism-pot` (default 1) scales a table's
+//! future-potion charge.
+//!
+//! `--margin F`는 정책 행동을 바꿀 최소 점수 차이의 기본값을,
+//! `--lcb-beta F`는 헤드 간 표준편차에 적용할 감점을 설정한다.
+//! `--hp-weight F`는 legacy 평가에서 종료 HP 비중을 정한다(기본 1).
+//! 나머지 비중은 전용 승리 헤드에 적용한다. 스위프 조합마다 별도 출력 파일을 사용한다.
+//!
 //! ```text
 //! cargo +1.99.1 run --release --example seg_net_audit -- --seeds W1.json \
-//!     --net fight_nnue.bin --start 100 --count 2 --infer remote:SOCK --out sna.jsonl
+//!     --net fight_nnue.bin --start 100 --count 2 --infer remote:SOCK --out sna.jsonl \
+//!     --boundary act3-boss2
 //! ```
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::obs::Globals;
@@ -29,6 +44,7 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{decision_seed, first_index, frame_keys, hdr, Cfg as AdCfg, FightCtx};
 use sts2_alphadefect::ad_world::{reseed, EngineWorlds};
+use sts2_alphadefect::boundary_utility::{BoundaryArg, BoundaryUtility};
 use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
 use sts2_alphadefect::policy;
@@ -37,6 +53,9 @@ use sts2_core::run_manager::{Phase, RunManager};
 use sts2_core::run_rng_set::splitmix64;
 
 struct Args {
+    cfg: NetCfg,
+    /// The dominance front (`--front legacy|hybrid|exact`).
+    front: sts2_alphadefect::front::FrontMode,
     seeds: PathBuf,
     start: usize,
     count: usize,
@@ -52,10 +71,16 @@ struct Args {
     cap: usize,
     /// The searches' potion costs (one `seg` play per value).
     pot_costs: Vec<f64>,
+    /// The final fight's leaf utility (`--boundary legacy|act3-boss2`).
+    boundary: BoundaryArg,
+    boundary_table: Option<Arc<BoundaryUtility>>,
+    pessimism_pot: f32,
 }
 
 fn parse() -> Args {
     let mut a = Args {
+        cfg: NetCfg::default(),
+        front: sts2_alphadefect::front::FrontMode::default(),
         seeds: PathBuf::from("W1.json"),
         start: 0,
         count: 1,
@@ -70,6 +95,9 @@ fn parse() -> Args {
         screen: 4096,
         cap: 600,
         pot_costs: vec![0.1, 0.0],
+        boundary: BoundaryArg::Legacy,
+        boundary_table: None,
+        pessimism_pot: 1.0,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -89,9 +117,22 @@ fn parse() -> Args {
             "--out" => a.out = x.into(),
             "--worlds" => a.worlds = x.parse().expect("worlds"),
             "--p-dec" => a.p_dec = x.parse().expect("p-dec"),
+            "--front" => {
+                a.front = sts2_alphadefect::front::FrontMode::parse(&x).expect("--front");
+            }
+            "--ad-top-k" => a.cfg.ad_top_k = x.parse().expect("--ad-top-k"),
+            "--margin" => a.cfg.margin = x.parse().expect("--margin"),
+            "--lcb-beta" => a.cfg.lcb_beta = x.parse().expect("--lcb-beta"),
+            "--hp-weight" => a.cfg.hp_weight = x.parse().expect("--hp-weight"),
             "--screen" => a.screen = x.parse().expect("screen"),
             "--cap" => a.cap = x.parse().expect("cap"),
             "--pot-costs" => a.pot_costs = x.split(',').map(|s| s.parse().expect("pot-costs")).collect(),
+            "--boundary" => {
+                a.boundary = BoundaryArg::parse(&x).unwrap_or_else(|e| panic!("{e}"));
+                // A file table is one fight's: it cannot apply across runs.
+                assert!(!matches!(a.boundary, BoundaryArg::File(_)), "--boundary: legacy|act3-boss2 only");
+            }
+            "--pessimism-pot" => a.pessimism_pot = x.parse().expect("pessimism-pot"),
             "--ad" => {
                 a.ad = true;
                 i += 1;
@@ -101,6 +142,10 @@ fn parse() -> Args {
         }
         i += 2;
     }
+    assert!(a.cfg.margin.is_finite(), "--margin must be finite");
+    assert!(a.cfg.lcb_beta.is_finite() && a.cfg.lcb_beta >= 0.0, "--lcb-beta must be finite and nonnegative");
+    assert!((0.0..=1.0).contains(&a.cfg.hp_weight), "--hp-weight must be in [0, 1]");
+    a.boundary_table = a.boundary.resolve().expect("boundary");
     a
 }
 
@@ -224,9 +269,21 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                         let g = Globals::save();
                         // The searches.
                         let mut segs = Vec::new();
+                        // The final fight: the act-3 boss after the first act-3 boss.
+                        let n_boss = fights.iter().filter(|x| x.0).count();
+                        let final_boss = c.is_some_and(|c| c.is_boss) && rm.run_state.act_index == 3 && n_boss >= 4;
+                        let boundary = if final_boss { args.boundary_table.clone() } else { None };
+                        let boundary_name = if boundary.is_some() { args.boundary.name() } else { "legacy".into() };
                         for &pc in &args.pot_costs {
                             let ts = Instant::now();
-                            let cfg = NetCfg { screen: args.screen, pot_cost: pc, ..NetCfg::default() };
+                            let cfg = NetCfg {
+                                screen: args.screen,
+                                pot_cost: pc,
+                                front: args.front,
+                                boundary: boundary.clone(),
+                                pessimism_pot: args.pessimism_pot,
+                                ..args.cfg.clone()
+                            };
                             let sr = segment::search_net(&host, &rm, &probs, model, net, dec, &cfg);
                             g.restore();
                             match sr {
@@ -275,7 +332,7 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                                 line: (so.changed && so.line.len() > 1).then(|| so.line.clone()),
                             });
                             let i_seg1 = put(Play { first: so.best, line: None });
-                            seg_rec.push(json!({"pot_cost": pc, "pick": i_seg, "pick1": i_seg1, "ms": ms, "nodes": so.nodes,
+                            seg_rec.push(json!({"pot_cost": pc, "boundary": boundary_name, "pick": i_seg, "pick1": i_seg1, "ms": ms, "nodes": so.nodes,
                                 "front": so.front, "screened": so.screened, "valued": ns.valued, "capped": so.capped,
                                 "changed": so.changed, "line_len": so.line.len(), "best_u": ns.best_u, "greedy_u": ns.greedy_u}));
                         }
@@ -317,6 +374,7 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                         g.restore();
                         let cs = rm.combat.as_ref().expect("fight");
                         let rec = json!({
+                            "ad_top_k": args.cfg.ad_top_k, "margin": args.cfg.margin, "lcb_beta": args.cfg.lcb_beta, "hp_weight": args.cfg.hp_weight,
                             "seed": seed, "idx": idx, "steps": steps, "boss": cs.is_boss, "act": rm.run_state.act_index,
                             "floor": header[hdr::FLOOR], "turn": cs.turn_number(), "hp": cs.player.current_hp,
                             "mhp": cs.player.max_hp, "nc": f.choices.len(), "nkeys": first_index(&keys).len(),
@@ -383,7 +441,11 @@ fn main() {
             continue;
         }
         // Decision lines are written as they come (a run cut short keeps them); the run line marks it finished.
-        let rec = play(seed, idx, &args, &model, &net, &mut out);
+        let mut rec = play(seed, idx, &args, &model, &net, &mut out);
+        rec["ad_top_k"] = json!(args.cfg.ad_top_k);
+        rec["margin"] = json!(args.cfg.margin);
+        rec["lcb_beta"] = json!(args.cfg.lcb_beta);
+        rec["hp_weight"] = json!(args.cfg.hp_weight);
         writeln!(out, "{rec}").expect("write");
         out.flush().expect("flush");
         eprintln!("{idx} {seed}: audited {} of {} traj_err {} {:.0}s", rec["audited"], rec["seen"], rec["traj_err"],

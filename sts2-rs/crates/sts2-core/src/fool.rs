@@ -1019,6 +1019,14 @@ pub fn apply_to_player(state: &mut CombatState, kind: PowerKind, amount: i32) {
 /// sequence numbers are bookkeeping, not game state, and are left out
 /// (only whether a note's first play happened is folded).
 pub fn hash_into<H: core::hash::Hasher>(f: &FoolState, h: &mut H) {
+    hash_play_state(f, h, false);
+}
+
+pub(crate) fn hash_play_state<H: core::hash::Hasher>(
+    f: &FoolState,
+    h: &mut H,
+    normalize_closed: bool,
+) {
     use core::hash::Hash;
     f.arrows.hash(h);
     f.impaled.hash(h);
@@ -1035,7 +1043,12 @@ pub fn hash_into<H: core::hash::Hasher>(f: &FoolState, h: &mut H) {
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);
     f.lullaby_round.hash(h);
-    f.attacked_card.hash(h);
+    (if normalize_closed && f.open_plays.is_empty() {
+        None
+    } else {
+        f.attacked_card
+    })
+    .hash(h);
 }
 
 fn generate_into_hand(state: &mut CombatState, id: CardId, upgraded: bool) {

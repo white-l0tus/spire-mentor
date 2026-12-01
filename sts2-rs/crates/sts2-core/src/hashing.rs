@@ -805,6 +805,7 @@ pub fn run_search_hash(rm: &RunManager) -> u64 {
 /// handled by the `H: Hasher` generics) and in these three encodings.
 /// Both impls are zero-sized; the strategy is a compile-time parameter.
 trait HashEncoding {
+    const NORMALIZE_CLOSED_PLAY: bool = false;
     /// Fingerprint one pile's card uids (length + order-invariant body).
     fn pile<H: Hasher>(pile: &[crate::CardUid], h: &mut H);
     /// Encode a relic's kind discriminant.
@@ -833,9 +834,10 @@ trait HashEncoding {
 /// walk, plus the two fixes the v2 key exists for — powers folded without
 /// their arena uid ([`hash_powers_observational`]) and the player's potion
 /// belt ([`hash_potion_belt`]).
-struct TtV2Encoding;
+struct TtV2Encoding<const CLOSED_PLAY: bool>;
 
-impl HashEncoding for TtV2Encoding {
+impl<const CLOSED_PLAY: bool> HashEncoding for TtV2Encoding<CLOSED_PLAY> {
+    const NORMALIZE_CLOSED_PLAY: bool = CLOSED_PLAY;
     #[inline]
     fn pile<H: Hasher>(pile: &[crate::CardUid], h: &mut H) {
         FastEncoding::pile(pile, h);
@@ -911,7 +913,14 @@ impl HashEncoding for TtV2Encoding {
 #[must_use]
 pub fn tt_hash_v2(state: &CombatState) -> u64 {
     let mut h = new_hasher();
-    hash_game_state::<TtV2Encoding, _>(state, &mut h);
+    hash_game_state::<TtV2Encoding<false>, _>(state, &mut h);
+    h.finish()
+}
+
+/// 세그먼트 탐색에서는 이미 끝난 카드 플레이의 공격 표식을 제외한다.
+pub fn segment_tt_hash(state: &CombatState) -> u64 {
+    let mut h = new_hasher();
+    hash_game_state::<TtV2Encoding<true>, _>(state, &mut h);
     h.finish()
 }
 
@@ -1067,7 +1076,7 @@ fn hash_player_tail<E: HashEncoding, H: Hasher>(
     // v0.113.0 The Fool: arrows / impaled lists / melody tallies. Folded only
     // when present, so every pre-Fool hash keeps its byte stream.
     if let Some(f) = p.fool.as_deref() {
-        crate::fool::hash_into(f, h);
+        crate::fool::hash_play_state(f, h, E::NORMALIZE_CLOSED_PLAY);
     }
 
     // Defect orb belt. Bead `sts2-rs-jyd15`: the orb belt
