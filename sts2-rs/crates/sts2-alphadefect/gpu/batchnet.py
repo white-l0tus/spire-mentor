@@ -11,6 +11,8 @@ cross-token sum, the attention's keys and the owner / pool one-hots, and a padde
 """
 from __future__ import annotations
 
+import copy
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -25,7 +27,7 @@ def squash(x: torch.Tensor) -> torch.Tensor:
 
 
 class BatchFrameNet(nn.Module):
-    def __init__(self, net: M.PolicyValueNet):
+    def __init__(self, net: M.PolicyValueNet, stage_b=None):
         super().__init__()
         cfg = net.cfg
         assert not (cfg.macro_attend or cfg.oracle or cfg.recycle or cfg.obs_v29), "unsupported config"
@@ -40,6 +42,28 @@ class BatchFrameNet(nn.Module):
         self.register_buffer("v18_scale", torch.tensor([3.0, 10.0]))
         self.register_buffer("pool_ids", torch.arange(N_POOLS))
 
+        self.value_layers = None
+        if stage_b is not None:
+            if len(net.encoder.layers) != 6 or not self.hl_beta_zero:
+                raise ValueError("Stage B requires six layers and an inactive HL value head")
+            if not torch.equal(stage_b["mode"].cpu(), net.mode_emb.weight[1].detach().cpu()):
+                raise ValueError("Stage B mode embedding disagrees with base checkpoint")
+            self.value_layers = copy.deepcopy(net.encoder.layers[4:])
+            self.norm_v = copy.deepcopy(net.norm)
+            self.value_head = copy.deepcopy(net.value_mlp)
+            remaining = dict(stage_b)
+            del remaining["mode"]
+            for idx, layer in enumerate(self.value_layers, 4):
+                state = {}
+                for key in layer.state_dict():
+                    src = key.removeprefix("self_attn.").replace("in_proj_", "in_proj.")
+                    state[key] = remaining.pop(f"layers.{idx}.{src}")
+                layer.load_state_dict(state)
+            for module, prefix in ((self.norm_v, "norm"), (self.value_head, "value_mlp")):
+                module.load_state_dict({k: remaining.pop(f"{prefix}.{k}") for k in module.state_dict()})
+            if remaining:
+                raise ValueError(f"unexpected Stage B keys: {sorted(remaining)}")
+
     @staticmethod
     def _emb(table: nn.Embedding, idx: torch.Tensor) -> torch.Tensor:
         return F.embedding(idx.clamp(0, table.num_embeddings - 1), table.weight)
@@ -49,13 +73,13 @@ class BatchFrameNet(nn.Module):
         idx = torch.round(torch.clamp(x, 0.0, float(table.num_embeddings - 1))).to(torch.long)
         return F.embedding(idx, table.weight)
 
-    def _attend(self, x: torch.Tensor, key_ok: torch.Tensor) -> torch.Tensor:
+    def _attend(self, x: torch.Tensor, key_ok: torch.Tensor, layers) -> torch.Tensor:
         """The encoder stack over x [B, L, d]; keys with key_ok [B, L] False are masked (FrameNet._attend, batched)."""
         B, L, d = x.shape
         H = self.cfg.heads
         dh = d // H
         bias = torch.where(key_ok, torch.zeros_like(key_ok, dtype=x.dtype), torch.full_like(key_ok, -1e9, dtype=x.dtype))[:, None, None, :]
-        for layer in self.net.encoder.layers:
+        for layer in layers:
             h = layer.norm1(x)
             qkv = F.linear(h, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias)
             q, k, v = qkv[..., :d], qkv[..., d:2 * d], qkv[..., 2 * d:]
@@ -182,7 +206,13 @@ class BatchFrameNet(nn.Module):
         # ---- attention over core tokens + pool slots ----
         x = torch.cat([e, pools], 1)
         key_ok = torch.cat([core, torch.ones((B, N_POOLS), dtype=torch.bool, device=dev)], 1)
-        hx = net.norm(self._attend(x, key_ok))
+        layers = net.encoder.layers
+        if self.value_layers is None:
+            hx = net.norm(self._attend(x, key_ok, layers))
+        else:
+            shared = self._attend(x, key_ok, (layers[i] for i in range(4)))
+            hx = net.norm(self._attend(shared, key_ok, (layers[4], layers[5])))
+            hv = self.norm_v(self._attend(shared, key_ok, self.value_layers))
         w = key_ok.to(hx.dtype)[..., None]
         g = (hx * w).sum(1) / w.sum(1)
         ctx = hx[:, :S]
@@ -237,7 +267,13 @@ class BatchFrameNet(nn.Module):
             pooled = (fut * hfut).sum(1) / torch.clamp(nf, min=1.0)
             priv = priv + net.fut_out(pooled)
         xv = torch.cat([g, priv], -1)                                                # [B, 2d]
-        value = torch.where(is_macro[:, None], net.value_mlp_m(xv), net.value_mlp(xv)).reshape(B)
+        if self.value_layers is None:
+            combat_value = net.value_mlp(xv)
+        else:
+            gv = (hv * w).sum(1) / w.sum(1)
+            gv = gv + self._emb(net.dec_emb, dec) + self._emb(net.mode_emb, torch.ones_like(dec))
+            combat_value = self.value_head(torch.cat([gv, priv], -1))
+        value = torch.where(is_macro[:, None], net.value_mlp_m(xv), combat_value).reshape(B)
         if cfg.value_hl and not self.hl_beta_zero:
             z = torch.where(is_macro[:, None], net.value_hl_m(xv), net.value_hl(xv))
             v_hl = z.softmax(-1) @ net.hl_centers

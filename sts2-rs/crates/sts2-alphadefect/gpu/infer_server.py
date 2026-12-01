@@ -71,7 +71,7 @@ class Net:
     model, with no host syncs). impl "ref": the training stack's PolicyValueNet.forward_all over features.Ragged /
     collate_ragged (the reference; slower, it syncs on data-dependent shapes)."""
 
-    def __init__(self, ckpt: str, device: str, dtype: str, alphadefect: Path, impl: str = "batch", graphs: bool = True):
+    def __init__(self, ckpt: str, device: str, dtype: str, alphadefect: Path, impl: str = "batch", graphs: bool = True, stage_b=None):
         sys.path.insert(0, str(alphadefect))
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import torch
@@ -82,6 +82,19 @@ class Net:
         self.torch, self.Ragged, self.collate = torch, Ragged, collate_ragged
         self.tf_cols, self.cf_cols = P.TOK_FEATS, P.CAND_FEATS        # the parser pads frames to these widths
         blob = torch.load(ckpt, map_location="cpu", weights_only=False)
+        tower = None
+        if "layers.4.in_proj.weight" in blob:
+            if stage_b is not None:
+                raise ValueError("supply the Stage B tower only once")
+            tower = blob
+            base = Path(ckpt).with_name("v36500_ema.pt")
+            if not base.is_file():
+                raise ValueError("use --ckpt BASE --stage-b TOWER or place v36500_ema.pt beside the tower")
+            blob = torch.load(base, map_location="cpu", weights_only=False)
+        elif stage_b is not None:
+            tower = torch.load(stage_b, map_location="cpu", weights_only=True)
+        if tower is not None and impl != "batch":
+            raise ValueError("Stage B requires --impl batch")
         net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
         load_state(net, blob["state"], blob.get("content_names"))
         if device.startswith("cuda"):
@@ -90,7 +103,7 @@ class Net:
         self.impl = impl
         if impl == "batch":
             from batchnet import BatchFrameNet
-            self.bnet = BatchFrameNet(self.net).to(device).eval()
+            self.bnet = BatchFrameNet(self.net, tower).to(device).eval()
         self.graphs = {} if (impl == "batch" and graphs and device.startswith("cuda")) else None
         self.pool = torch.cuda.graph_pool_handle() if self.graphs is not None else None
         self.stages: dict = {}
@@ -551,6 +564,7 @@ def selftest(a, net: Net) -> None:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--stage-b", help="Stage B tower weights to apply to --ckpt")
     ap.add_argument("--socket")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--impl", choices=("batch", "ref"), default="batch")
@@ -563,7 +577,7 @@ def main():
     ap.add_argument("--alphadefect", type=Path, default=Path(os.environ.get("ALPHADEFECT_PY", default_alphadefect())))
     ap.add_argument("--selftest", help="frames.npy from check_framenet.py: check and time, then exit")
     a = ap.parse_args()
-    net = Net(a.ckpt, a.device, a.dtype, a.alphadefect, a.impl, not a.no_graphs)
+    net = Net(a.ckpt, a.device, a.dtype, a.alphadefect, a.impl, not a.no_graphs, a.stage_b)
     if a.selftest:
         selftest(a, net)
     elif a.socket:
