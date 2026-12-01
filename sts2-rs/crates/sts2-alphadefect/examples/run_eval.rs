@@ -312,7 +312,8 @@ fn parse_args() -> Args {
                 continue;
             }
             "--fight-net" | "--net" => a.fight_net = Some(next().into()),
-            flag @ ("--ad-top-k" | "--front" | "--margin" | "--lcb-beta" | "--hp-weight" | "--boundary") => {
+            flag @ ("--ad-top-k" | "--front" | "--margin" | "--lcb-beta" | "--hp-weight"
+            | "--boundary") => {
                 net_options = true;
                 let value = next();
                 match flag {
@@ -668,6 +669,11 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
     let mut rs_next_lethal = 0usize;
     let mut rs_taken = 0usize;
     let mut rs_potion_only = 0usize;
+    // Rule 1b: a search's move checked against the held lethal line, and
+    // overruled.
+    let mut rs_hold_checks = 0usize;
+    let mut rs_held = 0usize;
+    let mut rs_hold_skips: BTreeMap<String, usize> = BTreeMap::new();
     let mut rs_ms: Vec<f64> = Vec::new();
     let mut rs_skips: BTreeMap<String, usize> = BTreeMap::new();
     // `--veto` / `--overblock`: positions checked, the rules' checks, the
@@ -784,6 +790,13 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
         }
         // Rule 1 or 2 fired: rules 3 and 5 read the model's own move only.
         let mut rule_fired = false;
+        let trace_on = fight_turn
+            && nc > 1
+            && std::env::var("STS2_TRACE_LETHAL").is_ok_and(|v| v == "1")
+            && wanted;
+        let mut trace_rules = String::new();
+        // Rule 1b: the model's own line wins this turn (`rules::hold_against`).
+        let mut hold: Option<Vec<sts2_alphadefect::replay::Taken>> = None;
         let rules_on = args.lethal || args.reorder || args.next_lethal;
         tm.lap(model, "other");
         if rules_on && fight_turn && nc > 1 {
@@ -798,6 +811,24 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
             };
             let ts = Instant::now();
             let got = sts2_alphadefect::backend::rules_pick(model, &host, &rm, greedy, &cfg);
+            if trace_on {
+                if let Some((p, r)) = &got {
+                    trace_rules = format!(
+                        "pick={p:?} lethal={:?} reorder_fired={:?} next={:?}",
+                        r.lethal.as_ref().map(|l| (
+                            l.found,
+                            l.fired,
+                            l.skip.clone(),
+                            l.line.clone(),
+                            l.complete
+                        )),
+                        r.reorder.as_ref().map(|x| (x.fired, x.stop.clone())),
+                        r.next_lethal.as_ref().map(|x| (x.fired, x.stop.clone())),
+                    );
+                } else {
+                    trace_rules = "rules_pick None".into();
+                }
+            }
             rs_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
             rs_checks += 1;
             if let Some((pick, r)) = got {
@@ -810,6 +841,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
                         .collect::<String>()
                 };
                 if let Some(l) = &r.lethal {
+                    hold.clone_from(&l.hold);
                     if l.fired {
                         rule_fired = true;
                         rs_lethal += 1;
@@ -889,6 +921,7 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
             }
         }
         tm.lap(model, "rules35");
+        let act_pre_ad = act;
         // AD search: a decision in a `--rooms` fight (its in-fight selects
         // too, as the original searched every in-combat frame) that no rule
         // changed or settled.
@@ -989,6 +1022,73 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
             }
         }
         tm.lap(model, "ad");
+        if act != act_pre_ad {
+            if let Some(h) = &hold {
+                rs_hold_checks += 1;
+                match sts2_alphadefect::backend::hold_pick(
+                    model,
+                    &host,
+                    &rm,
+                    h,
+                    act,
+                    sts2_alphadefect::ad_live::HOLD_BUDGET_MS,
+                ) {
+                    Err(why) => {
+                        let why: String = why
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(60)
+                            .collect();
+                        *rs_hold_skips.entry(why).or_default() += 1;
+                    }
+                    Ok(_) => {
+                        rs_held += 1;
+                        if let Some(fl) = fights.last_mut() {
+                            fl.changed = fl.changed.saturating_sub(1);
+                        }
+                        act = act_pre_ad;
+                    }
+                }
+            }
+        }
+        if trace_on {
+            let c = rm.combat.as_ref().expect("fight");
+            let cfg = sts2_alphadefect::rules::Cfg::default();
+            let dl = Instant::now() + std::time::Duration::from_millis(2000);
+            let ls = sts2_alphadefect::rules::search_lethal(c, &cfg, dl);
+            let free = ls.found.iter().any(|f| f.potions == 0);
+            let one = ls
+                .found
+                .iter()
+                .any(|f| f.potions == 0 && f.moves.len() == 1);
+            // Does the move played keep a potion-free lethal (or win)?
+            let keeps = free.then(|| {
+                let mut h = host.clone();
+                let mut r2 = rm.clone();
+                if h.step(&mut r2, act).is_err() {
+                    return false;
+                }
+                match r2.combat.as_ref() {
+                    Some(c2) if c2.is_over => c2.player_won,
+                    Some(c2) => sts2_alphadefect::rules::search_lethal(c2, &cfg, dl)
+                        .found
+                        .iter()
+                        .any(|f| f.potions == 0),
+                    None => true,
+                }
+            });
+            let acts = host.actions();
+            eprintln!(
+                "TRACE {}",
+                json!({"idx": idx, "floor": fights.last().map(|x| x.floor), "room": room,
+                       "round": c.round, "free": free, "one": one, "complete": ls.complete,
+                       "greedy": format!("{:?}", acts.get(greedy)), "act": format!("{:?}", acts.get(act)),
+                       "changed": act != greedy, "rule_fired": rule_fired, "pre_ad": act_pre_ad, "hold": hold.is_some(),
+                       "keeps": keeps, "rules": trace_rules})
+            );
+        }
         if let Err(e) = host.step(&mut rm, act) {
             err = Some(format!("step failed: {e}"));
             break;
@@ -1084,7 +1184,8 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
     let rules = if args.lethal || args.reorder || args.next_lethal {
         json!({"checks": rs_checks, "lethal": rs_lethal, "reorder": rs_reorder,
                "retargets": rs_retargets, "swaps": rs_swaps, "swap": args.swap,
-               "next_lethal": rs_next_lethal, "next_lethal_on": args.next_lethal, "taken": rs_taken, "draw_first_moved": df_moved,
+               "next_lethal": rs_next_lethal, "next_lethal_on": args.next_lethal,
+               "hold_checks": rs_hold_checks, "held": rs_held, "hold_skips": rs_hold_skips, "taken": rs_taken, "draw_first_moved": df_moved,
                "potion_only_skipped": rs_potion_only,
                "budget": rs_skips.iter().filter(|(k, _)| k.ends_with("budget")).map(|(_, v)| v).sum::<usize>(),
                "ms_p50": rs_pct(0.5), "ms_p90": rs_pct(0.9), "ms_p99": rs_pct(0.99), "ms_max": rs_pct(1.0),

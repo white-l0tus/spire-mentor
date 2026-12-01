@@ -1103,9 +1103,10 @@ impl AlphaDefect {
         let best = get(&advice, "best").clone();
         let mut timing = json!({"model": py::round(read.ms_model, 1)});
         let mut model_line = None;
+        let mut hold = None;
         match plan_rollout(model, &t.host, &rm, state, &wire, pick.best, &best) {
             Ok(out) if !out.steps.is_empty() => {
-                let plan = apply_rules(
+                let (plan, held) = apply_rules(
                     &mut advice,
                     &mut timing,
                     model,
@@ -1116,6 +1117,7 @@ impl AlphaDefect {
                     &out,
                     &live_rules_cfg(),
                 );
+                hold = held;
                 advice["plan"] = Value::Array(plan);
                 // The line stands for the plan while no rule changed it.
                 let changed = advice.get("dominance").is_some_and(|d| !d.is_null())
@@ -1179,6 +1181,7 @@ impl AlphaDefect {
                 &read,
                 room,
                 ctx.names,
+                hold.as_deref(),
             );
         }
         advice["timing_ms"] = timing;
@@ -1803,7 +1806,7 @@ fn lethal_record(r: &crate::rules::LethalRec) -> Value {
     json!({
         "found": r.found, "nodes": r.nodes, "complete": r.complete,
         "fired": r.fired, "skip": r.skip, "potions": r.potions, "rock": r.rock,
-        "potion_only": r.potion_only, "margin": r.margin,
+        "potion_only": r.potion_only, "margin": r.margin, "hold": r.hold.is_some(),
         "search_ms": py::round(r.search_ms, 1), "ms": py::round(r.ms, 1),
     })
 }
@@ -1870,9 +1873,9 @@ fn apply_rules(
     wire: &Value,
     out: &PlanOut,
     cfg: &crate::rules::Cfg,
-) -> Vec<Value> {
+) -> (Vec<Value>, Option<Vec<crate::draw_first::Taken>>) {
     let Some(st) = rm.combat.as_ref() else {
-        return out.steps.clone();
+        return (out.steps.clone(), None);
     };
     let ended = ends_turn(&out.steps);
     let ctx = crate::dominance::Ctx::with_model(model, host, rm);
@@ -1954,7 +1957,7 @@ fn apply_rules(
     if !rules.is_empty() {
         advice["rules"] = Value::Object(rules);
     }
-    plan
+    (plan, r.lethal.and_then(|l| l.hold))
 }
 
 /// The rules on the host's own run (`examples/run_eval`'s `--lethal` /
@@ -1991,6 +1994,36 @@ pub fn rules_pick(
             .position(|&a| taken_of(rm, a) == Some(w))
     });
     Some((pick, r))
+}
+
+/// Rule 1b ([`crate::rules::hold_against`]) on the host's own run: the
+/// lethal rule's held line `hold` at this decision against host candidate
+/// `pick`, a move a value search prefers to the model's. `Ok(margin)`
+/// when the held line is proven better: the model's move stands.
+///
+/// # Errors
+///
+/// Why it is not proven (the search's move stands).
+pub fn hold_pick(
+    model: &Model,
+    host: &Host,
+    rm: &RunManager,
+    hold: &[crate::draw_first::Taken],
+    pick: usize,
+    budget_ms: f64,
+) -> Result<String, String> {
+    let a = host
+        .actions()
+        .get(pick)
+        .copied()
+        .ok_or_else(|| "no such candidate".to_string())?;
+    let other = match a {
+        RunAction::EndTurn => None,
+        _ => Some(taken_of(rm, a).ok_or_else(|| "the move is no play or potion".to_string())?),
+    };
+    let ctx = crate::dominance::Ctx::with_model(model, host, rm);
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(budget_ms.max(0.0) / 1000.0);
+    crate::rules::hold_against(&ctx, hold, other, false, deadline)
 }
 
 /// The draw-first check's record on the advice (`advice.draw_first`): the

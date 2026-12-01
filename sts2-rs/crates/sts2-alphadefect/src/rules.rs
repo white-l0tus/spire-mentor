@@ -40,6 +40,22 @@
 //! superset of A's potions, so it is never advised over a line that keeps
 //! it ([`LethalRec::potion_only`] counts those).
 //!
+//! ## Rule 1b: hold the model's own lethal line
+//!
+//! When the model's line already wins this turn, rule 1 advises nothing
+//! and the model's move stands, but a value search run after the rules
+//! (the AD search, the segment search) could still replace it, even with
+//! the end of the turn (W1 seed 19, floor 9: the search ended the turn
+//! with the elite at 1 HP and a one-card lethal in hand). The record then
+//! holds the model's line ([`LethalRec::hold`]) when it wins in every
+//! world (it draws and rolls nothing, or [`dominance::wins_everywhere`]),
+//! and the search's other move replaces the model's only when
+//! [`hold_against`] does not prove the held line dominant over it (A the
+//! other move with the model's greedy continuation, or the end of the
+//! turn; B the held line): the same proof rule 1 gives against the
+//! model's own line. The hold never moves the model's pick; it only keeps
+//! a value judgement from undoing a proven win.
+//!
 //! # Rule 2: reorder and retarget
 //!
 //! The model's line for the turn (the plan's moves, the draw-first order
@@ -393,6 +409,10 @@ pub struct LethalRec {
     /// Every line found drinks a potion (not the rock), and it is not
     /// advised for that.
     pub potion_only: bool,
+    /// The model's own line wins this turn in every world (rule 1b,
+    /// module doc): the line a value search's other move must beat
+    /// ([`hold_against`]) before it replaces the model's move.
+    pub hold: Option<Vec<Taken>>,
     pub search_ms: f64,
     pub ms: f64,
 }
@@ -407,6 +427,62 @@ fn common_prefix(start: &CombatState, a: &[Taken], b: &[Taken]) -> usize {
         .zip(b)
         .take_while(|(x, y)| key(x) == key(y))
         .count()
+}
+
+/// `line`, which wins the fight from `start` in the rebuild's world (its
+/// end `end`), wins it in every world: it draws and rolls nothing, or
+/// [`dominance::wins_everywhere`] proves it (rule 1's own test).
+fn certain_win(start: &CombatState, line: &[Taken], end: &CombatState, deadline: Instant) -> bool {
+    if line.is_empty() || !won(end) {
+        return false;
+    }
+    if end.cards_drawn == start.cards_drawn && !dominance::touches_rng(start, end) {
+        return true;
+    }
+    let opts = Opts {
+        deadline: Some(deadline),
+        ..Opts::default()
+    };
+    dominance::wins_everywhere(start, line, &opts).is_ok()
+}
+
+/// Rule 1b (module doc): the held line `hold` (the model's own lethal
+/// line, [`LethalRec::hold`]) against another move a value search would
+/// play instead: `other` (`None`: end the turn now) with the model's
+/// greedy continuation. `Ok(margin)` when the dominance check proves the
+/// held line at least as good in every outcome and better in one; the
+/// other move then does not replace the model's.
+///
+/// # Errors
+///
+/// Why it is not proven (the other move stands).
+pub fn hold_against(
+    ctx: &Ctx<'_>,
+    hold: &[Taken],
+    other: Option<Taken>,
+    energy_always: bool,
+    deadline: Instant,
+) -> Result<String, String> {
+    if hold.is_empty() {
+        return Err("no held line".into());
+    }
+    let (a_line, a_continuation) = match other {
+        Some(t) if hold.first() == Some(&t) => return Err("the same move".into()),
+        Some(t) => (vec![t], Continuation::Model),
+        None => (Vec::new(), Continuation::Moves(Vec::new())),
+    };
+    let opts = Opts {
+        a_continuation,
+        b_continuation: BContinuation::Moves(Vec::new()),
+        deadline: Some(deadline),
+        energy_always,
+        ..Opts::default()
+    };
+    let c = dominance::dominates(ctx, &a_line, hold, &opts);
+    match c.verdict {
+        Verdict::Dominant { margin } => Ok(margin),
+        Verdict::NotDominant { reason } | Verdict::NotProven { reason } => Err(reason),
+    }
 }
 
 /// The lethal rule (module doc): `a_line` is the model's line, `exact`
@@ -426,8 +502,11 @@ pub fn lethal(
         rec.ms = ms_since(t0);
         rec
     };
-    if replayed(start, a_line).is_some_and(|s| won(&s)) {
+    if let Some(end) = replayed(start, a_line).filter(won) {
         rec.skip = Some("the model's line wins".into());
+        if certain_win(start, a_line, &end, deadline) {
+            rec.hold = Some(a_line.to_vec());
+        }
         return done(rec);
     }
     let search = search_lethal(start, cfg, deadline);
@@ -1203,5 +1282,222 @@ mod tests {
         assert_eq!(inversions(&[0, 1, 2]), 0);
         assert_eq!(inversions(&[2, 1, 0]), 3);
         assert_eq!(permutations(6).len(), 720);
+    }
+
+    // ───────────────────── rule 1b: hold the model's lethal ─────────────────────
+
+    use sts2_core::{cards::CardId as C, potions::PotionKind as K, CombatPhase, MonsterKind as M};
+
+    fn scope() -> sts2_e2e::build::Scope {
+        sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0)
+    }
+
+    fn card(id: C) -> sts2_core::cards::Card {
+        let v = sts2_core::GameVersion::V0_114_0;
+        let spec = sts2_content::cards::spec_index::spec_for_card_id(id).expect("spec");
+        let spec = sts2_content::cards::v0111::spec_for(spec, v);
+        let mut c = sts2_content::cards::status::card_from_spec(&spec);
+        c.normalize_for_version(v);
+        c
+    }
+
+    /// The Fool's starter deck against `roster` (an elite room), round 1's
+    /// play phase, hand `hand`, no relics or potions.
+    fn fool_vs(roster: &[(M, i32)], hand: &[C], energy: i32) -> CombatState {
+        use sts2_content::monster_dispatch::MonsterSpawnArgs;
+        sts2_advisor::serve::install_engine();
+        let mut rs = sts2_core::RunState {
+            current_hp: 40,
+            max_hp: 80,
+            rng: sts2_core::run_rng_set::RunRngSet::new(19),
+            character_id: sts2_core::potions::CharacterId::Fool,
+            game_version: sts2_core::GameVersion::V0_114_0,
+            ..sts2_core::RunState::default()
+        };
+        sts2_content::run_callbacks::populate_starter_deck(
+            &mut rs,
+            sts2_core::potions::CharacterId::Fool,
+        );
+        let roster: Vec<_> = roster
+            .iter()
+            .map(|&(k, hp)| (k, MonsterSpawnArgs::None, hp))
+            .collect();
+        let mut s = sts2_content::run_bridge::enter_combat_from_roster(
+            &rs,
+            &roster,
+            sts2_core::RoomType::Elite,
+        );
+        assert_eq!(s.phase, CombatPhase::PlayerPlayPhase);
+        let old = std::mem::take(&mut s.player.hand);
+        s.player.draw.extend(old);
+        for &id in hand {
+            sts2_core::card_effects::spawn_card_into_hand(&mut s, card(id));
+        }
+        s.relics.clear();
+        s.player.potions.clear();
+        s.player.potion_slot_indices.clear();
+        s.player.energy = energy;
+        sts2_core::fool::sync_shoot_slot(&mut s);
+        sts2_core::fool::fool_mut(&mut s);
+        s
+    }
+
+    fn set_enemy(s: &mut CombatState, i: usize, hp: i32, block: i32) {
+        let id = s.enemy_uids[i].0;
+        let e = s.creatures.iter_mut().find(|c| c.id == id).expect("enemy");
+        e.current_hp = hp;
+        e.block = block;
+    }
+
+    fn play_of(s: &CombatState, id: C, target: Option<u8>) -> Taken {
+        let uid = s
+            .player
+            .hand
+            .iter()
+            .copied()
+            .find(|&u| sts2_core::card_by_uid(&s.cards, u).is_some_and(|c| c.card_id == id))
+            .expect("in hand");
+        Taken::Play { uid, target }
+    }
+
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    /// W1 seed 19, floor 9 (Phantasmal Gardeners, elite): the model's line
+    /// already kills the last Gardener, so rule 1 advises nothing, and the
+    /// AD search ended the turn instead with the Gardener at 1 HP. The
+    /// record now holds the model's line, and the held kill is proven
+    /// better than ending the turn.
+    #[test]
+    fn seed19_floor9_the_models_kill_is_held_against_the_end_of_turn() {
+        let _s = scope();
+        let mut s = fool_vs(
+            &[(M::PhantasmalGardener, 28)],
+            &[C::StrikeFool, C::DefendFool],
+            1,
+        );
+        set_enemy(&mut s, 0, 1, 0);
+        let strike = play_of(&s, C::StrikeFool, Some(0));
+        let ctx = Ctx {
+            start: &s,
+            model: None,
+        };
+        let rec = lethal(&ctx, &[strike], true, &Cfg::default(), far());
+        assert!(!rec.fired);
+        assert_eq!(rec.skip.as_deref(), Some("the model's line wins"));
+        let hold = rec.hold.expect("the model's certain kill is held");
+        assert_eq!(hold, vec![strike]);
+        // The search's end of turn does not replace it ...
+        let margin = hold_against(&ctx, &hold, None, false, far()).expect("proven");
+        assert!(margin.contains("fight won"), "{margin}");
+        // ... and the model's own move is no other move.
+        assert!(hold_against(&ctx, &hold, Some(strike), false, far()).is_err());
+    }
+
+    /// The Gardener's Skittish block (seed 19's 12 HP Gardener took a hit
+    /// and blocked 7): the model's two-card kill through it is held, and a
+    /// one-card kill is no strictly better (equal) line.
+    #[test]
+    fn a_multi_card_kill_through_skittish_is_held() {
+        let _s = scope();
+        let mut s = fool_vs(
+            &[(M::PhantasmalGardener, 28)],
+            &[C::StrikeFool, C::StrikeFool, C::DefendFool],
+            2,
+        );
+        set_enemy(&mut s, 0, 7, 0);
+        let first = play_of(&s, C::StrikeFool, Some(0));
+        let mut after = s.clone();
+        replay::exec(&mut after, first).expect("plays");
+        if won(&after) {
+            // One strike kills: the one-move line is the model's.
+            return;
+        }
+        let second = after
+            .player
+            .hand
+            .iter()
+            .copied()
+            .find(|&u| {
+                sts2_core::card_by_uid(&after.cards, u).is_some_and(|c| c.card_id == C::StrikeFool)
+            })
+            .map(|uid| Taken::Play {
+                uid,
+                target: Some(0),
+            })
+            .expect("the second strike");
+        let line = [first, second];
+        let ctx = Ctx {
+            start: &s,
+            model: None,
+        };
+        let rec = lethal(&ctx, &line, true, &Cfg::default(), far());
+        if replayed(&s, &line).is_some_and(|e| won(&e)) {
+            assert_eq!(rec.hold.as_deref(), Some(&line[..]));
+            assert!(hold_against(&ctx, &line, None, false, far()).is_ok());
+        } else {
+            assert!(rec.hold.is_none());
+        }
+    }
+
+    /// A model line that does not win is never held (rule 1 proper decides).
+    #[test]
+    fn a_line_that_does_not_win_is_not_held() {
+        let _s = scope();
+        let mut s = fool_vs(
+            &[(M::PhantasmalGardener, 28)],
+            &[C::StrikeFool, C::DefendFool],
+            1,
+        );
+        set_enemy(&mut s, 0, 1, 0);
+        let defend = play_of(&s, C::DefendFool, None);
+        let ctx = Ctx {
+            start: &s,
+            model: None,
+        };
+        let rec = lethal(&ctx, &[defend], true, &Cfg::default(), far());
+        assert!(rec.hold.is_none());
+        assert!(rec.fired, "{:?}", rec.skip);
+        // No held line: nothing to check.
+        assert!(hold_against(&ctx, &[], None, false, far()).is_err());
+    }
+
+    /// A search move that also wins but drinks a potion: the held line
+    /// keeps the potion, so it is strictly better (potions).
+    #[test]
+    fn the_held_kill_beats_a_potion_kill() {
+        let _s = scope();
+        let mut s = fool_vs(&[(M::PhantasmalGardener, 28)], &[C::StrikeFool], 1);
+        set_enemy(&mut s, 0, 1, 0);
+        s.player.potions.push(K::FirePotion);
+        let strike = play_of(&s, C::StrikeFool, Some(0));
+        let potion = Taken::Potion {
+            belt: 0,
+            target: Some(0),
+        };
+        let mut p = s.clone();
+        replay::exec(&mut p, potion).expect("drinks");
+        assert!(won(&p), "the fire potion kills");
+        let ctx = Ctx {
+            start: &s,
+            model: None,
+        };
+        let rec = lethal(&ctx, &[strike], true, &Cfg::default(), far());
+        let hold = rec.hold.expect("held");
+        // The potion kill ends the fight too: compared on what outlives it.
+        let a_line = [potion];
+        let opts = Opts {
+            a_continuation: Continuation::Moves(Vec::new()),
+            b_continuation: BContinuation::Moves(Vec::new()),
+            deadline: Some(far()),
+            ..Opts::default()
+        };
+        let c = dominance::dominates(&ctx, &a_line, &hold, &opts);
+        assert!(
+            matches!(c.verdict, Verdict::Dominant { .. }),
+            "{:?}",
+            c.verdict
+        );
     }
 }

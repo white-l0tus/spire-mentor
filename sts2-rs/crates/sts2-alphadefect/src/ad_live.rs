@@ -33,6 +33,9 @@ use crate::backend::Read;
 use crate::model::Model;
 use crate::rules35::{crown, name_steps, step_of};
 
+/// The rule 1b check's budget ([`crate::backend::hold_pick`]).
+pub const HOLD_BUDGET_MS: f64 = 300.0;
+
 /// The live switches.
 #[derive(Clone, Debug)]
 pub struct Live {
@@ -110,6 +113,7 @@ pub fn apply(
     read: &Read,
     room: RoomType,
     names: &Names,
+    hold: Option<&[crate::draw_first::Taken]>,
 ) {
     let live = Live::from_env();
     if !live.on || settled(advice) {
@@ -182,6 +186,18 @@ pub fn apply(
                 &format!("AD search: model move kept ({} sims)", o.sims),
             );
         }
+        return;
+    }
+    // Rule 1b: the model's own line wins this turn; the search's move
+    // replaces it only when that win is not proven better.
+    if let Some(margin) = hold
+        .and_then(|h| crate::backend::hold_pick(model, host, rm, h, o.best, HOLD_BUDGET_MS).ok())
+    {
+        advice["search"]["held"] = json!(margin);
+        add_note(
+            advice,
+            "AD search overruled: the model's line wins this turn (proven better)",
+        );
         return;
     }
     let Some(step) = step_of(host, wire, state, o.best) else {
