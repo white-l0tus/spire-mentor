@@ -71,7 +71,7 @@ class Net:
     model, with no host syncs). impl "ref": the training stack's PolicyValueNet.forward_all over features.Ragged /
     collate_ragged (the reference; slower, it syncs on data-dependent shapes)."""
 
-    def __init__(self, ckpt: str, device: str, dtype: str, alphadefect: Path, impl: str = "batch", graphs: bool = True, stage_b=None):
+    def __init__(self, ckpt: str, device: str, dtype: str, alphadefect: Path, impl: str = "batch", graphs: bool = True, stage_b=None, *, bf16=False, length_batching=False):
         sys.path.insert(0, str(alphadefect))
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import torch
@@ -100,10 +100,13 @@ class Net:
         if device.startswith("cuda"):
             torch.cuda.set_device(device)       # graph capture and its side stream run on the current device
         self.net = net.to(device)
+        if bf16 and (impl != "batch" or dtype != "fp32"):
+            raise ValueError("--bf16 requires --impl batch and --dtype fp32")
+        self.length_batching = length_batching
         self.impl = impl
         if impl == "batch":
             from batchnet import BatchFrameNet
-            self.bnet = BatchFrameNet(self.net, tower).to(device).eval()
+            self.bnet = BatchFrameNet(self.net, tower, bf16=bf16).to(device).eval()
         self.graphs = {} if (impl == "batch" and graphs and device.startswith("cuda")) else None
         self.pool = torch.cuda.graph_pool_handle() if self.graphs is not None else None
         self.stages: dict = {}
@@ -195,11 +198,13 @@ class Net:
         more than a replay costs (a CUDA graph's work is its padded B x S; GROUP_COST is one replay's fixed cost in padded
         tokens). Groups hold at most the largest frame bucket."""
         cap = B_BUCKETS[-1]
-        if self.graphs is None or len(frames) < 2:
+        if (self.graphs is None and not self.length_batching) or len(frames) < 2:
             return [list(range(i, min(i + cap, len(frames)))) for i in range(0, len(frames), cap)]
         ns = [f[1].shape[0] for f in frames]
         order = sorted(range(len(frames)), key=ns.__getitem__)
         sb = [next((x for x in S_BUCKETS if x >= ns[i]), ns[i]) for i in order]
+        # Approximate quadratic attention work in units of a 64-token row.
+        work = [s * s / 64 if self.length_batching else s for s in sb]
         # cuts only where the token bucket changes; best[j]: the cheapest split of order[:j]
         cuts = [0] + [j for j in range(1, len(order)) if sb[j] != sb[j - 1]] + [len(order)]
         best = {0: (0.0, [])}
@@ -209,7 +214,7 @@ class Net:
                 if ia >= jb:
                     break
                 n = jb - ia
-                cost = sum(GROUP_COST + next((x for x in B_BUCKETS if x >= m), m) * sb[jb - 1]
+                cost = sum(GROUP_COST + next((x for x in B_BUCKETS if x >= m), m) * work[jb - 1]
                            for m in [cap] * (n // cap) + ([n % cap] if n % cap else []))
                 opts.append((best[ia][0] + cost, best[ia][1] + [(ia, jb)]))
             best[jb] = min(opts, key=lambda t: t[0])
@@ -570,6 +575,8 @@ def main():
     ap.add_argument("--impl", choices=("batch", "ref"), default="batch")
     ap.add_argument("--no-graphs", action="store_true", help="run every batch eagerly (no CUDA graphs)")
     ap.add_argument("--dtype", choices=("fp32", "tf32", "bf16"), default="fp32")
+    ap.add_argument("--bf16", action="store_true", help="autocast only the batch transformer encoder to BF16")
+    ap.add_argument("--length-batching", action="store_true", help="group graph and eager batches by estimated attention cost")
     ap.add_argument("--max-batch", type=int, default=256)
     ap.add_argument("--deadline-ms", type=float, default=2.0)
     ap.add_argument("--inflight", type=int, default=2, help="batches queued on the device at once")
@@ -577,7 +584,8 @@ def main():
     ap.add_argument("--alphadefect", type=Path, default=Path(os.environ.get("ALPHADEFECT_PY", default_alphadefect())))
     ap.add_argument("--selftest", help="frames.npy from check_framenet.py: check and time, then exit")
     a = ap.parse_args()
-    net = Net(a.ckpt, a.device, a.dtype, a.alphadefect, a.impl, not a.no_graphs, a.stage_b)
+    net = Net(a.ckpt, a.device, a.dtype, a.alphadefect, a.impl, not a.no_graphs, a.stage_b,
+              bf16=a.bf16, length_batching=a.length_batching)
     if a.selftest:
         selftest(a, net)
     elif a.socket:

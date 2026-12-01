@@ -12,6 +12,7 @@ cross-token sum, the attention's keys and the owner / pool one-hots, and a padde
 from __future__ import annotations
 
 import copy
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -27,13 +28,14 @@ def squash(x: torch.Tensor) -> torch.Tensor:
 
 
 class BatchFrameNet(nn.Module):
-    def __init__(self, net: M.PolicyValueNet, stage_b=None):
+    def __init__(self, net: M.PolicyValueNet, stage_b=None, *, bf16=False):
         super().__init__()
         cfg = net.cfg
         assert not (cfg.macro_attend or cfg.oracle or cfg.recycle or cfg.obs_v29), "unsupported config"
         assert cfg.obs_v16 and cfg.obs_v17 and cfg.obs_v18 and cfg.obs_v19, "expects obs_v16..v19"
         self.net = net
         self.cfg = cfg
+        self.encoder_bf16 = bf16
         with torch.no_grad():
             self.register_buffer("content", net.content_proj(net.content_table.to(net.content_proj.weight.dtype)).detach().clone())
         self.hl_beta_zero = (not cfg.value_hl) or float(net.hl_beta) == 0.0
@@ -207,12 +209,14 @@ class BatchFrameNet(nn.Module):
         x = torch.cat([e, pools], 1)
         key_ok = torch.cat([core, torch.ones((B, N_POOLS), dtype=torch.bool, device=dev)], 1)
         layers = net.encoder.layers
-        if self.value_layers is None:
-            hx = net.norm(self._attend(x, key_ok, layers))
-        else:
-            shared = self._attend(x, key_ok, (layers[i] for i in range(4)))
-            hx = net.norm(self._attend(shared, key_ok, (layers[4], layers[5])))
-            hv = self.norm_v(self._attend(shared, key_ok, self.value_layers))
+        precision = torch.autocast(x.device.type, dtype=torch.bfloat16) if self.encoder_bf16 else nullcontext()
+        with precision:
+            if self.value_layers is None:
+                hx = net.norm(self._attend(x, key_ok, layers))
+            else:
+                shared = self._attend(x, key_ok, (layers[i] for i in range(4)))
+                hx = net.norm(self._attend(shared, key_ok, (layers[4], layers[5])))
+                hv = self.norm_v(self._attend(shared, key_ok, self.value_layers))
         w = key_ok.to(hx.dtype)[..., None]
         g = (hx * w).sum(1) / w.sum(1)
         ctx = hx[:, :S]
