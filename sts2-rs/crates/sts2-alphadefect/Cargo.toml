@@ -31,6 +31,14 @@ name = "fool_hybrid_bridge"
 path = "examples/fool_hybrid_bridge.rs"
 
 [[example]]
+name = "fool_cf_eval"
+path = "examples/fool_cf_eval.rs"
+
+[[example]]
+name = "fool_ooc_margin_calib"
+path = "examples/fool_ooc_margin_calib.rs"
+
+[[example]]
 name = "seg_audit"
 path = "examples/seg_audit.rs"
 
@@ -98,7 +106,3 @@ lto = "thin"
 codegen-units = 16
 panic = "unwind"
 opt-level = 3
-
-[[example]]
-name = "fool_cf_eval"
-path = "examples/fool_cf_eval.rs"

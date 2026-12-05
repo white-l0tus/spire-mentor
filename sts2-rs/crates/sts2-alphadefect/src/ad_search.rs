@@ -659,6 +659,24 @@ pub fn search<WS: Worlds, E: Eval>(
     ctx: FightCtx,
     cfg: &Cfg,
 ) -> Result<Out, String> {
+    search_with_trace(worlds, eval, root, p, dec_seed, ctx, cfg, None)
+}
+
+/// 감사 실행에서만 대표 후보별 (월드 시드, 수익)을 돌려준다.
+pub type RootReturns = Vec<(usize, Vec<(u32, f64)>)>;
+
+pub fn search_with_trace<WS: Worlds, E: Eval>(
+    worlds: &mut WS,
+    eval: &E,
+    root: &Frame,
+    p: &[f64],
+    dec_seed: u32,
+    ctx: FightCtx,
+    cfg: &Cfg,
+    trace: Option<&mut RootReturns>,
+) -> Result<Out, String> {
+    let mut trace = trace;
+    if let Some(t) = trace.as_deref_mut() { t.clear(); }
     let t_all = std::time::Instant::now();
     let keys = frame_keys(root);
     let red = if cfg.opt { worlds.reduce(None) } else { None };
@@ -816,6 +834,9 @@ pub fn search<WS: Worlds, E: Eval>(
         .filter_map(|k| rn.q(k).map(|q| (idx(k), q, rn.nq[k])))
         .collect();
     o.ms = t_all.elapsed().as_secs_f64() * 1000.0;
+    if let Some(trace) = trace {
+        trace.extend(s.ret.into_iter().map(|(k, returns)| (idx(&k), returns)));
+    }
     Ok(o)
 }
 
