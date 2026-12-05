@@ -138,12 +138,9 @@ pub fn calculated_value(
 /// `CalculatedBlock` (`calc::Overrides::stretch_preview`, which is what
 /// `calculated_value` stages itself).
 ///
-/// The `preview_*` formula receives `card` with `spent` applied. Exception:
-/// `preview_helix_drill` asks whether `card` is the resolving card
-/// (`resolving_card_uid(state) == Some(card.uid)`); on the un-cloned state it
-/// is not, so its base differs from the clone's unless `card` really is
-/// resolving. Callers that need the clone's answer for Helix Drill must stage
-/// it (observation item 1.2).
+/// The `preview_*` formula receives `card` with `spent` applied (see
+/// [`calculated_raw_src`], which also answers Helix Drill's "is this card
+/// resolving" from `src`).
 #[must_use]
 pub fn calculated_value_src(
     state: &CombatState,
@@ -151,17 +148,9 @@ pub fn calculated_value_src(
     target: Option<CreatureUid>,
     src: sts2_core::calc::Src,
 ) -> Option<i32> {
-    use sts2_core::calc::{self, BlockQuery, CalcMode, CardSource, DamageQuery, Overrides};
+    use sts2_core::calc::{self, BlockQuery, CalcMode, DamageQuery, Overrides};
     let (f, kind) = preview_of(card.card_id, state.game_version)?;
-    let mut view = *card;
-    if let CardSource::Card {
-        energy_spent: Some(spent),
-        ..
-    } = src.card()
-    {
-        view.energy_spent = spent;
-    }
-    let raw = f(state, &view, target);
+    let raw = raw_src(f, state, card, target, src);
     let damage = |dealer: CreatureRef| {
         let q = DamageQuery {
             src: src.with_dealer(dealer),
@@ -205,6 +194,48 @@ pub fn calculated_raw(
 ) -> Option<i32> {
     let (f, _) = preview_of(card.card_id, state.game_version)?;
     Some(f(state, card, target))
+}
+
+/// [`calculated_raw`] for a card-face preview stated as a calc source: the
+/// same number as `calculated_raw` on a clone of `state` whose
+/// `resolving_card` is `card.uid` and whose copy of `card` has
+/// `energy_spent = spent` (`src` is `Src::preview(card.uid, spent)`). The
+/// `preview_*` formula receives `card` with `spent` applied; Helix Drill's
+/// "is this card resolving" is read from `src`'s card source.
+#[must_use]
+pub fn calculated_raw_src(
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+    src: sts2_core::calc::Src,
+) -> Option<i32> {
+    let (f, _) = preview_of(card.card_id, state.game_version)?;
+    Some(raw_src(f, state, card, target, src))
+}
+
+/// `f(state, card, target)` as the source `src` would see it: `card` with
+/// the source's spent energy, and Helix Drill keyed to `src`'s card.
+fn raw_src(
+    f: PreviewFn,
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+    src: sts2_core::calc::Src,
+) -> i32 {
+    use sts2_core::calc::CardSource;
+    let mut view = *card;
+    if let CardSource::Card {
+        energy_spent: Some(spent),
+        ..
+    } = src.card()
+    {
+        view.energy_spent = spent;
+    }
+    if card.card_id == CardId::HelixDrill {
+        let is_source = src.card().uid(state) == Some(card.uid);
+        return crate::cards::defect::helix_drill::helix_drill_hits(state, &view, is_source);
+    }
+    f(state, &view, target)
 }
 
 /// [`calculated_value`] for a card whose `{Calculated*}` placeholder is a
@@ -494,13 +525,12 @@ fn preview_normality(state: &CombatState, _card: &Card, _target: Option<Creature
 
 #[cfg(test)]
 mod tests {
-    use super::{calculated_value, calculated_value_src};
+    use super::{calculated_raw, calculated_raw_src, calculated_value, calculated_value_src};
     use std::num::NonZeroU32;
     use sts2_core::cards::{Card, CardId, CardTag, CardTags, CardType, EnchantmentId};
     use sts2_core::{CardUid, CombatState, CreatureUid, PowerKind, PowerUid};
 
-    /// Every card in [`super::preview_of`] except Helix Drill (see
-    /// [`calculated_value_src`]).
+    /// Every card in [`super::preview_of`].
     const PREVIEWED: &[CardId] = &[
         CardId::Anguish,
         CardId::AshenStrike,
@@ -517,6 +547,7 @@ mod tests {
         CardId::FlakCannon,
         CardId::Flechettes,
         CardId::GangUp,
+        CardId::HelixDrill,
         CardId::GoldAxe,
         CardId::HarmonicShield,
         CardId::KnifeTrap,
@@ -579,6 +610,9 @@ mod tests {
                 state.player.current_hp = 50;
                 state.player.max_hp = 50;
                 state.player.block = 4;
+                // Helix Drill's hits subtract its own spent energy when it is
+                // the source.
+                state.combat_log.energy_spent_this_turn = 5;
                 state.init_player_creature();
                 state.sync_player_creature();
                 state.creatures.push(sts2_core::Creature {
@@ -633,6 +667,17 @@ mod tests {
                             assert_eq!(
                                 got, want,
                                 "{:?} spent {spent:?} target {target:?}",
+                                card.card_id
+                            );
+                            assert_eq!(
+                                calculated_raw_src(
+                                    &state,
+                                    &card,
+                                    target,
+                                    sts2_core::calc::Src::preview(card.uid, spent),
+                                ),
+                                calculated_raw(&scratch, &scratch_card, target),
+                                "raw {:?} spent {spent:?} target {target:?}",
                                 card.card_id
                             );
                         }

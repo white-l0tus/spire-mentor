@@ -22,7 +22,17 @@ pub(crate) fn preview_helix_drill(
     card: &Card,
     _target: Option<CreatureUid>,
 ) -> i32 {
-    let own_cost = if sts2_core::card_effects::resolving_card_uid(state) == Some(card.uid) {
+    helix_drill_hits(
+        state,
+        card,
+        sts2_core::card_effects::resolving_card_uid(state) == Some(card.uid),
+    )
+}
+
+/// [`preview_helix_drill`] with "is `card` the resolving card" stated by the
+/// caller (a `calc::Src` card source) instead of read off the state.
+pub(crate) fn helix_drill_hits(state: &CombatState, card: &Card, is_source: bool) -> i32 {
+    let own_cost = if is_source {
         if state.game_version >= sts2_core::GameVersion::V0_113_0 {
             // v0.113.0 `HelixDrill.cs:36-39`: subtract the in-progress
             // play's `Resources.EnergySpent`, not the card's current cost.
