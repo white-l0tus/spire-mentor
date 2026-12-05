@@ -92,6 +92,12 @@ pub mod damage;
 // desync poses and cannot answer. Off by default; see the module docs.
 pub mod damage_trace;
 
+// Listener classes whose in-combat hooks can open a player select mid-flow,
+// generated from the decompilation by `scripts/gen_suspender_sets.py`
+// (parity-safe refactoring plan §3.1.3).
+#[rustfmt::skip]
+pub mod suspender_sets_generated;
+
 // The game's own combat log, ported: an opt-in, STATE-RESIDENT list of every
 // hit / block / power / play, with the card or move that caused it. Unlike
 // `damage_trace` above it is neither thread-local nor damage-only, so it can
@@ -1410,6 +1416,27 @@ impl RelicKindSet {
             Some(w) => (*w >> (i % 64)) & 1 != 0,
             None => false,
         }
+    }
+
+    /// A compile-time mask of `kinds` (an out-of-range kind fails const-eval),
+    /// as [`PowerKindSet::from_kinds`].
+    #[must_use]
+    pub const fn from_kinds(kinds: &[RelicKind]) -> Self {
+        let mut words = [0u64; RELIC_KIND_WORDS];
+        let mut n = 0;
+        while n < kinds.len() {
+            let i = kinds[n] as usize;
+            words[i / 64] |= 1u64 << (i % 64);
+            n += 1;
+        }
+        Self { words }
+    }
+
+    /// True if any kind is in both sets.
+    #[inline]
+    #[must_use]
+    pub fn intersects(&self, other: &RelicKindSet) -> bool {
+        self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
     }
 
     /// The kinds of the non-melted relics in `relics` — exactly the kinds
