@@ -19,7 +19,10 @@ pub(crate) fn on_after_combat_victory_meat_on_the_bone(state: &mut CombatState) 
         .iter()
         .find(|c| c.id == uid.0)
         .map_or((0, 0), |c| (c.current_hp, c.max_hp));
-    if mx > 0 && cur <= mx * 50 / 100 {
+    // Chosen Cheese grants one max and current HP in AfterCombatEnd,
+    // before this threshold in C#. The run manager applies that gain on exit.
+    let gain = i64::from(player_owns_relic(state, crate::RelicKind::ChosenCheese));
+    if mx > 0 && (i64::from(cur) + gain) * 2 <= i64::from(mx) + gain {
         state.creature_heal(uid, 12);
     }
     EffectResult::Resolved

@@ -767,6 +767,42 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 D
   --ckpt experiments/parity/vast_v800_1008/v800_ema.pt --seeds AUTOPAR000110,AUTOPAR000238 --out-dir "$(mktemp -d)"
 ```
 
+## 2026-12-05 자동 스캔 v800_000300
+
+풀 승천 10, v0.114.0 형식 27에서 v800 EMA의 greedy 행동을 C#과 Rust에 적용했다. 수정 전 시뮬레이터는 `2c1d573e`, 어댑터는 `6967bdd`다. 체크포인트 SHA-256은 `d4b19c8af883d15d3b883fc67d4d5c8c47112123008c059ce63c1efefc8b3492`다. 표의 수치는 수정 전 C#과 Rust 순이다.
+
+| 우선순위 | AUTOPAR 시드 · 스텝 | 원인 및 수정 |
+|---|---|---|
+| P0 | 000380 · 658 | 전투 종료 시 엄선된 치즈로 체력이 40/80에서 41/81이 되면 고깃덩어리가 회복을 건너뛴다. Rust는 치즈 적용 전 체력을 검사해 53/81을 기록했다. 체력 임계값과 유물 활성 표시 판정에 치즈로 늘어날 체력을 반영했다. |
+| P1 | 000341 · 977 | 편지 칼로 피해를 받은 실험체가 다음 중독 피해로 쓰러진다. 후보 10열의 예상 체력 손실은 0과 21이었다. 후보별 체력 손실과 확정 피해를 차감한 뒤 중독 처치를 판정한다. |
+| P1 | 000360 · 736 | 사슬낫이 마무리한 적의 화살을 노끈 방어도로 계산해 후보 8열이 0과 4로 갈렸다. 방어도에는 카드 효과까지의 처치만 사용하고 에너지에는 유물 피해 후의 처치도 반영한다. |
+| P1 | 000478 · 719 | 메아리의 형상으로 영원의 갑옷이 두 번 사용됐지만 방어 효과를 한 번만 적용해 예상 체력 손실이 1과 10으로 갈렸다. C# DefensiveGains에 맞춰 판금과 버퍼의 획득량에 사용 횟수를 곱한다. |
+| P1 | 000633 · 639 | 방어도 3, 체력 31인 적에게 사격과 폭발로 체력 피해 25를 준 뒤 사슬낫으로 6을 주면 처치된다. Rust는 폭발을 유물 판정 뒤에 계산해 예상 체력 손실 50을 기록했다. 폭발을 유물 피해보다 먼저 합산한다. |
+| P1 | 000726 · 312 | 적마다 한 타의 체력 손실이 9로 제한된 상태에서 조준 6의 기여분을 계산했다. Rust는 상한 적용 후의 차이를 사용해 두 발 모두에 조준을 배정했고, 적 토큰 18열에 12 대신 18을 기록했다. 피해 수정 직후에 조준 기여분을 구해 표시에 쓰는 피해에서 한 번만 차감한다. |
+| P1 | 000787 · 796, 797 | 손기술로 선택한 수비에 이번 턴 키워드가 붙었다. C#의 카드 토큰 18열은 1, Rust는 0이었다. 턴 한정 부여까지 처리하는 시뮬레이터의 카드 인스턴스 판정을 인코더에서도 사용한다. |
+| P1 | 000901 · 700 | 우주 먼지처럼 별 X 비용인 카드를 손패 최대 피해 계산에 포함해 여왕 토큰 18열이 56과 106으로 갈렸다. C#의 비용 필터를 적용했다. 같은 프레임에서 불쾌의 X값에 따른 힘 감소와 약화 적용도 누락돼 예상 체력 손실이 10과 16으로 갈렸다. 두 효과를 C# 순서로 적용한다. |
+| P1 | 000914 · 554 | 체력 5인 기계 기사가 턴 종료 확정 피해로 쓰러지는데도 Rust는 상태 카드 4장이 손에 들어온다고 예측했다. 다음 드로우 전 손패와 실제 드로우 수는 C# 2·5장, Rust 6·4장이었다. 턴 종료 예측에서 적의 생존과 행동을 확인한 결과로 헤더를 채운다. |
+| P1 | 001022 · 194 | 손패 네 장이 모두 공격 카드일 때 격돌의 금색 표시가 C# 1, Rust 0이었다. 손패 구성 조건을 카드 토큰 20열에 반영한다. |
+| P0 | 001169 · 752 | 신성한 사격으로 여왕의 부하를 처치한 직후 그렘린 뿔의 드로우가 책략 선택을 열었다. C#은 체력 0인 부하와 여왕의 기존 행동을 표시했다. Rust는 처치 처리를 먼저 끝내 부하를 지우고 여왕의 다음 행동을 표시했다. 처치 드로우가 열리는 시점에서 상태를 보존하고, 선택한 카드로 사용 중이던 카드를 재실행한다. |
+| P0 | 001170 · 626 | 비탄의 타격으로 실험체의 한 형태를 쓰러뜨린 순간에 같은 선택이 열렸다. Rust는 적 능력 제거와 부활 준비, 카드 사용 후 방어도 획득까지 먼저 진행해 방어도 8을 12로 표시했다. 드로우 선택 후에 처치와 카드 처리를 재개한다. |
+| P1 | 001171 · 817 | 그림자 걸음으로 얻은 2배의 피해가 손패의 피해 미리보기에 빠졌다. C#의 와 터치 피해는 24, Rust는 12였다. C#이 미리보기에서도 원본 카드를 전달하는 동작을 반영했다. |
+| P1 | 001283 · 742 | 무료로 생성된 일곱 개의 별이 손패에서 별 비용 0 대신 인쇄 비용 7을 표시했다. 비용 수정과 무료 사용 효과를 적용한 현재 값을 관측에 기록한다. |
+
+수정 전 신규 1,000시드가 714,485프레임을 완주했다. P0는 3개 시드의 310프레임, P1은 12개 시드의 20프레임이며 8프레임이 중복된다. P2만 발생한 프레임은 372개였다. 수정 후 영향 시드 14개가 같은 길이인 11,052프레임을 완주했고 P0·P1·행동 목록 및 순서 차이는 0이었다. 기존 P2만 18프레임 남았다. 커서를 1300으로 갱신했고 미등록 서명 146개를 추가했다.
+
+수정 전 실행 파일은 새 오라클 회귀 사례 14개에서 모두 실패했다. 수정 후 어댑터 라이브러리 8개와 두 바이너리의 테스트 각 17개가 통과했다. 별 비용 수정은 골든 시드 PL00115의 감마 세례에서도 기존 차이를 해소했다. C# 원본 테이프의 770개 프레임 해시를 새로 재생해 713번 프레임의 예외 하나를 제거했다. Tier-0 골든 10런·7,871프레임은 기존 허용 차이 11개로 통과했다. 정책 단위 테스트에는 빌더에 준비된 기존 실행 파일을 사용했다. 정책 테스트 크레이트의 새 빌드는 기존 `segment_content_hash` 참조 누락으로 막혔다. 코어의 그렘린 뿔·고깃덩어리·실험체 사망 관련 단위 테스트는 10/10개 통과했다. 전체 코어 테스트는 2,713개 통과, 78개 실패, 3개 무시였고, 실패한 테스트명 78개는 수정 전 보관 실행 파일과 동일했다.
+
+재현은 빌더 작업공간 루트에서 아래 명령으로 실행한다. 시드별 Rust 행동 테이프와 C# 기대값은 어댑터의 `tests/data/autopar_*.json`에 있다. 집계는 `experiments/parity/auto_scan/v800_000300/cycle_summary.json`과 같은 디렉터리의 `recheck/summary.json`에 기록했다.
+
+```bash
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1
+export RAYON_NUM_THREADS=1 DOTNET_GCHeapCount=1
+nice -n 10 ionice -c 2 -n 7 /tmp/lrank-env/bin/python experiments/parity/run_tier1.py \
+  --ckpt experiments/parity/vast_v800_1008/v800_ema.pt \
+  --seeds AUTOPAR000341,AUTOPAR000360,AUTOPAR000380,AUTOPAR000478,AUTOPAR000633,AUTOPAR000726,AUTOPAR000787,AUTOPAR000901,AUTOPAR000914,AUTOPAR001022,AUTOPAR001169,AUTOPAR001170,AUTOPAR001171,AUTOPAR001283 \
+  --out-dir "$(mktemp -d)"
+```
+
 ## Maintaining the ledger
 
 Give each new mismatch a stable ID and append it in the patch that addresses it. Record the engine revisions or binary digests, model digest and policy mode, ruleset, character, ascension, game seed, separate combat seed or saved RNG cursors, fixture path, and the first differing step. Include the previous action, expected and actual values, fix location and exact reproduction command. For an observation change, identify whether it changed the selected action. For a harness change, name the harness.

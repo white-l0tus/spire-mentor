@@ -661,6 +661,10 @@ fn hash_enemies_cards_items_pending_skipping<E: HashEncoding, H: Hasher>(
     // so far tell such states apart.
     if let Some(r) = state.enemy_side_replay.as_ref() {
         0xC2u8.hash(h);
+        if let Some(play) = r.play {
+            play.hash(h);
+            r.dying.hash(h);
+        }
         r.answers.hash(h);
     }
 }

@@ -1396,8 +1396,25 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
         // Parafright still summons (SicEmPower.AfterDamageGiven; loadout
         // Necrobinder 1148: Osty 10 in C#, 7 in Rust).
         kill_before_death(state, target);
-        kill_after_death_powers(state, target, dead_side);
-        kill_relic_after_death(state, target, dead_side);
+        // A hand-play kill that reshuffles during Gremlin Horn's draw can
+        // expose the dying target before its powers and move are retired.
+        if state.combat_log.card_death_capture.is_some()
+            && state.player.draw.is_empty()
+            && !state.player.discard.is_empty()
+        {
+            state.enemy_side_capture = state.combat_log.card_death_capture.take();
+            run_relic_death_listeners(state, target, dead_side);
+            if let Some(cap) = state.enemy_side_capture.as_mut() {
+                if cap.captured.is_some() && cap.dying.is_none() {
+                    cap.dying = Some(target);
+                }
+            }
+            state.combat_log.card_death_capture = state.enemy_side_capture.take();
+            kill_after_death_powers(state, target, dead_side);
+        } else {
+            kill_after_death_powers(state, target, dead_side);
+            kill_relic_after_death(state, target, dead_side);
+        }
         death_power_fired = kill_dying_enemy_after_death(state, target, dead_side, source);
     }
 
@@ -1556,17 +1573,16 @@ fn kill_dying_enemy_after_death(
 /// reshuffling into a Stratagem pick) does not halt the kill: it is parked
 /// until the surrounding flow is done (see [`crate::ParkedHookChoice`]).
 fn kill_relic_after_death(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
-    let ctx = hooks::AfterDeathCtx {
-        dead: target,
-        dead_side,
-    };
-    crate::run_nonblocking_hook(state, |state| {
-        let _ = crate::relic_effects::dispatch_after_death(state, &ctx);
-        crate::coop::seat_pass(state, &ctx, |state, ctx| {
-            let _ = crate::relic_effects::dispatch_after_death(state, ctx);
-        });
-        hooks::dispatch_after_death_cards(state, &ctx);
+    crate::run_nonblocking_hook(state, |state| run_relic_death_listeners(state, target, dead_side));
+}
+
+fn run_relic_death_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
+    let ctx = hooks::AfterDeathCtx { dead: target, dead_side };
+    let _ = crate::relic_effects::dispatch_after_death(state, &ctx);
+    crate::coop::seat_pass(state, &ctx, |state, ctx| {
+        let _ = crate::relic_effects::dispatch_after_death(state, ctx);
     });
+    hooks::dispatch_after_death_cards(state, &ctx);
 }
 
 /// Run `body` — the hits of ONE multi-target `CreatureCmd.Damage` — as C#

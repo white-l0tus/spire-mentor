@@ -4044,6 +4044,10 @@ impl Eq for AutoPlayLoopCont {}
 /// and that state is what the player sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnemySideCapture {
+    /// For a hand play interrupted by a kill draw, replay that play and
+    /// keep the dying creature visible at the suspended choice.
+    pub play: Option<(u8, Option<u8>)>,
+    pub dying: Option<CreatureUid>,
     /// The state as the enemy side began, with no capture or replay set.
     pub snapshot: Box<CombatState>,
     /// The player's answers so far, one per `ResolveChoice`, in order.
@@ -4060,6 +4064,9 @@ impl CombatState {
     /// root, reseeding a chance outcome) must reach the snapshot too: the
     /// answer to a captured select replays from it.
     pub fn for_each_enemy_side_snapshot(&mut self, mut f: impl FnMut(&mut CombatState)) {
+        if let Some(c) = self.combat_log.card_death_capture.as_mut() {
+            f(&mut c.snapshot);
+        }
         if let Some(c) = self.enemy_side_capture.as_mut() {
             f(&mut c.snapshot);
         }
@@ -4074,6 +4081,10 @@ impl CombatState {
 /// `answers` plus the new one. See [`EnemySideCapture`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnemySideReplay {
+    /// For a hand play interrupted by a kill draw, replay that play and
+    /// keep the dying creature visible at the suspended choice.
+    pub play: Option<(u8, Option<u8>)>,
+    pub dying: Option<CreatureUid>,
     pub snapshot: Box<CombatState>,
     pub answers: SmallVec<[SmallVec<[u8; 4]>; 2]>,
 }
@@ -4569,6 +4580,8 @@ pub struct TurnEvents {
     /// `CombatState` (cloned per search node) sits just under clippy's
     /// large-stack-array limit.
     pub parked_hook_choices: Option<Box<Vec<ParkedHookChoice>>>,
+    /// Hand-play snapshot, activated only inside a blocking AfterDeath draw.
+    pub card_death_capture: Option<Box<EnemySideCapture>>,
     /// C# `NightmarePower.SetSelectedCard` stores `card.CreateClone()` (with
     /// the affliction cleared) at select time (NightmarePower.cs:57-63, both
     /// builds); `BeforeHandDraw` clones that snapshot, not the live card. So a
@@ -4778,6 +4791,7 @@ impl Clone for TurnEvents {
             after_shuffle_relics_deferred,
             nonblocking_hook_depth,
             when_all_hook,
+            card_death_capture,
             parked_hook_choices,
             nightmare_snapshots,
             hand_count_at_side_turn_end,
@@ -4847,6 +4861,7 @@ impl Clone for TurnEvents {
             after_shuffle_relics_deferred: *after_shuffle_relics_deferred,
             nonblocking_hook_depth: *nonblocking_hook_depth,
             when_all_hook: *when_all_hook,
+            card_death_capture: card_death_capture.clone(),
             parked_hook_choices: parked_hook_choices.clone(),
             nightmare_snapshots: nightmare_snapshots.clone(),
             hand_count_at_side_turn_end: *hand_count_at_side_turn_end,
@@ -6475,7 +6490,8 @@ impl CombatState {
             .creatures
             .iter()
             .any(|c| c.id == uid.0 && c.current_hp <= 0);
-        dead && self.should_remove_from_combat_on_death(uid)
+        dead && !self.enemy_side_replay.as_ref().is_some_and(|r| r.dying == Some(uid))
+            && self.should_remove_from_combat_on_death(uid)
     }
 
     /// Bridge from a **stable** `enemy_uids` index (the NN-slot space) to

@@ -8617,6 +8617,8 @@ fn begin_enemy_side_capture_slow(state: &mut CombatState) {
     let snapshot = Box::new(state.clone());
     state.enemy_side_capture = Some(Box::new(crate::EnemySideCapture {
         snapshot,
+        play: None,
+        dying: None,
         answers: smallvec::SmallVec::new(),
         next: 0,
         captured: None,
@@ -8659,13 +8661,13 @@ fn finish_enemy_side_capture_slow(state: &mut CombatState, result: StepResult) -
     let crate::EnemySideCapture {
         snapshot,
         answers,
-        captured,
+        captured, play, dying,
         ..
     } = *capture;
     let Some(mut captured) = captured else {
         return result;
     };
-    captured.enemy_side_replay = Some(Box::new(crate::EnemySideReplay { snapshot, answers }));
+    captured.enemy_side_replay = Some(Box::new(crate::EnemySideReplay { snapshot, answers, play, dying }));
     *state = *captured;
     StepResult::PendingChoice
 }
@@ -8707,16 +8709,21 @@ pub(crate) fn replay_enemy_side(
     }
     let crate::EnemySideReplay {
         snapshot,
-        mut answers,
+        mut answers, play, ..
     } = replay;
     answers.push(selection);
     *state = (*snapshot).clone();
-    state.enemy_side_capture = Some(Box::new(crate::EnemySideCapture {
-        snapshot,
+    let capture = Box::new(crate::EnemySideCapture {
+        snapshot, play, dying: None,
         answers,
         next: 0,
         captured: None,
-    }));
+    });
+    if let Some((hand_index, target)) = play {
+        state.combat_log.card_death_capture = Some(capture);
+        return play_card_with_death_capture(state, hand_index, target);
+    }
+    state.enemy_side_capture = Some(capture);
     end_turn_dispatch_from(state, ENEMY_SIDE_FIRST)
 }
 
@@ -9416,7 +9423,29 @@ pub fn dispatch_relic_before_card_played_replay(
 /// [`play_card_at_ally`] names one (`Action::PlayCardAtAlly`). `target` is
 /// an enemy slot and means nothing to such a card.
 pub fn play_card(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
+    if state.game_version >= crate::GameVersion::V0_114_0
+        && state.player.fool.is_some()
+        && state.relics.owns(crate::RelicKind::GremlinHorn)
+        && state.after_shuffle_choice_listener_active()
+        && state.enemy_side_capture.is_none() && state.combat_log.card_death_capture.is_none()
+    {
+        let snapshot = Box::new(state.clone());
+        state.combat_log.card_death_capture = Some(Box::new(crate::EnemySideCapture {
+            snapshot, play: Some((hand_index, target)), dying: None,
+            answers: smallvec::SmallVec::new(), next: 0, captured: None,
+        }));
+        return play_card_with_death_capture(state, hand_index, target);
+    }
     let result = play_card_unsurfaced(state, hand_index, target);
+    surface_after_play(state, result)
+}
+
+/// The pre-play snapshot stays dormant until the kill listener opens a
+/// reshuffle grid. An answer replays the play with that pick at the draw.
+fn play_card_with_death_capture(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
+    let result = play_card_unsurfaced(state, hand_index, target);
+    state.enemy_side_capture = state.combat_log.card_death_capture.take();
+    let result = finish_enemy_side_capture_slow(state, result);
     surface_after_play(state, result)
 }
 

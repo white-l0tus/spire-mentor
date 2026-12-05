@@ -9463,6 +9463,18 @@ fn meat_on_the_bone_reads_hp_before_burning_blood_heals() {
     assert_eq!(hp, Some(51));
 }
 
+#[test]
+fn meat_on_the_bone_uses_post_cheese_threshold() {
+    ensure_installed();
+    for (hp, expected) in [(39, 51), (40, 40)] {
+        let mut state = fresh_state_with_player(80, hp);
+        give_player_relic(&mut state, RelicKind::ChosenCheese);
+        give_player_relic(&mut state, RelicKind::MeatOnTheBone);
+        let _ = dispatch_after_combat_victory(&mut state);
+        assert_eq!(state.player.current_hp, expected);
+    }
+}
+
 /// C# `CombatManager.EndCombatInternal` runs `Hook.AfterCombatEnd` before
 /// `Hook.AfterCombatVictory`, so on a Toy Box's 3rd combat its melt
 /// (`ToyBox.AfterCombatEnd`) takes a wax Meat on the Bone out before the
