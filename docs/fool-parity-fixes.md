@@ -636,6 +636,48 @@ Engine gates after the engine commits of this loop: nextest 10762 passed (21 ski
 - **Scope from here on (2026-11-27).** State divergences (game state, RNG, action lists) are fixed; observation diffs that do not affect training are recorded here and left. Recorded, not fixed: end-turn loss estimates (LS12889 step 255, LS12986 step 288, LS13175 step 568, LX01007 step 300 and similar `cand_feat` 10/11 / creature 16–19 approximations); Meat on the Bone when HP and Max HP change in one step (LS12919 step 569); the known draw-top position during Beat Down's auto-played picks (LX01319 step 614); Trial's unseeded `EntrantNumber`.
 - Not reproducible: Trial's `EntrantNumber` (event option 8) is rolled from `Rng.Chaotic` (unseeded, 101–999; `Trial.cs:213-215`), so the adapter keeps the canonical −1.
 
+## 2026-12-05 자동 스캔 v3000_000000
+
+풀 승천 10, v0.114.0, 형식 27, 체크포인트 3000의 greedy 정책을 사용했다. 수정 전 리비전은 시뮬레이터 `9b336e06`, 어댑터 `3944c6e`다. 체크포인트 SHA-256은 `e93963e3148baa96d52fea9b656d3a4760fb032f93c1ce51e9f9ca0dd9ec4fb8`이다. 아래 시드 번호에는 모두 `AUTOPAR` 접두사가 붙는다. 행동 번호와 스텝은 0부터 센다.
+
+| 기록 | 시드·스텝 | 수정 전 C# / Rust | 수정 |
+|---|---|---|---|
+| AP3000-01 | 000025 · 737–746 | 여왕 HP가 737에서 140 / 136, 738에서 132 / 136 | 잃어버린 류트의 자동 사용 중 선택이 열리면 뒤에 있는 구렁이의 형상 훅도 대기시킨다. 응답 후 안쪽 카드와 바깥 카드의 피해 4를 각각 적용한다. |
+| AP3000-02 | 000024 · 740 | 오한 후보 8–11열이 (5, 2, 13, 40) / (0, 0, 20, 33), 행동 5 / 9 | 적 둘에 대한 냉기 구체 두 개의 충전과 기존 구체 밀어내기를 미리 계산한다. |
+| AP3000-03 | 000051 · 451 | 와 망치에 예리 0 / 3, 행동 0 / 5 | 울퉁불퉁한 망치 선택이 끝날 때까지 덱과 선택 목록 양쪽에 선택 직전 카드를 표시한다. |
+| AP3000-04 | 000055 · 494 | 쥐어뜯기에 숙련 0 / 3, 행동 7 / 0 | 목패의 다중 선택에도 같은 시점 규칙을 적용한다. |
+| AP3000-05 | 000078 · 418 | 휴식 미리보기의 전투 전 회복 2 / 0, 행동 1 / 0 | C# 관측기가 소지 유물 전체에서 읽는 피가 담긴 병의 회복량을 녹은 밀랍 사본에서도 읽는다. |
+| AP3000-06 | 000087 · 891 | 행복한 꽃 8열이 1 / 0, 행동 22 / 17 | 세 번째 턴 시작에 에너지 지급을 예약한 뒤 책략 선택 중에도 예약 상태를 표시하고 실제 지급 시 해제한다. |
+
+수정 전 C# 행동 테이프로 재생한 4,572프레임에서 위 분기는 모두 C# 공개 관측 해시와 일치했다. 기존에 일치하던 프레임에서 새 해시 차이는 없었다. 같은 체크포인트로 `experiments/parity/run_tier1.py`를 다시 실행한 결과 여섯 시드 모두 종료까지 P0·P1이 0건이었다. 기존 P2 관측 차이 18프레임은 남았다. 수정 전후 시드별 결과는 `experiments/parity/auto_scan/v3000_000000/recheck_0905/{before,after}/runs.jsonl`에 있다.
+
+## 2026-12-05 Vast v800 패리티 재검증
+
+풀 승천 10, 형식 27, C# greedy 행동을 두 엔진에 적용했다. 시드 번호의 접두사는 모두 `VASTPAR`다. 체크포인트 `run9_v3/keep/v800_ema.pt`의 SHA-256은 `d4b19c8af883d15d3b883fc67d4d5c8c47112123008c059ce63c1efefc8b3492`다.
+
+| 기록 | 시드·스텝 | C# 기준과 수정 |
+|---|---|---|
+| V800-01 | 000039 · 778–779 | 메아리의 형상으로 초 키를 두 번째 사용할 때 스트레칭 44가 다시 적용된다. 두 사용의 방어도 합은 110이고 남은 스트레칭은 44다. Rust는 66과 88이었다. 재사용 시작 시 스트레칭을 다시 기록하고 후보 미리보기에도 메아리의 형상 횟수를 포함했다. |
+| V800-02 | 000105 · 552 | 미니어처 텐트로 휴식 후 다음 행동을 고를 때 C# 화면 번호는 7이다. Rust는 나가기 행동이 상점과 공용이라 8을 기록했다. 휴식처 단계에서 나가기 후보를 인코딩할 때 화면 번호 7을 유지한다. |
+| V800-03 | 000510 · 524, 000519 · 548 | 수정구에서 용암 램프가 카드 보상을 강화했다. C#은 전투 방에서만 강화한다. 미니게임 보상을 생성하는 동안 이벤트 방 문맥을 복원했다. |
+| V800-04 | 000944 · 596–616 | 영웅적인 확보가 실험체에 21 피해를 준 뒤 사슬낫의 6 피해가 처치했다. C#에서 처치의 출처는 카드가 아니므로 화살 회수로 에너지를 얻지 않는다. Rust가 추가 지급한 4 에너지가 616번째 행동 목록까지 전파됐다. 사망 훅에 피해 출처를 전달했다. 후보 12열은 C# 관측기의 유물 피해를 포함한 처치 예측에 맞춰 4로 계산한다. |
+| V800-05 | 000069 · 271 | 파엘의 살점의 추가 에너지는 최대 에너지에 포함된다. 책략 선택이 열렸을 때 C#은 4, Rust는 3이었다. v0.114.0에서는 에너지 초기화에 반영하고 이후 턴 시작 훅에서 중복 지급하지 않는다. |
+| V800-06 | 000071 · 525, 000389 · 659, 000307 · 633 | 넘어간다의 처치 후 광역 피해, 빗발치는 사격의 확산과 폭발성 화살의 합산 피해, 폭발 피해와 턴 종료 확정 피해가 함께 처치하는 경우를 후보 10–11열에 반영했다. |
+| V800-07 | 000148 · 388, 489, 000656 · 807, 000991 · 452 | 반복 사격의 타격 횟수가 0이면 폭발성 화살도 발동하지 않는다. 후보 6열은 11에서 C# 값 0으로 바뀌었다. 타격 횟수가 양수이고 직접 피해가 0일 때는 폭발 피해를 포함하며, 처치 판정에 단단한 껍질의 남은 HP 손실 한도를 적용한다(000148 · 170, 000613 · 148–150). |
+| AP3000-03 재검증 | 000027 · 628, 000099 · 627 | 다중 마법부여 선택 중 와 망치의 차이는 09:05 수정이 있는 트리에서 재현되지 않았다. 두 시드 모두 수정 전 재검증부터 정책 분기가 0건이었다. |
+
+09:05 트리와 최종 빌드에서 동일한 36개 시드를 비교했다. 27,025 → 27,446프레임, 상태 차이 18 → 0, 행동 목록 분기 3 → 0, 지정한 네 서명의 정책 분기 22 → 0, 전체 정책 분기 37 → 5였다. 최종 빌드는 36개 모두 종료했고, 공통 구간에서 새로 달라진 프레임과 새 정책 분기 스텝은 각각 0개였다. 시드별 결과는 워크스페이스의 `experiments/parity/vast_v800_1008/recheck_v800.tsv`에 있다.
+
+릴리스 실행 파일 SHA-256은 `ea518034f3d718aec647850571c8b7750c63ccc9a9559a38316458278881ca92`, C# DLL은 `d23c6ffd1548188bf67cfa8c25b5eb77b2ace1be079fc0b595d76ef8bfb23eda`다. 새 단위 테스트 `vast_v800_oracle_witnesses`는 C#이 선택한 행동을 열 시드에서 재생하고, 해당 스텝의 화면 번호·토큰·후보 값을 직접 검사한다. Tier-0의 `PL00029` 스텝 435는 기존 예외의 Rust 해시가 C# 해시와 일치하게 되어 그 예외 한 건을 제거했다.
+
+아래 명령은 워크스페이스 루트에서 동일한 시드 집합을 재검증한다. 모델과 실행 환경은 Tier-1 감사 때와 동일해야 한다.
+
+```bash
+scan=experiments/parity/vast_v800_1008
+seeds=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(",".join(dict.fromkeys(s["p0_seeds"] + s["p1_seeds"])))' "$scan/summary_all.json")
+/tmp/lrank-env/bin/python experiments/parity/run_tier1.py --ckpt "$scan/v800_ema.pt" --seeds "$seeds" --out-dir "$(mktemp -d)"
+```
+
 ## Reproduce
 
 **Historical C# boss replay (B01–B14).** Set P to `parity-1000`, `parity-1000-holdout` or `parity-1000-holdout-2` according to the seed lookup. Use the parity-instrumented C# headless DLL and the same game installation used to generate the combat specs. The host patch scripts are alongside `active.py`. On the configured benchmark pod the .NET executable lives at `/workspace/alphadefect/dotnet/dotnet`. The driver compares each normalized frame digest, applies its recorded action and reports the first divergence or terminal. The original pre-fix values remain in the panel files.

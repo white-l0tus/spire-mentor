@@ -554,6 +554,10 @@ fn remove_impaled_if_no_arrows(state: &mut CombatState, target: CreatureUid) {
 /// otherwise `Hook.AfterArrowDislodged` runs and the arrow is retrieved.
 /// Does NOT remove an emptied `ImpaledPower` (callers do, as in C#).
 pub fn dislodge_first(state: &mut CombatState, target: CreatureUid) {
+    dislodge_first_from(state, target, crate::card_effects::resolving_card_uid(state));
+}
+
+fn dislodge_first_from(state: &mut CombatState, target: CreatureUid, source: Option<CardUid>) {
     let slot = {
         let f = fool_mut(state);
         let Some(i) = f.impaled.iter().position(|(c, _)| *c == target) else {
@@ -569,7 +573,7 @@ pub fn dislodge_first(state: &mut CombatState, target: CreatureUid) {
         fool_mut(state).arrows[slot].status = ArrowStatus::Destroyed;
         return;
     }
-    after_arrow_dislodged(state);
+    after_arrow_dislodged(state, source);
     let a = &mut fool_mut(state).arrows[slot];
     a.status = ArrowStatus::Retrieved;
     a.destroy_after_impaled = false;
@@ -587,8 +591,12 @@ pub fn dislodge_arrow(state: &mut CombatState, target: CreatureUid) {
 
 /// `ImpaledPower.DislodgeAllArrows` + `PowerCmd.Remove`.
 pub fn dislodge_all(state: &mut CombatState, target: CreatureUid) {
+    dislodge_all_from(state, target, crate::card_effects::resolving_card_uid(state));
+}
+
+fn dislodge_all_from(state: &mut CombatState, target: CreatureUid, source: Option<CardUid>) {
     while arrows_in(state, target) > 0 {
-        dislodge_first(state, target);
+        dislodge_first_from(state, target, source);
     }
     if let Some(uid) = impaled_power_uid(state, target) {
         state.drop_power(uid.0);
@@ -635,12 +643,12 @@ pub fn on_damage_received(
 
 /// `ImpaledPower.AfterDeath`: the impaled creature died while the player
 /// lives → every arrow comes back and the power goes.
-pub fn on_creature_death(state: &mut CombatState, dead: CreatureUid) {
+pub fn on_creature_death(state: &mut CombatState, dead: CreatureUid, source: Option<CardUid>) {
     if fool(state).is_none() || state.player.current_hp <= 0 {
         return;
     }
     if arrows_in(state, dead) > 0 || impaled_power_uid(state, dead).is_some() {
-        dislodge_all(state, dead);
+        dislodge_all_from(state, dead, source);
     }
 }
 
@@ -735,7 +743,7 @@ pub const EPIC_RETRIEVAL_ENERGY: i32 = 3;
 
 /// `Hook.AfterArrowDislodged` for a player arrow: Yah (once per turn,
 /// energy), Twine (block), EpicRetrieval (energy when it is the source).
-fn after_arrow_dislodged(state: &mut CombatState) {
+fn after_arrow_dislodged(state: &mut CombatState, source: Option<CardUid>) {
     // YahPower: `triggeredThisTurn` lives in the instance's counter as the
     // player turn it fired. `BeforeSideTurnStart` resets it on every player
     // turn, an extra one included, which bumps `TurnNumber` but not the round
@@ -756,7 +764,7 @@ fn after_arrow_dislodged(state: &mut CombatState) {
     if crate::relic_effects::helpers::player_owns_relic(state, crate::RelicKind::Twine) {
         crate::card_effects::gain_block_player_unpowered(state, 4);
     }
-    if let Some(uid) = crate::card_effects::resolving_card_uid(state) {
+    if let Some(uid) = source {
         if let Some(c) = state.cards.get(uid.0.get() as usize - 1) {
             if c.card_id == CardId::EpicRetrieval {
                 // `EpicRetrieval.cs`: `EnergyVar(3)`, `OnUpgrade` +1.
@@ -1225,7 +1233,7 @@ pub struct DeferredWalk {
 #[must_use]
 pub fn walk_defers(kind: PowerKind) -> bool {
     AFTER_CARD_PLAYED_KINDS.contains(&kind)
-        || matches!(kind, PowerKind::Calamity | PowerKind::Stretch)
+        || matches!(kind, PowerKind::Calamity | PowerKind::Stretch | PowerKind::SerpentForm)
 }
 
 /// Whether `kind`'s `AfterCardPlayed` just surfaced an auto-played card's
@@ -1287,6 +1295,7 @@ fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
         match kind {
             PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, is_attack),
             PowerKind::Stretch => release_stretch(state, card),
+            PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
             _ => after_card_played_power_for(state, kind, amount, tags, seq),
         }
         if walk_suspended(state, kind, before) {

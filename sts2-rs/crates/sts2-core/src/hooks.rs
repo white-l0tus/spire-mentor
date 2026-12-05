@@ -5952,6 +5952,7 @@ fn relic_modify_max_energy(state: &CombatState, relic: &crate::Relic) -> i32 {
         | crate::RelicKind::PrismaticGem
         // C# `VelvetChoker.ModifyMaxEnergy` → `amount + EnergyVar(1)` (GH #742).
         | crate::RelicKind::VelvetChoker => 1,
+        crate::RelicKind::PaelsFlesh if state.game_version >= crate::GameVersion::V0_114_0 => i32::from(state.turn_number() >= 3),
         crate::RelicKind::Bread => i32::from(state.turn_number() > 1),
         // `PumpkinCandle.ModifyMaxEnergy → energy + 1` while its
         // `KindleCount > 0` (v0.107.1 C#
@@ -17225,44 +17226,8 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // enemy, then disarm. Routed through [`crate::damage::apply_damage`]
             // with `UNPOWERED` (bead `sts2-rs-zlx.4`) so the pipeline walks
             // listeners but Strength/Vulnerable NO-op on the powered arms.
-            PowerKind::SerpentForm => {
-                let snapshot = match state.powers.get_mut_by_id(uid.0) {
-                    Some(power) if power.counter >= 1 => {
-                        let s = power.counter;
-                        power.counter = 0;
-                        s
-                    }
-                    _ => continue,
-                };
-                if snapshot > 0 {
-                    let alive: SmallVec<[crate::CreatureUid; 4]> = state
-                        .enemy_uids
-                        .iter()
-                        .copied()
-                        .filter(|uid| {
-                            state
-                                .creatures
-                                .iter()
-                                .any(|c| c.id == uid.0 && c.current_hp > 0)
-                        })
-                        .collect();
-                    if !alive.is_empty() {
-                        let idx = state
-                            .run_rng
-                            .combat_targets
-                            .next_int_exclusive(0, alive.len() as i32)
-                            as usize;
-                        let target = alive[idx];
-                        crate::damage::apply_damage(
-                            state,
-                            CreatureRef::Player,
-                            target,
-                            snapshot,
-                            ValueProps::UNPOWERED,
-                            None,
-                        );
-                    }
-                }
+            PowerKind::SerpentForm if !fool_walk_deferred => {
+                serpent_after_card_played(state, uid.0);
             }
             // Haunt: when the owner plays a Soul, deal `Amount`
             // UNBLOCKABLE | UNPOWERED damage to a single random hittable enemy
@@ -17442,6 +17407,46 @@ pub(crate) fn calamity_after_card_played(
 fn dispatch_after_card_played_impl(state: &mut CombatState, ctx: &CardCtx, run_ordered_walk: bool) {
     dispatch_after_card_played_player_powers(state, ctx, run_ordered_walk);
     dispatch_after_card_played_other_creatures(state, ctx);
+}
+
+pub(crate) fn serpent_after_card_played(state: &mut CombatState, uid: std::num::NonZeroU32) {
+    let snapshot = match state.powers.get_mut_by_id(uid) {
+        Some(power) if power.counter >= 1 => {
+            let s = power.counter;
+            power.counter = 0;
+            s
+        }
+        _ => return,
+    };
+    if snapshot > 0 {
+        let alive: SmallVec<[crate::CreatureUid; 4]> = state
+            .enemy_uids
+            .iter()
+            .copied()
+            .filter(|uid| {
+                state
+                    .creatures
+                    .iter()
+                    .any(|c| c.id == uid.0 && c.current_hp > 0)
+            })
+            .collect();
+        if !alive.is_empty() {
+            let idx = state
+                .run_rng
+                .combat_targets
+                .next_int_exclusive(0, alive.len() as i32)
+                as usize;
+            let target = alive[idx];
+            crate::damage::apply_damage(
+                state,
+                CreatureRef::Player,
+                target,
+                snapshot,
+                ValueProps::UNPOWERED,
+                None,
+            );
+        }
+    }
 }
 
 /// The seated player's power lanes of `Hook.AfterCardPlayed`, minus the

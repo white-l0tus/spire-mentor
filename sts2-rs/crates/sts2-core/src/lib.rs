@@ -4358,7 +4358,7 @@ pub struct TurnEvents {
     /// death-power tails) once every target has been hit, as C# collects
     /// `killedCreatures` and calls `Kill` after the loop (CreatureCmd.cs:
     /// 351-409). `None` at rest. See `damage::with_deferred_enemy_deaths`.
-    pub deferred_enemy_deaths: Option<smallvec::SmallVec<[crate::CreatureUid; 4]>>,
+    pub deferred_enemy_deaths: Option<smallvec::SmallVec<[(crate::CreatureUid, Option<crate::CardUid>); 4]>>,
     /// Enemies a NESTED multi-target `CreatureCmd.Damage` killed and removed
     /// from the combat while an outer one is still resolving (bit `id - 1` of
     /// the arena id). C# `RemoveCreature` clears their `CombatState`, so
@@ -4379,6 +4379,8 @@ pub struct TurnEvents {
     /// `damage::with_deferred_enemy_deaths`; taken by the play's tail
     /// (`combat_loop::finish_faulted_card_play`). `false` at rest.
     pub card_play_faulted: bool,
+    /// Between BeforeSideTurnStart and AfterPlayerTurnStartEarly (flower energy grant).
+    pub flower_grant_pending: bool,
     /// The combat ended while an action was paused on a player choice: C#
     /// `ActionExecutor` runs `CombatManager.CheckWinCondition` whenever the
     /// running action pauses for one (`GameActionPlayerChoiceContext.
@@ -4759,6 +4761,7 @@ impl Clone for TurnEvents {
             deferred_enemy_deaths,
             removed_in_damage_scope,
             card_play_faulted,
+            flower_grant_pending,
             ended_at_choice_pause,
             deferred_hit_tails,
             bound_cards_afflicted_by_chains_this_turn,
@@ -4827,6 +4830,7 @@ impl Clone for TurnEvents {
             deferred_enemy_deaths: deferred_enemy_deaths.as_ref().map(crate::clone_copy_sv),
             removed_in_damage_scope: *removed_in_damage_scope,
             card_play_faulted: *card_play_faulted,
+            flower_grant_pending: *flower_grant_pending,
             ended_at_choice_pause: *ended_at_choice_pause,
             deferred_hit_tails: deferred_hit_tails.clone(),
             bound_cards_afflicted_by_chains_this_turn: *bound_cards_afflicted_by_chains_this_turn,

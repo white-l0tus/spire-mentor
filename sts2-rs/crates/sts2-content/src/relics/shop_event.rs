@@ -1654,7 +1654,7 @@ fn listener_very_hot_cocoa(state: &mut CombatState, side: Side) -> EffectResult 
 /// `round_no` gate alone is sufficient — fires every player turn
 /// from round 3 to combat end). Bead `sts2-rs-p6dj`.
 fn listener_paels_flesh(state: &mut CombatState, side: Side) -> EffectResult {
-    if side != Side::Player {
+    if state.game_version >= sts2_core::GameVersion::V0_114_0 || side != Side::Player {
         return EffectResult::NotImplemented;
     }
     if !state.relics.owns(RelicKind::PaelsFlesh) {
@@ -5486,7 +5486,7 @@ pub const PAELS_FLESH_ROUND_MIN: u16 = 3;
 /// `PlayerCombatState.MaxEnergy`, which counts it (GH #1701).
 #[must_use]
 pub fn paels_flesh_max_energy_bonus(state: &CombatState) -> i32 {
-    if state.relics.owns(RelicKind::PaelsFlesh) && state.turn_number() >= PAELS_FLESH_ROUND_MIN {
+    if state.game_version < sts2_core::GameVersion::V0_114_0 && state.relics.owns(RelicKind::PaelsFlesh) && state.turn_number() >= PAELS_FLESH_ROUND_MIN {
         PAELS_FLESH_ENERGY
     } else {
         0
@@ -11136,6 +11136,15 @@ mod tests {
                 is_melted: false,
             });
         }
+    }
+
+    #[test]
+    fn paels_flesh_v114_refreshes_energy_before_draw_choices() {
+        let mut state = CombatState::default();
+        state.game_version = sts2_core::GameVersion::V0_114_0;
+        paels_flesh_setup(&mut state, 3, true);
+        assert_eq!(sts2_core::combat_loop::effective_max_energy(&state), 4);
+        assert_eq!(listener_paels_flesh(&mut state, Side::Player), EffectResult::NotImplemented);
     }
 
     /// **PaelsFlesh #1** — round 3 player turn-start grants +1 energy.

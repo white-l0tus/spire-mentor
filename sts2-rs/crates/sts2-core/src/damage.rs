@@ -700,7 +700,7 @@ pub fn apply_damage_with_final(
     final_damage: i32,
     props: ValueProps,
 ) -> DamageOutcome {
-    apply_damage_with_final_impl(state, dealer, target, final_damage, props, false)
+    apply_damage_with_final_impl(state, dealer, target, final_damage, props, false, crate::card_effects::resolving_card_uid(state))
 }
 
 /// Direct-kill variant mirroring C# `CreatureCmd.Kill` → `Creature.LoseHpInternal`
@@ -719,7 +719,7 @@ pub fn apply_damage_direct_kill(
     final_damage: i32,
     props: ValueProps,
 ) -> DamageOutcome {
-    apply_damage_with_final_impl(state, dealer, target, final_damage, props, true)
+    apply_damage_with_final_impl(state, dealer, target, final_damage, props, true, None)
 }
 
 /// Human-readable dealer label for [`crate::damage_trace`]. Enemies resolve
@@ -748,6 +748,7 @@ fn apply_damage_with_final_impl(
     final_damage: i32,
     props: ValueProps,
     bypass_hp_loss_cap: bool,
+    source: Option<crate::CardUid>,
 ) -> DamageOutcome {
     let target_ref = CreatureRef::Enemy(target);
     let ctx = DamageCtx {
@@ -994,7 +995,7 @@ fn apply_damage_with_final_impl(
         && state.combat_log.deferred_enemy_deaths.is_some();
     if defer_death {
         if let Some(q) = state.combat_log.deferred_enemy_deaths.as_mut() {
-            q.push(target);
+            q.push((target, source));
         }
     }
     // Bead `sts2-rs-q6bix` (ConstrictPower.AfterDeath): when the creature
@@ -1140,6 +1141,7 @@ fn apply_damage_with_final_impl(
     // blocked).
     let was_fully_blocked = target_fully_blocked_arm && modified_hp_loss == 0;
     let tail = HitTail {
+        source,
         dealer,
         target,
         props,
@@ -1204,6 +1206,7 @@ fn apply_damage_with_final_impl(
 /// before any of these (see [`with_deferred_enemy_deaths`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HitTail {
+    source: Option<crate::CardUid>,
     dealer: CreatureRef,
     target: CreatureUid,
     props: ValueProps,
@@ -1234,6 +1237,7 @@ fn finish_hit_tail(state: &mut CombatState, tail: &HitTail) {
 
 fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     let HitTail {
+        source,
         dealer,
         target,
         props,
@@ -1394,7 +1398,7 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
         kill_before_death(state, target);
         kill_after_death_powers(state, target, dead_side);
         kill_relic_after_death(state, target, dead_side);
-        death_power_fired = kill_dying_enemy_after_death(state, target, dead_side);
+        death_power_fired = kill_dying_enemy_after_death(state, target, dead_side, source);
     }
 
     // The kill's tail, after this hit's AfterDamageGiven hooks and the relic
@@ -1480,6 +1484,7 @@ fn kill_dying_enemy_after_death(
     state: &mut CombatState,
     target: CreatureUid,
     dead_side: crate::Side,
+    source: Option<crate::CardUid>,
 ) -> Option<crate::PowerKind> {
     let mut fired: Option<crate::PowerKind> = None;
     let ctx = hooks::AfterDeathCtx {
@@ -1501,7 +1506,7 @@ fn kill_dying_enemy_after_death(
         if owner == target && dead_side == crate::Side::Enemy {
             // v0.113.0 `ImpaledPower.AfterDeath`: the arrows come back.
             if state.player.fool.is_some() {
-                crate::fool::on_creature_death(state, target);
+                crate::fool::on_creature_death(state, target, source);
             }
             fired = crate::enemy_death_effects::fire_for_owner(state, target);
             own_power_fired = true;
@@ -1618,7 +1623,7 @@ pub fn with_deferred_enemy_deaths<R>(
         end_damage_scope(state, nested);
         return out;
     }
-    for target in killed {
+    for (target, source) in killed {
         // `RemoveCreature` takes the corpse out of the combat unless a
         // retaining power keeps it; the outer call's later tails see it gone.
         if nested && state.should_remove_from_combat_on_death(target) {
@@ -1630,7 +1635,7 @@ pub fn with_deferred_enemy_deaths<R>(
         kill_before_death(state, target);
         kill_after_death_powers(state, target, crate::Side::Enemy);
         kill_relic_after_death(state, target, crate::Side::Enemy);
-        let fired = kill_dying_enemy_after_death(state, target, crate::Side::Enemy);
+        let fired = kill_dying_enemy_after_death(state, target, crate::Side::Enemy, source);
         if let Some(kind) = fired {
             crate::enemy_death_effects::finish_kill(state, target, kind);
         }
@@ -1670,7 +1675,7 @@ fn removed_mid_call(state: &CombatState, target: CreatureUid) -> bool {
         .combat_log
         .deferred_enemy_deaths
         .as_ref()
-        .is_some_and(|own| own.contains(&target))
+        .is_some_and(|own| own.iter().any(|&(uid, _)| uid == target))
         && state.should_remove_from_combat_on_death(target)
 }
 
@@ -1690,7 +1695,8 @@ pub fn apply_damage_full(
 ) -> DamageOutcome {
     let final_damage =
         compute_modified_damage_flashing(state, dealer, target, raw_damage, props, card);
-    apply_damage_with_final(state, dealer, target, final_damage, props)
+    let source = originating_card_uid(state, card);
+    apply_damage_with_final_impl(state, dealer, target, final_damage, props, false, source)
 }
 
 /// Fractional-base twin of [`compute_modified_damage`]: the relic additive
@@ -1747,7 +1753,8 @@ pub fn apply_damage_full_frac(
 ) -> DamageOutcome {
     let final_damage =
         compute_modified_damage_frac(state, dealer, target, base_num, base_den, props, card);
-    apply_damage_with_final(state, dealer, target, final_damage, props)
+    let source = originating_card_uid(state, card);
+    apply_damage_with_final_impl(state, dealer, target, final_damage, props, false, source)
 }
 
 /// Decrement one active [`crate::PowerKind::Buffer`] stack owned by `target`

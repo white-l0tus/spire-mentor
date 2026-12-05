@@ -1889,3 +1889,34 @@ fn afterimage_counts_a_lost_lute_auto_play_and_its_outer_card() {
         "one Afterimage for Begone, one for Ki Hop"
     );
 }
+
+#[test]
+fn lost_lute_select_defers_both_serpent_form_hits() {
+    let mut s = fresh(V113, CharacterId::Fool);
+    let p = s.player.creature_uid.unwrap();
+    for (kind, amount) in [(PowerKind::LostLute, 1), (PowerKind::SerpentForm, 4)] {
+        sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, amount);
+    }
+    push_draw(&mut s, CardId::Begone);
+    for id in [CardId::StrikeFool, CardId::DefendFool, CardId::Jest] {
+        push_hand(&mut s, id, false);
+    }
+    let hp = enemy_hp(&s);
+    play(&mut s, CardId::ChoFirm, false, None);
+    assert!(s.pending_choice.is_some());
+    assert_eq!(enemy_hp(&s), hp);
+    let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[0]);
+    assert_eq!(enemy_hp(&s), hp - 8);
+}
+
+#[test]
+fn echoed_cho_ki_relatches_stretch_on_second_play() {
+    let mut state = fresh(GameVersion::V0_114_0, CharacterId::Fool);
+    let owner = state.player.creature_uid.unwrap();
+    for (kind, count) in [(PowerKind::Stretch, 44), (PowerKind::Dexterity, 3), (PowerKind::EchoForm, 1)] {
+        sts2_core::card_effects::apply_power_to_creature(&mut state, owner, kind, count);
+    }
+    play(&mut state, CardId::ChoKi, false, None);
+    assert_eq!(state.player.block, 110);
+    assert_eq!(player_power(&state, PowerKind::Stretch), 44);
+}

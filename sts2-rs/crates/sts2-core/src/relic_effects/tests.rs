@@ -10685,3 +10685,19 @@ fn bath_robes_full_heal_at_first_boss_only() {
     let _ = dispatch_before_combat_start(&mut state);
     assert_eq!(state.player.current_hp, 40, "used up");
 }
+
+#[test]
+fn happy_flower_grant_is_pending_during_the_hand_draw() {
+    use super::happy_flower::*;
+    let mut state = fresh_state_with_player(80, 80);
+    state.game_version = crate::GameVersion::V0_114_0;
+    give_player_relic(&mut state, RelicKind::HappyFlower);
+    state.relics.last_mut().unwrap().counter = 2;
+    let before = state.player.energy;
+    happy_flowers_before_side_turn_start_v0114(&mut state);
+    assert!(state.combat_log.flower_grant_pending);
+    assert_eq!(state.player.energy, before);
+    happy_flowers_turn_start_early_v0114(&mut state);
+    assert!(!state.combat_log.flower_grant_pending);
+    assert_eq!(state.player.energy, before + 1);
+}

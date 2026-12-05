@@ -56,6 +56,7 @@ pub fn happy_flowers_turn_start_early_v0114(state: &mut CombatState) {
     if state.game_version < crate::GameVersion::V0_114_0 {
         return;
     }
+    state.combat_log.flower_grant_pending = false;
     let mut energy = 0;
     for relic in &state.relics {
         if relic.is_melted {
@@ -90,6 +91,7 @@ pub fn happy_flowers_before_side_turn_start_v0114(state: &mut CombatState) {
     if state.game_version < crate::GameVersion::V0_114_0 {
         return;
     }
+    state.combat_log.flower_grant_pending = true;
     for relic in &mut state.relics {
         if !relic.is_melted && flower_turns(relic.kind).is_some() {
             relic.counter = relic.counter.saturating_add(1);

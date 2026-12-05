@@ -11260,6 +11260,7 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
             if before_hooks_live && card.card_type == crate::cards::CardType::Attack {
                 state.discount_stomp_on_attack_played_among(before_played_listeners);
             }
+            crate::fool::latch_stretch_at_play_start(state, card_uid);
             // Re-run the card effect.
             let _ = crate::card_effects::dispatch_for_card(
                 state,
