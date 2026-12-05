@@ -8603,7 +8603,7 @@ fn run_end_turn_step(state: &mut CombatState, phase: usize) -> StepResult {
 /// Can a player select open during the enemy side? Only an enemy-turn draw
 /// opens one: Hellraiser auto-playing a drawn Strike with a select, or a
 /// reshuffle's Stratagem grid.
-fn enemy_side_select_possible(state: &CombatState) -> bool {
+pub(crate) fn enemy_side_select_possible(state: &CombatState) -> bool {
     state.player_power_amount(crate::powers::PowerKind::Hellraiser) > 0
         || state.after_shuffle_choice_listener_active()
 }
@@ -8638,6 +8638,15 @@ fn begin_enemy_side_capture_slow(state: &mut CombatState) {
 #[inline]
 fn finish_enemy_side_capture(state: &mut CombatState, result: StepResult) -> StepResult {
     if state.enemy_side_capture.is_none() {
+        // I-A3 (plan §5.1): count in release what the assert below guards.
+        if matches!(result, StepResult::Advanced)
+            && state
+                .pending_choice
+                .as_ref()
+                .is_some_and(|pc| pc.kind != crate::ChoiceKind::MonsterCurseSelect)
+        {
+            crate::parity_counters::bump(crate::parity_counters::Counter::UncapturedEnemySideSelect);
+        }
         debug_assert!(
             !matches!(result, StepResult::Advanced)
                 || state
@@ -9449,7 +9458,7 @@ pub fn play_card(state: &mut CombatState, hand_index: u8, target: Option<u8>) ->
 /// a parked Lost Lute walk resumed by an answer) or Centennial Puzzle's first
 /// `AfterDamageReceived` of the combat.
 #[inline]
-fn action_capture_possible(state: &CombatState) -> bool {
+pub(crate) fn action_capture_possible(state: &CombatState) -> bool {
     state.game_version >= crate::GameVersion::V0_114_0
         && state.player.fool.is_some()
         && state.enemy_side_capture.is_none()

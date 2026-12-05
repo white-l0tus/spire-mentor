@@ -5011,9 +5011,14 @@ pub fn dispatch_for_auto_played_card(
 /// power ticks, relic effects, enemy moves.
 #[must_use]
 pub fn resolving_card_uid(state: &CombatState) -> Option<CardUid> {
-    state
-        .resolving_card
-        .or_else(|| state.player.play.last().copied())
+    state.resolving_card.or_else(|| {
+        let inferred = state.player.play.last().copied();
+        if inferred.is_some() {
+            // I-D1 (plan §5.1): the source was inferred, not stated.
+            crate::parity_counters::bump(crate::parity_counters::Counter::SrcFallbackPlayLast);
+        }
+        inferred
+    })
 }
 
 /// The [`crate::cards::Card`] instance currently being played — the arena

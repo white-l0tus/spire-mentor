@@ -1,0 +1,494 @@
+//! Phase 0 structural-invariant counters and the decision-boundary census
+//! (refactoring plan `experiments/parity/fable_rust_sim_refactoring_plan_20261206.md`
+//! §5.1 and §6.2 Phase 0.3).
+//!
+//! Two parts, neither of which changes engine behaviour:
+//!
+//! * **Always-on counters** ([`Counter`]): thread-local `Cell<u64>` bumps at
+//!   the few sites where an invariant can break mid-flow and the evidence is
+//!   gone at the next decision. A bump sits only on the violating branch, so
+//!   a run that keeps the invariant pays nothing but the branch it already
+//!   had. Release builds count; read them with [`snapshot`].
+//!   - I-D1 [`Counter::SrcFallbackPlayLast`]: a card-source read
+//!     ([`crate::card_effects::resolving_card_uid`]) found no explicit
+//!     [`crate::CombatState::resolving_card`] and inferred the source from
+//!     the top of the Play pile.
+//!   - I-A3 [`Counter::UncapturedEnemySideSelect`]: a player select opened in
+//!     the enemy side while no capture was armed (the condition the enemy
+//!     side's `debug_assert!` guards).
+//! * **Boundary census** ([`BoundaryCensus`]): a pure check a harness runs on
+//!   each combat decision state (the engine never calls it). It counts I-A1
+//!   (follow-up effects parked past a handed-out select that the host would
+//!   not await), I-A2 (resume slots still set at rest), the hand-made
+//!   continuations a select is carried by (the transitional metric P-6: what
+//!   Phase 2 frames replace) and the suspend-potential gate of plan §3.1.3:
+//!   the share of states where a listener that can open a select mid-flow is
+//!   present ([`suspend_sources`]), overall and inside an action
+//!   ([`suspend_in_action`]).
+//!
+//! Threading: counters are per thread, like [`crate::damage_trace`]. A
+//! harness that fans out across threads reads each worker's own counts.
+
+use std::cell::Cell;
+
+pub use crate::suspender_sets_generated::*;
+use crate::CombatState;
+
+/// An always-on invariant counter. See the module docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counter {
+    /// I-D1: card source inferred from `play.last()`.
+    SrcFallbackPlayLast,
+    /// I-A3: player select opened in the enemy side without capture.
+    UncapturedEnemySideSelect,
+}
+
+impl Counter {
+    /// Every counter, in index order.
+    pub const ALL: [Counter; 2] = [
+        Counter::SrcFallbackPlayLast,
+        Counter::UncapturedEnemySideSelect,
+    ];
+
+    /// Stable report name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Counter::SrcFallbackPlayLast => "id1_src_fallback_play_last",
+            Counter::UncapturedEnemySideSelect => "ia3_uncaptured_enemy_side_select",
+        }
+    }
+}
+
+const N: usize = Counter::ALL.len();
+
+thread_local! {
+    static COUNTS: [Cell<u64>; N] = const { [Cell::new(0), Cell::new(0)] };
+}
+
+/// Count one occurrence of `c` on this thread.
+#[inline]
+pub fn bump(c: Counter) {
+    COUNTS.with(|a| {
+        let x = &a[c as usize];
+        x.set(x.get().wrapping_add(1));
+    });
+}
+
+/// This thread's counts, by [`Counter::name`].
+#[must_use]
+pub fn snapshot() -> [(&'static str, u64); N] {
+    COUNTS.with(|a| Counter::ALL.map(|c| (c.name(), a[c as usize].get())))
+}
+
+/// Zero this thread's counts.
+pub fn reset() {
+    COUNTS.with(|a| a.iter().for_each(|x| x.set(0)));
+}
+
+/// Which listener families make a select possible inside a flow (plan
+/// §3.1.3 `SuspendPotential`). Bits: [`Self::POWER`], [`Self::RELIC`],
+/// [`Self::MONSTER`], [`Self::CARD`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SuspendSources(pub u8);
+
+impl SuspendSources {
+    /// A live power of a [`SUSPENDER_POWERS`] kind (any creature).
+    pub const POWER: u8 = 1;
+    /// An owned, unmelted relic of a [`SUSPENDER_RELICS`] kind.
+    pub const RELIC: u8 = 2;
+    /// A living monster of a [`SUSPENDER_MONSTERS`] species.
+    pub const MONSTER: u8 = 4;
+    /// A card of [`SUSPENDER_CARDS`] or with a [`SUSPENDER_ENCHANTMENTS`]
+    /// enchantment in the hand, draw, discard or play pile.
+    pub const CARD: u8 = 8;
+
+    /// Some family is present.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    /// The plan's one-intersection gate: a power or relic bit is present.
+    #[must_use]
+    pub const fn bitmask(self) -> bool {
+        self.0 & (Self::POWER | Self::RELIC) != 0
+    }
+}
+
+/// The listener families present in `state` (see [`SuspendSources`]).
+#[must_use]
+pub fn suspend_sources(state: &CombatState) -> SuspendSources {
+    let mut bits = 0;
+    if state.powers.present_kinds().intersects(&SUSPENDER_POWERS) {
+        bits |= SuspendSources::POWER;
+    }
+    if state.relics.owned_kinds().intersects(&SUSPENDER_RELICS) {
+        bits |= SuspendSources::RELIC;
+    }
+    if state
+        .creatures
+        .iter()
+        .any(|c| c.current_hp > 0 && c.species.is_some_and(|s| SUSPENDER_MONSTERS.contains(&s)))
+    {
+        bits |= SuspendSources::MONSTER;
+    }
+    let p = &state.player;
+    let listener = |uid: &crate::CardUid| {
+        crate::card_by_uid(&state.cards, *uid).is_some_and(|c| {
+            SUSPENDER_CARDS.contains(&c.card_id)
+                || SUSPENDER_ENCHANTMENTS
+                    .iter()
+                    .any(|e| c.enchantments.keys().contains(e))
+        })
+    };
+    if p.hand
+        .iter()
+        .chain(&p.draw)
+        .chain(&p.discard)
+        .chain(&p.play)
+        .any(listener)
+    {
+        bits |= SuspendSources::CARD;
+    }
+    SuspendSources(bits)
+}
+
+/// Resume slots that must be empty at rest (I-A2), by name.
+fn rest_slots(state: &CombatState) -> [(&'static str, bool); 20] {
+    let log = &state.combat_log;
+    [
+        ("pending_play", state.pending_play.is_some()),
+        ("pending_turn_setup_resume", state.pending_turn_setup_resume),
+        ("pending_curse_choice", state.pending_curse_choice.is_some()),
+        (
+            "pending_potion_hook_resume",
+            state.pending_potion_hook_resume.is_some(),
+        ),
+        (
+            "pending_enemy_exec_resume",
+            state.pending_enemy_exec_resume.is_some(),
+        ),
+        ("enemy_side_capture", state.enemy_side_capture.is_some()),
+        ("enemy_side_replay", state.enemy_side_replay.is_some()),
+        ("pending_draw_resume", state.pending_draw_resume.is_some()),
+        (
+            "pending_snecko_cost_randomize",
+            state.pending_snecko_cost_randomize,
+        ),
+        (
+            "pending_cluster_resume",
+            state.pending_cluster_resume.is_some(),
+        ),
+        (
+            "pending_collect_resume",
+            state.pending_collect_resume.is_some(),
+        ),
+        (
+            "pending_play_phase_tail",
+            state.pending_play_phase_tail.is_some(),
+        ),
+        (
+            "pending_hand_draw_resume",
+            state.pending_hand_draw_resume.is_some(),
+        ),
+        (
+            "pending_relic_hand_draw_resume",
+            state.pending_relic_hand_draw_resume.is_some(),
+        ),
+        ("pending_wlp_retain_resume", state.pending_wlp_retain_resume),
+        (
+            "pending_end_turn_resume",
+            state.pending_end_turn_resume.is_some(),
+        ),
+        (
+            "pending_autoplay_resume",
+            state.pending_autoplay_resume.is_some(),
+        ),
+        ("card_death_capture", log.card_death_capture.is_some()),
+        ("parked_hook_choices", log.parked_hook_choices.is_some()),
+        (
+            "deferred_walks",
+            state
+                .player
+                .fool
+                .as_ref()
+                .is_some_and(|f| !f.deferred_walks.is_empty()),
+        ),
+    ]
+}
+
+/// Follow-up effects parked past an open select that the AlphaDefect host
+/// would not await there (I-A1), by name: a select a non-blocking hook walk
+/// queued behind the flow (C# `HookPlayerChoiceContext`, real-game
+/// semantics), a multi-target hit's after-hit tails, or a select handed out
+/// from inside a non-blocking walk. Under the host profile all should be
+/// empty when the player is asked: the host awaits every select in place.
+fn parked_at_choice(state: &CombatState) -> [(&'static str, bool); 3] {
+    let log = &state.combat_log;
+    [
+        ("parked_hook_choices", log.parked_hook_choices.is_some()),
+        ("deferred_hit_tails", log.deferred_hit_tails.is_some()),
+        ("nonblocking_hook_depth", log.nonblocking_hook_depth != 0),
+    ]
+}
+
+/// Awaited continuations an open select is carried by: the rest of the flow
+/// C# runs once the select is answered, held in a hand-made slot (plan
+/// §2.3). Not a violation; Phase 2's frame stack replaces each of them.
+fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 20] {
+    let mut out = [(
+        "after_shuffle_relics_deferred",
+        state.combat_log.after_shuffle_relics_deferred.is_some(),
+    ); 20];
+    // Every rest slot but `parked_hook_choices`, which I-A1 counts.
+    for (o, slot) in out[1..].iter_mut().zip(
+        rest_slots(state)
+            .into_iter()
+            .filter(|s| s.0 != "parked_hook_choices"),
+    ) {
+        *o = slot;
+    }
+    out
+}
+
+/// Some listener that can open a select inside a card play, a potion or an
+/// enemy move is present: [`SUSPENDER_ACTION_POWERS`],
+/// [`SUSPENDER_ACTION_RELICS`] (Centennial Puzzle only before its first
+/// draw of the combat), a monster or a card listener. Turn-boundary-only
+/// listeners (Gambling Chip, Toasty Mittens, Entropy, …) are left out.
+#[must_use]
+pub fn suspend_in_action(state: &CombatState, src: SuspendSources) -> bool {
+    if src.0 & (SuspendSources::MONSTER | SuspendSources::CARD) != 0
+        || state
+            .powers
+            .present_kinds()
+            .intersects(&SUSPENDER_ACTION_POWERS)
+    {
+        return true;
+    }
+    let owned = state.relics.owned_kinds();
+    if !owned.intersects(&SUSPENDER_ACTION_RELICS) {
+        return false;
+    }
+    SUSPENDER_ACTION_RELIC_LIST
+        .iter()
+        .any(|&k| k != crate::RelicKind::CentennialPuzzle && owned.contains(k))
+        || state
+            .relics
+            .iter()
+            .any(|r| !r.is_melted && r.kind == crate::RelicKind::CentennialPuzzle && r.counter == 0)
+}
+
+/// Counts over a set of combat decision states. Feed each state the player
+/// is asked to act on to [`Self::observe`].
+#[derive(Clone, Debug, Default)]
+pub struct BoundaryCensus {
+    /// States observed.
+    pub states: u64,
+    /// States with an open select (`pending_choice`).
+    pub choice_states: u64,
+    /// I-A1: select states with any non-awaited parked follow-up effect.
+    pub ia1_any: u64,
+    /// I-A1 by follow-up kind.
+    pub ia1_by_kind: Vec<(&'static str, u64)>,
+    /// Select states carried by some hand-made awaited continuation.
+    pub awaited_any: u64,
+    /// Awaited continuations by slot.
+    pub awaited_by_slot: Vec<(&'static str, u64)>,
+    /// States at rest (no open select, combat not over).
+    pub rest_states: u64,
+    /// I-A2: rest states with any resume slot set.
+    pub ia2_any: u64,
+    /// I-A2 by slot.
+    pub ia2_by_slot: Vec<(&'static str, u64)>,
+    /// Suspend potential: any listener family present.
+    pub suspend_any: u64,
+    /// Suspend potential by the plan's power/relic bitmask alone.
+    pub suspend_bitmask: u64,
+    /// Suspend potential inside an action ([`suspend_in_action`]).
+    pub suspend_in_action: u64,
+    /// Suspend potential by family: power, relic, monster, card.
+    pub suspend_power: u64,
+    pub suspend_relic: u64,
+    pub suspend_monster: u64,
+    pub suspend_card: u64,
+    /// The hand-written capture gates today (subsets of the generated sets):
+    /// enemy-side capture (`Hellraiser` or `Stratagem`) and player-action
+    /// capture (v0.114.0 Fool + Gremlin Horn / unused Centennial Puzzle +
+    /// Stratagem).
+    pub gate_enemy_side: u64,
+    pub gate_action_capture: u64,
+    /// Select states where no listener family was present: the select came
+    /// from the action body itself (or from a listener outside the sets).
+    pub choice_without_suspend: u64,
+    /// Combats seen ([`Self::begin_combat`]), and those with a state of
+    /// suspend potential (any / inside an action).
+    pub combats: u64,
+    pub combats_suspend_any: u64,
+    pub combats_suspend_in_action: u64,
+    /// Whether the current combat has had such a state yet.
+    cur_any: bool,
+    cur_in_action: bool,
+    /// States per present suspender power / relic kind.
+    pub by_power: Vec<(crate::PowerKind, u64)>,
+    pub by_relic: Vec<(crate::RelicKind, u64)>,
+}
+
+impl BoundaryCensus {
+    /// Mark the start of a new combat: later states count toward it.
+    pub fn begin_combat(&mut self) {
+        self.combats += 1;
+        self.cur_any = false;
+        self.cur_in_action = false;
+    }
+
+    /// Count `state`.
+    pub fn observe(&mut self, state: &CombatState) {
+        if self.ia1_by_kind.is_empty() {
+            self.ia1_by_kind = parked_at_choice(state).map(|(n, _)| (n, 0)).to_vec();
+            self.awaited_by_slot = awaited_at_choice(state).map(|(n, _)| (n, 0)).to_vec();
+            self.ia2_by_slot = rest_slots(state).map(|(n, _)| (n, 0)).to_vec();
+            self.by_power = SUSPENDER_POWER_LIST.iter().map(|&k| (k, 0)).collect();
+            self.by_relic = SUSPENDER_RELIC_LIST.iter().map(|&k| (k, 0)).collect();
+        }
+        self.states += 1;
+        let src = suspend_sources(state);
+        let choice = state.pending_choice.is_some();
+        if choice {
+            self.choice_states += 1;
+            let parked = parked_at_choice(state);
+            self.ia1_any += u64::from(parked.iter().any(|p| p.1));
+            for (acc, p) in self.ia1_by_kind.iter_mut().zip(parked) {
+                acc.1 += u64::from(p.1);
+            }
+            let awaited = awaited_at_choice(state);
+            self.awaited_any += u64::from(awaited.iter().any(|p| p.1));
+            for (acc, p) in self.awaited_by_slot.iter_mut().zip(awaited) {
+                acc.1 += u64::from(p.1);
+            }
+            self.choice_without_suspend += u64::from(!src.any());
+        } else if !state.is_over {
+            self.rest_states += 1;
+            let slots = rest_slots(state);
+            self.ia2_any += u64::from(slots.iter().any(|s| s.1));
+            for (acc, s) in self.ia2_by_slot.iter_mut().zip(slots) {
+                acc.1 += u64::from(s.1);
+            }
+        }
+        self.suspend_any += u64::from(src.any());
+        self.suspend_bitmask += u64::from(src.bitmask());
+        let in_action = suspend_in_action(state, src);
+        self.suspend_in_action += u64::from(in_action);
+        if src.any() && !self.cur_any {
+            self.cur_any = true;
+            self.combats_suspend_any += 1;
+        }
+        if in_action && !self.cur_in_action {
+            self.cur_in_action = true;
+            self.combats_suspend_in_action += 1;
+        }
+        self.suspend_power += u64::from(src.0 & SuspendSources::POWER != 0);
+        self.suspend_relic += u64::from(src.0 & SuspendSources::RELIC != 0);
+        self.suspend_monster += u64::from(src.0 & SuspendSources::MONSTER != 0);
+        self.suspend_card += u64::from(src.0 & SuspendSources::CARD != 0);
+        self.gate_enemy_side += u64::from(crate::combat_loop::enemy_side_select_possible(state));
+        self.gate_action_capture += u64::from(crate::combat_loop::action_capture_possible(state));
+        if src.0 & SuspendSources::POWER != 0 {
+            let present = state.powers.present_kinds();
+            for (k, n) in &mut self.by_power {
+                *n += u64::from(present.contains(*k));
+            }
+        }
+        if src.0 & SuspendSources::RELIC != 0 {
+            for (k, n) in &mut self.by_relic {
+                *n += u64::from(state.relics.owns(*k));
+            }
+        }
+    }
+
+    /// Add `other`'s counts to these.
+    pub fn merge(&mut self, other: &BoundaryCensus) {
+        if self.ia1_by_kind.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        if other.ia1_by_kind.is_empty() {
+            return;
+        }
+        self.states += other.states;
+        self.choice_states += other.choice_states;
+        self.ia1_any += other.ia1_any;
+        self.rest_states += other.rest_states;
+        self.ia2_any += other.ia2_any;
+        self.suspend_any += other.suspend_any;
+        self.suspend_bitmask += other.suspend_bitmask;
+        self.suspend_in_action += other.suspend_in_action;
+        self.combats += other.combats;
+        self.combats_suspend_any += other.combats_suspend_any;
+        self.combats_suspend_in_action += other.combats_suspend_in_action;
+        self.awaited_any += other.awaited_any;
+        self.suspend_power += other.suspend_power;
+        self.suspend_relic += other.suspend_relic;
+        self.suspend_monster += other.suspend_monster;
+        self.suspend_card += other.suspend_card;
+        self.gate_enemy_side += other.gate_enemy_side;
+        self.gate_action_capture += other.gate_action_capture;
+        self.choice_without_suspend += other.choice_without_suspend;
+        for (a, b) in self.ia1_by_kind.iter_mut().zip(&other.ia1_by_kind) {
+            a.1 += b.1;
+        }
+        for (a, b) in self.awaited_by_slot.iter_mut().zip(&other.awaited_by_slot) {
+            a.1 += b.1;
+        }
+        for (a, b) in self.ia2_by_slot.iter_mut().zip(&other.ia2_by_slot) {
+            a.1 += b.1;
+        }
+        for (a, b) in self.by_power.iter_mut().zip(&other.by_power) {
+            a.1 += b.1;
+        }
+        for (a, b) in self.by_relic.iter_mut().zip(&other.by_relic) {
+            a.1 += b.1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counters_bump_snapshot_reset() {
+        reset();
+        bump(Counter::SrcFallbackPlayLast);
+        bump(Counter::SrcFallbackPlayLast);
+        bump(Counter::UncapturedEnemySideSelect);
+        assert_eq!(
+            snapshot(),
+            [
+                ("id1_src_fallback_play_last", 2),
+                ("ia3_uncaptured_enemy_side_select", 1)
+            ]
+        );
+        reset();
+        assert!(snapshot().iter().all(|(_, n)| *n == 0));
+    }
+
+    #[test]
+    fn suspender_masks_match_lists() {
+        for &k in SUSPENDER_POWER_LIST {
+            assert!(SUSPENDER_POWERS.contains(k), "{k:?}");
+        }
+        for &k in SUSPENDER_RELIC_LIST {
+            assert!(
+                SUSPENDER_RELICS.intersects(&crate::RelicKindSet::from_kinds(&[k])),
+                "{k:?}"
+            );
+        }
+        // The hand-written capture gates are subsets of the generated sets.
+        assert!(SUSPENDER_POWERS.contains(crate::PowerKind::Stratagem));
+        assert!(SUSPENDER_POWERS.contains(crate::PowerKind::Hellraiser));
+        assert!(SUSPENDER_RELIC_LIST.contains(&crate::RelicKind::GremlinHorn));
+        assert!(SUSPENDER_RELIC_LIST.contains(&crate::RelicKind::CentennialPuzzle));
+    }
+}

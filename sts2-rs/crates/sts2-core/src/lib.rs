@@ -98,6 +98,11 @@ pub mod damage_trace;
 #[rustfmt::skip]
 pub mod suspender_sets_generated;
 
+// Phase 0 parity-safe refactoring: always-on invariant counters (I-D1, I-A3)
+// and the harness-run decision-boundary census (I-A1, I-A2, suspend
+// potential). Behaviour-neutral; see the module docs.
+pub mod parity_counters;
+
 // The game's own combat log, ported: an opt-in, STATE-RESIDENT list of every
 // hit / block / power / play, with the card or move that caused it. Unlike
 // `damage_trace` above it is neither thread-local nor damage-only, so it can
