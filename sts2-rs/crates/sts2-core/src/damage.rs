@@ -1396,25 +1396,7 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
         // Parafright still summons (SicEmPower.AfterDamageGiven; loadout
         // Necrobinder 1148: Osty 10 in C#, 7 in Rust).
         kill_before_death(state, target);
-        // A hand-play kill that reshuffles during Gremlin Horn's draw can
-        // expose the dying target before its powers and move are retired.
-        if state.combat_log.card_death_capture.is_some()
-            && state.player.draw.is_empty()
-            && !state.player.discard.is_empty()
-        {
-            state.enemy_side_capture = state.combat_log.card_death_capture.take();
-            run_relic_death_listeners(state, target, dead_side);
-            if let Some(cap) = state.enemy_side_capture.as_mut() {
-                if cap.captured.is_some() && cap.dying.is_none() {
-                    cap.dying = Some(target);
-                }
-            }
-            state.combat_log.card_death_capture = state.enemy_side_capture.take();
-            kill_after_death_powers(state, target, dead_side);
-        } else {
-            kill_after_death_powers(state, target, dead_side);
-            kill_relic_after_death(state, target, dead_side);
-        }
+        dispatch_kill_listeners(state, target, dead_side);
         death_power_fired = kill_dying_enemy_after_death(state, target, dead_side, source);
     }
 
@@ -1440,6 +1422,28 @@ fn kill_before_death(state: &mut CombatState, target: CreatureUid) {
     // combat reward when the carrier is KILLED. Same chokepoint, same
     // kill-vs-escape distinction as the Swipe reclaim above.
     state.recover_heist_on_death(target);
+}
+
+fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
+    // A hand-play kill that reshuffles during Gremlin Horn's draw can
+    // expose the dying target before its powers and move are retired.
+    if state.combat_log.card_death_capture.is_some()
+        && state.player.draw.is_empty()
+        && !state.player.discard.is_empty()
+    {
+        state.enemy_side_capture = state.combat_log.card_death_capture.take();
+        run_relic_death_listeners(state, target, dead_side);
+        if let Some(cap) = state.enemy_side_capture.as_mut() {
+            if cap.captured.is_some() && cap.dying.is_none() {
+                cap.dying = Some(target);
+            }
+        }
+        state.combat_log.card_death_capture = state.enemy_side_capture.take();
+        kill_after_death_powers(state, target, dead_side);
+    } else {
+        kill_after_death_powers(state, target, dead_side);
+        kill_relic_after_death(state, target, dead_side);
+    }
 }
 
 /// The power-side death teardown and `AfterDeath` witnesses of a killed
@@ -1649,8 +1653,7 @@ pub fn with_deferred_enemy_deaths<R>(
             }
         }
         kill_before_death(state, target);
-        kill_after_death_powers(state, target, crate::Side::Enemy);
-        kill_relic_after_death(state, target, crate::Side::Enemy);
+        dispatch_kill_listeners(state, target, crate::Side::Enemy);
         let fired = kill_dying_enemy_after_death(state, target, crate::Side::Enemy, source);
         if let Some(kind) = fired {
             crate::enemy_death_effects::finish_kill(state, target, kind);

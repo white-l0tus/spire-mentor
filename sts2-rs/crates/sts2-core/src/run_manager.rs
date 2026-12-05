@@ -2231,21 +2231,12 @@ impl RunManager {
             return false;
         }
         if kind == crate::potions::PotionKind::FoulPotion {
-            // On the map after leaving a shop C#'s `CurrentRoom` is still the
-            // `MerchantRoom` (it changes only on the next room entry), so the
-            // potion can still be thrown at the merchant for its 100 gold
-            // (`FoulPotion.cs` `PassesCustomUsabilityCheck` / `OnUse`; lockstep
-            // seed LX00010 step 480).
-            let left_a_shop = self.phase == Phase::MapChoice
-                && self
-                    .run_state
-                    .current_room
-                    .is_some_and(|r| r.room_type == crate::runstate::RoomType::Shop)
-                && !self
-                    .shop_inventory
-                    .as_ref()
-                    .is_some_and(|i| i.fake_merchant);
-            return (self.phase == Phase::Shop && self.shop_inventory.is_some()) || left_a_shop;
+            // The merchant room remains current across reward overlays and
+            // until the next room is entered from the map.
+            let merchant_room = self.run_state.current_room
+                .is_some_and(|room| room.room_type == crate::runstate::RoomType::Shop)
+                && !self.shop_inventory.as_ref().is_some_and(|i| i.fake_merchant);
+            return merchant_room || (self.phase == Phase::Shop && self.shop_inventory.is_some());
         }
         true
     }
@@ -17377,6 +17368,16 @@ mod potion_belt_tests {
         assert!(belt_actions(&rm).contains(&throw));
         let gold = rm.run_state.gold;
         assert_eq!(rm.take_action(throw), ActionResult::Advanced);
+        assert_eq!(rm.run_state.gold, gold + 100);
+        assert!(rm.run_state.potions.is_empty());
+    }
+
+    #[test]
+    fn foul_potion_can_be_thrown_from_merchant_rewards() {
+        let mut rm = agent_rm(Phase::Rewards, &[PotionKind::FoulPotion]);
+        rm.run_state.current_room = Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
+        let gold = rm.run_state.gold;
+        assert_eq!(rm.take_action(RunAction::UsePotionOutOfCombat { potion_slot: 0 }), ActionResult::Advanced);
         assert_eq!(rm.run_state.gold, gold + 100);
         assert!(rm.run_state.potions.is_empty());
     }

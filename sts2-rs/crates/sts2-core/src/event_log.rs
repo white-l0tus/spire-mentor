@@ -525,6 +525,9 @@ impl EventLogRow {
 pub struct EventLog {
     /// Recorded rows, in event order.
     rows: Vec<EventLogRow>,
+    /// Row index, remaining HP and max HP at the latest unblocked player hit.
+    /// AfterDamageGiven can reduce max HP before the next decision frame.
+    last_player_hit: Option<(usize, i32, i32)>,
     /// Open sources, outermost first; `last()` is what a row attributes to.
     ///
     /// A `Vec`, deliberately, not a `SmallVec`: this struct is part of
@@ -576,6 +579,13 @@ impl EventLog {
         &self.rows
     }
 
+    /// Max HP when a new hit reduced the player to the observed HP.
+    pub fn max_hp_at_last_hit(&self, first_row: usize, hp: i32) -> Option<i32> {
+        self.last_player_hit
+            .filter(|&(row, after, _)| row >= first_row && after == hp)
+            .map(|(_, _, max)| max)
+    }
+
     /// Rows refused because the log hit [`MAX_ROWS`]. Non-zero means
     /// [`Self::rows`] is a PREFIX of what happened, not the whole fight.
     #[must_use]
@@ -592,7 +602,8 @@ impl EventLog {
     /// the clone to equal the state.
     #[must_use]
     pub fn same_contents(&self, other: &Self) -> bool {
-        self.rows == other.rows
+        self.last_player_hit == other.last_player_hit
+            && self.rows == other.rows
             && self.dropped == other.dropped
             && self.open == other.open
             && self.recording == other.recording
@@ -601,6 +612,7 @@ impl EventLog {
     /// Drop every row and reset the open-source stack, keeping the flag.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.last_player_hit = None;
         self.open.clear();
         self.dropped = 0;
     }
@@ -754,6 +766,17 @@ pub fn record(state: &mut crate::CombatState, entry: EventLogEntry) {
     let (round, side, character) = (state.round, state.side, state.player.character);
     let turn = state.turn_number();
     let log = &mut state.combat_log.event_log;
+    if let EventLogEntry::DamageReceived {
+        receiver: LogCreature::Player(_),
+        hp_before,
+        hp_after,
+        ..
+    } = entry
+    {
+        if hp_before > hp_after {
+            log.last_player_hit = Some((log.rows.len(), hp_after, state.player.max_hp));
+        }
+    }
     log.turn = turn;
     log.push(round, side, entry, character);
 }
@@ -821,6 +844,31 @@ mod tests {
             hp_before: 20,
             hp_after: 14,
         }
+    }
+
+    #[test]
+    fn player_hit_keeps_max_hp_before_after_damage_hooks() {
+        let mut state = crate::CombatState::default();
+        state.player.max_hp = 96;
+        state.combat_log.event_log.set_recording(true);
+        record(
+            &mut state,
+            EventLogEntry::DamageReceived {
+                dealer: None,
+                receiver: LogCreature::Player(None),
+                unblocked: 10,
+                blocked: 0,
+                hp_before: 58,
+                hp_after: 48,
+            },
+        );
+        state.player.max_hp = 94;
+        let log = &mut state.combat_log.event_log;
+        assert_eq!(log.max_hp_at_last_hit(0, 48), Some(96));
+        assert_eq!(log.max_hp_at_last_hit(0, 47), None);
+        assert_eq!(log.max_hp_at_last_hit(log.rows().len(), 48), None);
+        log.clear();
+        assert_eq!(log.max_hp_at_last_hit(0, 48), None);
     }
 
     #[test]
