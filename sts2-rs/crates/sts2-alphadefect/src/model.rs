@@ -46,7 +46,7 @@ struct FrameCache {
 /// Entries kept before the cache starts over (an Output is under 1 KB).
 const CACHE_CAP: usize = 16_384;
 
-fn frame_key(f: &Frame) -> (u64, u64) {
+pub(crate) fn frame_key(f: &Frame) -> (u64, u64) {
     use std::hash::{Hash, Hasher};
     let h = |salt: u64| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -327,19 +327,47 @@ impl Model {
                 self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
                 let keys: Vec<(u64, u64)> = fs.iter().map(|f| frame_key(f)).collect();
                 let mut out: Vec<Option<Output>> = keys.iter().map(|&k| self.cached(k)).collect();
-                let miss: Vec<usize> = (0..fs.len()).filter(|&i| out[i].is_none()).collect();
-                if !miss.is_empty() {
-                    let send: Vec<&Frame> = miss.iter().map(|&i| fs[i]).collect();
+                let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
+                if !unique_idx.is_empty() {
+                    let send: Vec<&Frame> = unique_idx.iter().map(|&i| fs[i]).collect();
                     let got = self.timed(|| r.eval_many(&send));
-                    for (&i, o) in miss.iter().zip(got) {
-                        self.remember(keys[i], &o);
-                        out[i] = Some(o);
+                    for (&i, o) in unique_idx.iter().zip(&got) {
+                        self.remember(keys[i], o);
+                    }
+                    for (orig_i, uniq_i) in scatter {
+                        out[orig_i] = Some(got[uniq_i].clone());
                     }
                 }
                 Ok(out.into_iter().map(|o| o.expect("answered")).collect())
             }
         }
     }
+}
+
+/// Collapse duplicate cache-miss frame keys within a single `eval_many` batch.
+/// Returns `(unique_orig_indices, (orig_index, unique_pos) pairs)` preserving
+/// first-seen order so the remote backend evaluates each distinct frame once.
+#[cfg(any(unix, test))]
+fn dedup_batch_misses(keys: &[(u64, u64)], out: &[Option<Output>]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut unique_idx = Vec::new();
+    let mut scatter = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (i, &k) in keys.iter().enumerate() {
+        if out[i].is_some() {
+            continue;
+        }
+        let u = match seen.get(&k) {
+            Some(&u) => u,
+            None => {
+                let u = unique_idx.len();
+                seen.insert(k, u);
+                unique_idx.push(i);
+                u
+            }
+        };
+        scatter.push((i, u));
+    }
+    (unique_idx, scatter)
 }
 
 /// First representative in input order, class size, and compact index per original action.
@@ -514,6 +542,31 @@ mod dedup_tests {
             value: 0.0, aux: [0.0; 2], fh: vec![],
         };
         assert_eq!(out.argmax(), 2);
+    }
+
+    #[test]
+    fn eval_many_dedups_batch_misses() {
+        let cached = Output {
+            logits: vec![1.0],
+            value: 0.5,
+            aux: [0.0; 2],
+            fh: vec![],
+        };
+        // Batch: [A(miss), B(hit), A(miss dup), C(miss), C(miss dup), A(miss dup)]
+        let keys = [(1, 10), (2, 20), (1, 10), (3, 30), (3, 30), (1, 10)];
+        let out = vec![None, Some(cached), None, None, None, None];
+        let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
+        assert_eq!(unique_idx, vec![0, 3]);
+        assert_eq!(scatter, vec![(0, 0), (2, 0), (3, 1), (4, 1), (5, 0)]);
+
+        // All hits -> empty send
+        let all_hit = vec![
+            Some(Output { logits: vec![0.0], value: 0.0, aux: [0.0; 2], fh: vec![] });
+            2
+        ];
+        let (u2, s2) = dedup_batch_misses(&[(1, 1), (1, 1)], &all_hit);
+        assert!(u2.is_empty());
+        assert!(s2.is_empty());
     }
 
     #[test]

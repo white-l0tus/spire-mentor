@@ -243,6 +243,18 @@ impl Worlds for EngineWorlds<'_> {
         &w.frame.frame
     }
 
+    fn tkey(&self, w: &World, seed: u32) -> Option<crate::ad_search::WorldKey> {
+        let combat = w.rm.combat.as_ref()?;
+        Some(crate::ad_search::WorldKey {
+            seed,
+            info: (
+                sts2_core::hashing::segment_tt_hash(combat),
+                crate::turn_context::TurnContext::key_of(combat),
+            ),
+            rng: sts2_mcts::values::rng_fingerprint(combat),
+        })
+    }
+
     fn steps(&self, w: &World) -> usize {
         w.steps
     }

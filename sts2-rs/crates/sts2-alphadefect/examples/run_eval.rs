@@ -138,9 +138,14 @@ struct Args {
     ad: bool,
     ad_sims: usize,
     ad_width: usize,
+    ad_lam: f64,
+    ad_k: usize,
+    ad_tau: f64,
     /// `--ad-opt`: AD search's sound action-set reductions (S-2, E-1, P-6,
     /// S-7; `ad_search::Cfg::opt`). Off, the measured search.
     ad_opt: bool,
+    /// `--ad-defer`: defer lockstep collisions on unexpanded leaves by one wave.
+    ad_defer: bool,
     fight_net: Option<PathBuf>,
     net_cfg: NetCfg,
 }
@@ -151,7 +156,7 @@ fn usage() -> ! {
          [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
-         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-opt] [--fight-net FILE | --net FILE] \
+         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] [-v]"
     );
     std::process::exit(2)
@@ -189,7 +194,11 @@ fn parse_args() -> Args {
         ad: false,
         ad_sims: 32,
         ad_width: 7,
+        ad_lam: 0.06,
+        ad_k: 4,
+        ad_tau: 0.9,
         ad_opt: false,
+        ad_defer: false,
         fight_net: None,
         net_cfg: NetCfg {
             screen: 4096,
@@ -340,6 +349,9 @@ fn parse_args() -> Args {
             }
             "--ad-sims" => a.ad_sims = next().parse().unwrap_or_else(|_| usage()),
             "--ad-width" => a.ad_width = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-lam" => a.ad_lam = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-k" => a.ad_k = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-tau" => a.ad_tau = next().parse().unwrap_or_else(|_| usage()),
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -347,6 +359,11 @@ fn parse_args() -> Args {
             }
             "--ad-opt" => {
                 a.ad_opt = true;
+                i += 1;
+                continue;
+            }
+            "--ad-defer" => {
+                a.ad_defer = true;
                 i += 1;
                 continue;
             }
@@ -685,7 +702,11 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
+        lam: args.ad_lam,
+        k: args.ad_k,
+        tau: args.ad_tau,
         opt: args.ad_opt,
+        defer_pending: args.ad_defer,
         ..Default::default()
     };
     loop {
@@ -1314,6 +1335,14 @@ struct AdStats {
     changed: usize,
     sims: usize,
     evals: usize,
+    leaf_evals: usize,
+    dup_later: usize,
+    dup_same_wave_xparent: usize,
+    collide_same_edge: usize,
+    dup_info_extra: usize,
+    dup_frame_eq: usize,
+    dup_frame_ne: usize,
+
     nodes: usize,
     chance: usize,
     term: usize,
@@ -1336,6 +1365,14 @@ impl AdStats {
         self.changed += usize::from(o.changed);
         self.sims += o.sims;
         self.evals += o.evals;
+        self.leaf_evals += o.leaf_evals;
+        self.dup_later += o.dup_later;
+        self.dup_same_wave_xparent += o.dup_same_wave_xparent;
+        self.collide_same_edge += o.collide_same_edge;
+        self.dup_info_extra += o.dup_info_extra;
+        self.dup_frame_eq += o.dup_frame_eq;
+        self.dup_frame_ne += o.dup_frame_ne;
+
         self.nodes += o.nodes;
         self.chance += o.chance;
         self.term += o.term;
@@ -1354,6 +1391,13 @@ impl AdStats {
 
     fn to_value(&self) -> Value {
         json!({"searches": self.searches, "changed": self.changed, "sims": self.sims, "evals": self.evals,
+               "leaf_evals": self.leaf_evals,
+               "dup_later": self.dup_later,
+               "dup_same_wave_xparent": self.dup_same_wave_xparent,
+               "collide_same_edge": self.collide_same_edge,
+               "dup_info_extra": self.dup_info_extra,
+               "dup_frame_eq": self.dup_frame_eq,
+               "dup_frame_ne": self.dup_frame_ne,
                "nodes": self.nodes, "chance": self.chance, "term": self.term, "post": self.post,
                "errors": self.errors, "depth": self.depth, "max_depth": self.max_depth,
                "batches": self.batches, "ms": self.ms.round(), "ms_worlds": self.ms_worlds.round(), "ms_eval": self.ms_eval.round(),

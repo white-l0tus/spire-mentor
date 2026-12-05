@@ -32,7 +32,7 @@
 //! The values are the model's whole-run value head plus the run rewards
 //! picked up along the path ([`Rewards`]), as the value head was trained.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use fool_alphadefect_adapter::obs::{Frame, CAND_INTS, TOK_FEATS, TOK_INTS};
 
@@ -384,6 +384,11 @@ pub struct Cfg {
     /// potion-free win at the root taken without simulations. Off, the
     /// search is the measured one, bit for bit.
     pub opt: bool,
+    /// Defer a lockstep simulation by one wave when it lands on an unexpanded
+    /// leaf already claimed for evaluation by another simulation in the same
+    /// wave, so it descends through the expanded node instead of duplicating
+    /// the leaf evaluation.
+    pub defer_pending: bool,
 }
 
 impl Default for Cfg {
@@ -402,6 +407,7 @@ impl Default for Cfg {
             max_steps: 600,
             rewards: Rewards::default(),
             opt: false,
+            defer_pending: false,
         }
     }
 }
@@ -529,6 +535,14 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+/// Gate 0-a 계측용 키. info는 UID 기반 공개 상태 키다.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct WorldKey {
+    pub seed: u32,
+    pub info: (u64, u64),
+    pub rng: [u32; sts2_mcts::values::RNG_FINGERPRINT_LEN],
+}
+
 /// The worlds the search walks: a copy of the root with its hidden future
 /// redrawn.
 pub trait Worlds {
@@ -548,6 +562,10 @@ pub trait Worlds {
     fn step(&mut self, w: &mut Self::W, i: usize) -> Result<(), String>;
     /// The world's current frame.
     fn frame<'a>(&self, w: &'a Self::W) -> &'a Frame;
+    /// 전치율 계측을 지원하는 월드에서만 키를 제공한다.
+    fn tkey(&self, _w: &Self::W, _seed: u32) -> Option<WorldKey> {
+        None
+    }
     /// Frames the world has received, each auto-walked step counted.
     fn steps(&self, w: &Self::W) -> usize;
     /// The engine's reduction of the candidates of world `w`'s frame (the
@@ -589,6 +607,14 @@ pub struct Out {
     pub q: Vec<(usize, f64, u32)>,
     pub sims: usize,
     pub evals: usize,
+    pub leaf_evals: usize,
+    pub dup_later: usize,
+    pub dup_same_wave_xparent: usize,
+    pub collide_same_edge: usize,
+    pub dup_info_extra: usize,
+    pub dup_frame_eq: usize,
+    pub dup_frame_ne: usize,
+
     /// Finished runs reached.
     pub term: usize,
     /// Frames outside a fight (or past the step cap) valued.
@@ -631,6 +657,43 @@ struct Live<W> {
     node: Option<(usize, Vec<Option<Key>>)>,
 }
 
+// 같은 부모 간선의 서로 다른 확률 자식은 별개의 노드다.
+struct Arrival {
+    wave: usize,
+    node: usize,
+    edge: (usize, Key),
+    frame: (u64, u64),
+}
+
+#[derive(Default)]
+struct LeafHistory {
+    worlds: HashMap<WorldKey, Vec<Arrival>>,
+    infos: HashSet<(u64, u64)>,
+}
+
+impl LeafHistory {
+    fn record(&mut self, out: &mut Out, key: WorldKey, leaf: Arrival) {
+        let seen = self.worlds.entry(key).or_default();
+        let new_info = self.infos.insert(key.info);
+        if let Some(first) = seen.first() {
+            if first.frame == leaf.frame {
+                out.dup_frame_eq += 1;
+            } else {
+                out.dup_frame_ne += 1;
+            }
+            if seen.iter().any(|a| a.wave < leaf.wave && a.node != leaf.node) {
+                out.dup_later += 1;
+            }
+            if seen.iter().any(|a| a.wave == leaf.wave && a.edge != leaf.edge) {
+                out.dup_same_wave_xparent += 1;
+            }
+        } else if !new_info {
+            out.dup_info_extra += 1;
+        }
+        seen.push(leaf);
+    }
+}
+
 struct Search<'a, WS: Worlds, E: Eval> {
     worlds: &'a mut WS,
     eval: &'a E,
@@ -640,6 +703,7 @@ struct Search<'a, WS: Worlds, E: Eval> {
     /// Per root key: the return of each world seed.
     ret: BTreeMap<Key, Vec<(u32, f64)>>,
     out: Out,
+    history: LeafHistory,
     root_floor: i32,
     root_act: i32,
 }
@@ -766,6 +830,7 @@ pub fn search_with_trace<WS: Worlds, E: Eval>(
         nodes: vec![root_node],
         ret: cands.iter().map(|k| (k.clone(), Vec::new())).collect(),
         out: Out::default(),
+        history: LeafHistory::default(),
         root_floor: root.header[hdr::FLOOR],
         root_act: root.header[hdr::ACT],
     };
@@ -954,6 +1019,7 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
             }
             // Each busy world's frame: back up, stop to be valued, or walk on.
             let mut leaves: Vec<usize> = Vec::new();
+            let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
             let mut posts: Vec<usize> = Vec::new();
             let mut done: Vec<(usize, f64)> = Vec::new();
             let mut dead: Vec<usize> = Vec::new();
@@ -992,6 +1058,13 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                     self.nodes.push(Node::default());
                 }
                 if !self.nodes[node].expanded || busy[j].path.len() >= self.cfg.max_depth {
+                    if self.cfg.defer_pending
+                        && !self.nodes[node].expanded
+                        && busy[j].path.len() < self.cfg.max_depth
+                        && !claimed.insert(node)
+                    {
+                        continue;
+                    }
                     busy[j].node = Some((node, keys));
                     leaves.push(j);
                     continue;
@@ -1019,6 +1092,25 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
                 self.out.ms_eval += te.elapsed().as_secs_f64() * 1000.0;
                 self.out.batches += 1;
                 self.out.evals += js.len();
+                self.out.leaf_evals += leaves.len();
+                let mut pending = HashSet::new();
+                for &j in &leaves {
+                    let sim = &busy[j];
+                    let node = sim.node.as_ref().expect("evaluated leaf").0;
+                    // 트리 노드는 한 부모 간선에만 속한다. 월드 시드와 무관한 F2.
+                    if !self.nodes[node].expanded && !pending.insert(node) {
+                        self.out.collide_same_edge += 1;
+                    }
+                    if let Some(key) = self.worlds.tkey(&sim.w, sim.seed) {
+                        let leaf = Arrival {
+                            wave: self.out.batches,
+                            node,
+                            edge: sim.path.last().expect("root edge").clone(),
+                            frame: crate::model::frame_key(self.worlds.frame(&sim.w)),
+                        };
+                        self.history.record(&mut self.out, key, leaf);
+                    }
+                }
                 for (i, &j) in js.iter().enumerate() {
                     let (p, v) = &got[i];
                     if i < leaves.len() {
@@ -1092,5 +1184,103 @@ impl<WS: Worlds, E: Eval> Search<'_, WS, E> {
             }
         }
         self.out.errors += 1;
+    }
+}
+
+#[cfg(test)]
+mod gate0a_tests {
+    use super::*;
+
+    fn key(seed: u32) -> WorldKey {
+        WorldKey {
+            seed,
+            info: (3, 4),
+            rng: [0; sts2_mcts::values::RNG_FINGERPRINT_LEN],
+        }
+    }
+
+    #[test]
+    fn distinguishes_wave_edge_frame_and_rng() {
+        let mut history = LeafHistory::default();
+        let mut out = Out::default();
+        let mut record = |k, wave, node, action, frame| {
+            history.record(&mut out, k, Arrival {
+                wave,
+                node,
+                edge: (0, Key(action, 0, Desc::None, Desc::None, 0)),
+                frame: (frame, 0),
+            });
+        };
+        record(key(1), 1, 1, 0, 10);
+        record(key(1), 2, 1, 0, 10); // 같은 노드 재방문
+        record(key(1), 2, 2, 0, 11); // 같은 간선의 다른 확률 자식
+        record(key(1), 2, 3, 1, 10); // 이전 바퀴와 현재 바퀴 모두에 선행 잎이 있음
+        let mut advanced = key(1);
+        advanced.rng[0] += 1;
+        record(advanced, 3, 1, 0, 10);
+        assert_eq!((out.dup_later, out.dup_same_wave_xparent), (2, 1));
+        assert_eq!((out.dup_frame_eq, out.dup_frame_ne, out.dup_info_extra), (2, 1, 1));
+    }
+
+    fn frame() -> Frame {
+        let mut f = Frame::default();
+        f.header[hdr::IN_COMBAT] = 1;
+        f.header[hdr::NUM_ACTIONS] = 2;
+        for i in 0..2 {
+            f.ci.extend_from_slice(&[2, -1, -1, i, 0]);
+            f.cf.extend_from_slice(&[0.0; fool_alphadefect_adapter::obs::CAND_FEATS]);
+        }
+        f
+    }
+
+    struct Toy(bool);
+
+    impl Worlds for Toy {
+        type W = Frame;
+
+        fn start(&mut self, _: u32, _: usize) -> Result<Frame, String> {
+            Ok(frame())
+        }
+
+        fn step(&mut self, w: &mut Frame, _: usize) -> Result<(), String> {
+            w.header[hdr::IN_COMBAT] = 0;
+            Ok(())
+        }
+
+        fn frame<'a>(&self, w: &'a Frame) -> &'a Frame { w }
+        fn steps(&self, _: &Frame) -> usize { 1 }
+        fn tkey(&self, _: &Frame, seed: u32) -> Option<WorldKey> {
+            self.0.then(|| key(seed))
+        }
+    }
+
+    #[derive(Default)]
+    struct Model(std::cell::RefCell<Vec<Vec<(u64, u64)>>>);
+
+    impl Eval for Model {
+        fn eval(&self, frames: &[&Frame]) -> Result<Vec<(Vec<f64>, f64)>, String> {
+            self.0.borrow_mut().push(frames.iter().map(|f| crate::model::frame_key(f)).collect());
+            Ok(frames.iter().map(|f| (vec![0.5; 2], f64::from(f.header[hdr::IN_COMBAT]))).collect())
+        }
+    }
+
+    #[test]
+    fn observes_evaluated_leaves_without_changing_search() {
+        let run = |keyed| {
+            let mut trace = Vec::new();
+            let model = Model::default();
+            let cfg = Cfg { width: 4, sims: 8, ..Cfg::default() };
+            let out = search_with_trace(&mut Toy(keyed), &model, &frame(), &[0.6, 0.4],
+                7, FightCtx::default(), &cfg, Some(&mut trace)).unwrap();
+            (out, trace, model.0.into_inner())
+        };
+        let (baseline, trace, batches) = run(false);
+        let (out, observed_trace, observed_batches) = run(true);
+        assert_eq!(observed_trace, trace);
+        assert_eq!(observed_batches, batches);
+        assert_eq!((out.best, &out.q, out.nodes, out.depth), (baseline.best, &baseline.q, baseline.nodes, baseline.depth));
+        assert_eq!((out.leaf_evals, out.post, out.evals), (4, 4, 8));
+        assert_eq!((out.collide_same_edge, out.dup_same_wave_xparent, out.dup_later), (2, 2, 0));
+        assert_eq!((out.dup_info_extra, out.dup_frame_eq, out.dup_frame_ne), (1, 2, 0));
     }
 }

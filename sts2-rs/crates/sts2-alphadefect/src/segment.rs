@@ -480,7 +480,7 @@ fn position_key_of(ctx: &FrontCtx, s: &CombatState, content: bool) -> u64 {
         && s.pending_choice.is_none() && !crate::turn_context::external_reference(s, None);
     if content {
         let mut h = std::hash::DefaultHasher::new();
-        (sts2_core::hashing::segment_content_hash(s), TurnContext::key_of(s)).hash(&mut h);
+        (sts2_core::hashing::segment_tt_hash(s), TurnContext::key_of(s)).hash(&mut h);
         h.finish()
     } else if hand_order || discard_order {
         // 기존 uid 더미 해시는 순서에 무관하므로 관측되는 순서도 보존한다.
