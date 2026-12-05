@@ -367,11 +367,18 @@ pub fn attack_skipped(state: &mut CombatState) {
 /// cardSource != null && cardSource != commandToModify.ModelSource`).
 #[must_use]
 pub fn aim_blocked_for_source(state: &CombatState) -> bool {
+    aim_blocked_for_card_source(state, crate::calc::CardSource::Resolving)
+}
+
+/// [`aim_blocked_for_source`] for an explicit card source `src` (the damage
+/// fold's [`crate::calc::CardSource`]); the source is read at the same points.
+#[must_use]
+pub fn aim_blocked_for_card_source(state: &CombatState, src: crate::calc::CardSource) -> bool {
     let Some(f) = fool(state) else {
         return false;
     };
     if let Some((_, source, _)) = live_aim_spent(state) {
-        return match crate::card_effects::resolving_card_uid(state) {
+        return match src.uid(state) {
             Some(card) => source != Some(card),
             None => false,
         };
@@ -379,7 +386,7 @@ pub fn aim_blocked_for_source(state: &CombatState) -> bool {
     if f.aim_latch.is_none() {
         return false;
     }
-    match crate::card_effects::resolving_card_uid(state) {
+    match src.uid(state) {
         Some(source) => f.aim_source != Some(source),
         None => false,
     }
@@ -1616,6 +1623,26 @@ pub fn stretch_block_bonus(
     props: crate::hooks::ValueProps,
     card_source: Option<CardUid>,
 ) -> i32 {
+    stretch_block_bonus_with_latch(
+        state,
+        amount,
+        props,
+        card_source,
+        fool(state).and_then(|f| f.stretch_latch),
+    )
+}
+
+/// [`stretch_block_bonus`] against an explicit `latch` instead of the state's
+/// `stretch_latch` (the observation kernel's Stretch preview, see
+/// [`stretch_preview_latch`]).
+#[must_use]
+pub fn stretch_block_bonus_with_latch(
+    state: &CombatState,
+    amount: i32,
+    props: crate::hooks::ValueProps,
+    card_source: Option<CardUid>,
+    latch: Option<(CardUid, i32, bool)>,
+) -> i32 {
     use crate::hooks::ValueProps;
     let Some(card) = card_source else {
         return 0;
@@ -1623,7 +1650,7 @@ pub fn stretch_block_bonus(
     if !props.contains(ValueProps::MOVE) || props.contains(ValueProps::UNPOWERED) {
         return 0;
     }
-    match fool(state).and_then(|f| f.stretch_latch) {
+    match latch {
         // v0.114.0 `StretchPower.ModifyBlockAdditive` returns
         // `amountWhenCardStarted` (the latch), not the live `Amount`.
         Some((latched, started, _)) if latched == card => {
@@ -1651,6 +1678,18 @@ pub fn stretch_block_bonus(
 /// nothing is latched.
 #[must_use]
 pub fn stretch_preview_state(state: &CombatState, card: CardUid) -> Option<CombatState> {
+    let latch = stretch_preview_latch(state, card)?;
+    let mut staged = state.clone();
+    fool_mut(&mut staged).stretch_latch = Some(latch);
+    Some(staged)
+}
+
+/// The latch [`stretch_preview_state`] would stage for `card`'s preview, or
+/// `None` when it would not stage one (no Stretch, a play already latched, or
+/// `card` gains no Block). Lets the calc kernel answer the preview without
+/// the clone ([`crate::calc::Overrides::stretch_preview`]).
+#[must_use]
+pub fn stretch_preview_latch(state: &CombatState, card: CardUid) -> Option<(CardUid, i32, bool)> {
     let amount = state.player_power_amount(PowerKind::Stretch);
     if amount <= 0
         || fool(state).is_some_and(|f| f.stretch_latch.is_some())
@@ -1658,9 +1697,7 @@ pub fn stretch_preview_state(state: &CombatState, card: CardUid) -> Option<Comba
     {
         return None;
     }
-    let mut staged = state.clone();
-    fool_mut(&mut staged).stretch_latch = Some((card, amount, false));
-    Some(staged)
+    Some((card, amount, false))
 }
 
 /// Record that the latched play's block took the Stretch bonus

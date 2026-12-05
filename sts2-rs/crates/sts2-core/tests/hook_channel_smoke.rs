@@ -605,7 +605,11 @@ fn after_potion_used_listener_fires() {
 }
 
 static C_MODIFY_DAMAGE_MULT: AtomicUsize = AtomicUsize::new(0);
-fn listener_modify_damage_multiplicative(_state: &CombatState, _ctx: &DamageCtx) -> DamageMul {
+fn listener_modify_damage_multiplicative(
+    _state: &CombatState,
+    _ctx: &DamageCtx,
+    _src: sts2_core::calc::CardSource,
+) -> DamageMul {
     C_MODIFY_DAMAGE_MULT.fetch_add(1, Ordering::SeqCst);
     DamageMul::ONE
 }

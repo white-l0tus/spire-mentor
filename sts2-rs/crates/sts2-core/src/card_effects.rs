@@ -611,24 +611,31 @@ pub fn gain_block_player(state: &mut CombatState, base: i32) -> i32 {
 /// next-turn block must carry Dexterity/Frail too (`Glitterstream.cs:33-39`).
 #[must_use]
 pub fn modify_player_block_move(state: &CombatState, base: i32) -> i32 {
-    let ctx = BlockCtx {
+    crate::calc::block(state, base, &player_block_move_query())
+}
+
+/// The [`crate::calc::BlockQuery`] behind [`modify_player_block_move`]: the
+/// player's powered (`Move`) block with the resolving card as its source.
+#[must_use]
+pub fn player_block_move_query() -> crate::calc::BlockQuery {
+    crate::calc::BlockQuery {
+        src: crate::calc::Src::legacy_resolving(CreatureRef::Player),
         target: CreatureRef::Player,
         props: ValueProps::MOVE,
-        card_source: resolving_card_uid(state),
-    };
-    hooks::modify_block(state, base, &ctx)
+        mode: crate::calc::CalcMode::Exec,
+    }
 }
 
 /// [`hooks::modify_block_is_positive`] for the player's powered card block,
 /// with the same ctx as [`modify_player_block_move`].
 #[must_use]
 pub fn player_block_move_is_positive(state: &CombatState, base: i32) -> bool {
-    let ctx = BlockCtx {
-        target: CreatureRef::Player,
-        props: ValueProps::MOVE,
-        card_source: resolving_card_uid(state),
-    };
-    hooks::modify_block_is_positive(state, base, &ctx)
+    crate::calc::block_parts(
+        state,
+        &player_block_move_query(),
+        &crate::calc::Overrides::NONE,
+    )
+    .is_positive(base)
 }
 
 /// C# `PowerCmd.Apply` with a decimal amount in (0, 1): non-zero, so it

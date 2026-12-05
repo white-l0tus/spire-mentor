@@ -1098,7 +1098,11 @@ relic_hook_channel!(
     lookup_modify_damage_multiplicative,
     listeners_modify_damage_multiplicative,
     is_empty_modify_damage_multiplicative,
-    fn(&CombatState, ctx: &crate::hooks::DamageCtx) -> crate::hooks::DamageMul
+    fn(
+        &CombatState,
+        ctx: &crate::hooks::DamageCtx,
+        src: crate::calc::CardSource,
+    ) -> crate::hooks::DamageMul
 );
 
 relic_hook_channel!(
@@ -3813,6 +3817,17 @@ pub fn dispatch_modify_damage_multiplicative(
     state: &CombatState,
     ctx: &crate::hooks::DamageCtx,
 ) -> crate::hooks::DamageMul {
+    dispatch_modify_damage_multiplicative_src(state, ctx, crate::calc::CardSource::Resolving)
+}
+
+/// [`dispatch_modify_damage_multiplicative`] with the hit's card source `src`
+/// handed to every listener (Pen Nib reads it). The calc kernel's damage fold
+/// calls this; the source-less form above is the legacy implicit source.
+pub fn dispatch_modify_damage_multiplicative_src(
+    state: &CombatState,
+    ctx: &crate::hooks::DamageCtx,
+    src: crate::calc::CardSource,
+) -> crate::hooks::DamageMul {
     if is_empty_modify_damage_multiplicative() {
         return crate::hooks::DamageMul::ONE;
     }
@@ -3828,7 +3843,7 @@ pub fn dispatch_modify_damage_multiplicative(
         OwnedChannel::ModifyDamageMultiplicative,
         state,
     ) {
-        acc = acc.compose(f(state, ctx));
+        acc = acc.compose(f(state, ctx, src));
     }
     acc
 }

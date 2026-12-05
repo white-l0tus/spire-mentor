@@ -67,6 +67,8 @@ pub mod card_mechanics;
 /// v0.113.0 The Fool: arrows, Impaled, Aim latch, melody tracking.
 pub mod fool;
 pub mod hooks;
+/// Read-only damage / block / HP-loss calculation kernel (plan §3.5.2).
+pub mod calc;
 pub mod host_profile;
 pub use host_profile::{HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
 

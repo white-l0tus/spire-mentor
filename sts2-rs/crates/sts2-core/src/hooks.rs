@@ -56,6 +56,7 @@ use crate::cards::{CardId, CardTags};
 use crate::relic_effects::channels::{
     fold_if_live, relic_channel_live, relic_guarded_channel_live, GuardedChannel, PlannedChannel,
 };
+use crate::calc::CardSource;
 use crate::{CardUid, CombatState, CreatureUid, PowerKind, PowerUid, RelicUid, Side};
 use smallvec::SmallVec;
 
@@ -2979,6 +2980,14 @@ pub fn doom_kill(state: &mut CombatState, target: CreatureRef) {
 /// resolved cost (C# `ResourceInfo.EnergyValue`), while C# auto-plays report
 /// `EnergySpent = 0` (`Commands/CardCmd.cs:124-126`); read
 /// [`crate::TurnEvents::resolving_auto_play`] for the latter.
+///
+/// **Card source (Phase 1.1).** The card half of the source travels BESIDE
+/// this ctx as a [`crate::calc::CardSource`] through the fold
+/// ([`damage_parts_kernel`]); every arm that reads the hit's card reads it
+/// there. This struct and its `Default` are unchanged, and every call site
+/// that builds one gets [`crate::calc::CardSource::Resolving`] — the
+/// historical `resolving_card_uid` read. A stated source goes through
+/// [`crate::calc::DamageQuery`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DamageCtx {
     /// Creature dealing the damage (Python's `dealer`). May coincide with
@@ -3841,7 +3850,7 @@ fn modify_damage_additive_with_owner(
 ) -> i32 {
     match listener {
         ListenerRef::Power(uid) => state.powers.get_by_id(uid.0).map_or(0, |power| {
-            power_modify_damage_additive(state, power, owner, ctx)
+            power_modify_damage_additive(state, power, owner, ctx, CardSource::Resolving)
         }),
         // No relic-side additive damage modifiers in P2-2.
         ListenerRef::Relic(_) => 0,
@@ -3853,11 +3862,15 @@ fn modify_damage_additive_with_owner(
 /// be the dealer, the target, or (Calcify) the player when the dealer is the
 /// player's Osty, which is what lets [`modify_damage_parts`] skip the rows of
 /// every other creature.
+///
+/// `src` is the hit's card source ([`CardSource`]); the per-listener public
+/// wrappers pass [`CardSource::Resolving`], the historical implicit source.
 fn power_modify_damage_additive(
     state: &CombatState,
     power: &crate::Power,
     owner: Option<CreatureRef>,
     ctx: &DamageCtx,
+    src: CardSource,
 ) -> i32 {
     match power.kind {
         PowerKind::Strength => {
@@ -3887,8 +3900,7 @@ fn power_modify_damage_additive(
             // Bead `sts2-rs-6049l` / `sts2-rs-vigor-cmd`.
             if owner == Some(ctx.dealer) && ctx.props.is_powered() {
                 match state.player.vigor_latch_card {
-                    Some(latched)
-                        if crate::card_effects::resolving_card_uid(state) != Some(latched) =>
+                    Some(latched) if src.uid(state) != Some(latched) =>
                     {
                         0
                     }
@@ -3909,14 +3921,12 @@ fn power_modify_damage_additive(
             if owner == Some(ctx.dealer)
                 && ctx.props.is_powered()
                 && ctx.props.contains(ValueProps::FROM_ARROW)
-                && !crate::fool::aim_blocked_for_source(state)
+                && !crate::fool::aim_blocked_for_card_source(state, src)
             {
-                if crate::card_effects::originating_card_id(state)
-                    == Some(crate::cards::CardId::HeavyShot)
-                {
+                if src.inst(state).map(|c| c.card_id) == Some(crate::cards::CardId::HeavyShot) {
                     // v0.114.0 `HeavyShot.cs`: `AimMultiplier` 3 (+1).
                     let mult = if state.game_version >= crate::GameVersion::V0_114_0 {
-                        if crate::card_effects::resolving_card_upgraded(state) {
+                        if src.inst(state).is_some_and(|c| c.upgraded) {
                             4
                         } else {
                             3
@@ -3982,8 +3992,10 @@ fn power_modify_damage_additive(
             // through (Defect fuzz seed 623, Mayhem -> 2-cost FlakCannon).
             let auto_play = state.combat_log.resolving_auto_play
                 && state.game_version < crate::GameVersion::V0_113_0;
-            match crate::card_effects::resolving_card_inst(state) {
-                Some(card) if !card.is_x_cost() && (auto_play || card.energy_spent == 0) => {
+            match src.inst(state) {
+                Some(card)
+                    if !card.is_x_cost() && (auto_play || src.energy_spent_of(card) == 0) =>
+                {
                     power.amount
                 }
                 _ => 0,
@@ -4000,7 +4012,7 @@ fn power_modify_damage_additive(
             // the exact analogue of C#'s `CardPlaysFinished` count == 0.
             if owner == Some(ctx.dealer)
                 && ctx.props.is_powered()
-                && active_card_is_shiv(state)
+                && active_card_is_shiv(state, src)
                 && state.player.shivs_played_this_turn == 0
             {
                 power.amount
@@ -4019,7 +4031,7 @@ fn power_modify_damage_additive(
             // The `is_powered` guard means Unpowered damage (Speedster /
             // poison / Shiv-tagged enchant procs that aren't attacks)
             // never picks up the bonus even when a Shiv sits in Play.
-            if owner == Some(ctx.dealer) && ctx.props.is_powered() && active_card_is_shiv(state) {
+            if owner == Some(ctx.dealer) && ctx.props.is_powered() && active_card_is_shiv(state, src) {
                 power.amount
             } else {
                 0
@@ -4051,8 +4063,8 @@ fn power_modify_damage_additive(
 /// the `AccuracyPower` `modify_damage_additive` arm to gate the Shiv-only
 /// bonus while `DamageCtx` still lacks a `card_source` slot. Returns `false`
 /// when the Play pile is empty (damage dealt outside a card play).
-fn active_card_is_shiv(state: &CombatState) -> bool {
-    crate::card_effects::resolving_card_inst(state)
+fn active_card_is_shiv(state: &CombatState, src: CardSource) -> bool {
+    src.inst(state)
         .is_some_and(|c| c.tags.contains(crate::cards::CardTag::Shiv))
 }
 /// Per-listener `modify_damage_multiplicative` dispatch. Discriminates on
@@ -4107,13 +4119,13 @@ fn modify_damage_multiplicative_with_owner(
             .powers
             .get_by_id(uid.0)
             .map_or(DamageMul::ONE, |power| {
-                power_modify_damage_multiplicative(state, power, owner, ctx)
+                power_modify_damage_multiplicative(state, power, owner, ctx, CardSource::Resolving)
             }),
         ListenerRef::Relic(uid) => {
             let Some(relic) = state.relics.iter().find(|r| !r.is_melted && r.id == uid.0) else {
                 return DamageMul::ONE;
             };
-            relic_modify_damage_multiplicative(state, relic, owner, ctx)
+            relic_modify_damage_multiplicative(state, relic, owner, ctx, CardSource::Resolving)
         }
     }
 }
@@ -4127,6 +4139,7 @@ fn power_modify_damage_multiplicative(
     power: &crate::Power,
     owner: Option<CreatureRef>,
     ctx: &DamageCtx,
+    src: CardSource,
 ) -> DamageMul {
     match power.kind {
         // v0.113.0 Fool multipliers (decomp `Models.Powers/*Power.cs`).
@@ -4260,7 +4273,7 @@ fn power_modify_damage_multiplicative(
             // equal the hit target. Bead `sts2-rs-jxz`.
             if owner == Some(ctx.target)
                 && ctx.props.is_powered()
-                && crate::card_effects::originating_card_id(state)
+                && src.inst(state).map(|c| c.card_id)
                     == Some(crate::cards::CardId::SovereignBlade)
             {
                 DamageMul::new(2, 1)
@@ -4288,7 +4301,7 @@ fn power_modify_damage_multiplicative(
             if owner != Some(ctx.target) || power.amount <= 0 || !ctx.props.is_powered() {
                 return DamageMul::ONE;
             }
-            if crate::card_effects::originating_card_id(state) == Some(CardId::Hang) {
+            if src.inst(state).map(|c| c.card_id) == Some(CardId::Hang) {
                 DamageMul::new(i64::from(power.amount), 1)
             } else {
                 DamageMul::ONE
@@ -4681,7 +4694,8 @@ fn power_modify_damage_multiplicative(
             // it, the Tesla Coil Uproar auto-plays is not tripled (Defect
             // quick seed 591). `counter` holds the latched card uid, 0 = none.
             let latched_elsewhere = power.counter != 0
-                && crate::card_effects::resolving_card_uid(state)
+                && src
+                    .uid(state)
                     .is_none_or(|c| i64::from(c.0.get()) != i64::from(power.counter));
             if (owner == Some(ctx.dealer) || osty_card_hit)
                 && ctx.props.is_powered()
@@ -4706,6 +4720,7 @@ fn relic_modify_damage_multiplicative(
     relic: &crate::Relic,
     owner: Option<CreatureRef>,
     ctx: &DamageCtx,
+    src: CardSource,
 ) -> DamageMul {
     // Bead `sts2-rs-35lor`: per-RelicKind multiplicative damage
     // mods. Mirrors Python `shop_event.py` listener bodies.
@@ -4764,7 +4779,8 @@ fn relic_modify_damage_multiplicative(
             if owner != Some(ctx.dealer) || !ctx.props.is_powered() {
                 return DamageMul::ONE;
             }
-            let is_minion = crate::card_effects::resolving_card_inst(state)
+            let is_minion = src
+                .inst(state)
                 .is_some_and(|c| c.has_tag(crate::cards::CardTag::Minion));
             if is_minion {
                 DamageMul::DOUBLE
@@ -12744,11 +12760,37 @@ fn for_each_power_owned_by(
 /// dealer, the target and, when the dealer is the player's Osty, the player.
 /// Each stage's arm runs only for the kinds in its arm mask; every other kind
 /// falls to the arm's `_ =>` identity.
+#[cfg(test)]
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn damage_power_stage(
     state: &CombatState,
     ctx: &DamageCtx,
+    run_add: bool,
+    run_mul: bool,
+    run_cap: bool,
+) -> (i32, DamageMul, i32) {
+    damage_power_stage_src::<false>(
+        state,
+        ctx,
+        CardSource::Resolving,
+        &crate::calc::Overrides::NONE,
+        run_add,
+        run_mul,
+        run_cap,
+    )
+}
+
+/// [`damage_power_stage`] with an explicit card source and, when `OV`, the
+/// observation [`crate::calc::Overrides`] (player powers seen at amount 0).
+/// `OV = false` compiles the override out of the execution path.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn damage_power_stage_src<const OV: bool>(
+    state: &CombatState,
+    ctx: &DamageCtx,
+    src: CardSource,
+    ov: &crate::calc::Overrides,
     run_add: bool,
     run_mul: bool,
     run_cap: bool,
@@ -12760,13 +12802,23 @@ fn damage_power_stage(
         owner == ctx.dealer || owner == ctx.target || (osty_dealer && owner == CreatureRef::Player)
     };
     for_each_power_owned_by(state, wanted, |power, owner| {
+        let zeroed;
+        let power = if OV
+            && owner == CreatureRef::Player
+            && ov.zero_player_powers.contains(power.kind)
+        {
+            zeroed = crate::Power { amount: 0, ..*power };
+            &zeroed
+        } else {
+            power
+        };
         let owner = Some(owner);
         if run_add && MODIFY_DAMAGE_ADDITIVE_KINDS.contains(power.kind) {
-            additive =
-                additive.saturating_add(power_modify_damage_additive(state, power, owner, ctx));
+            additive = additive
+                .saturating_add(power_modify_damage_additive(state, power, owner, ctx, src));
         }
         if run_mul && MODIFY_DAMAGE_MULTIPLICATIVE_ARMS.contains(power.kind) {
-            mul = mul.compose(power_modify_damage_multiplicative(state, power, owner, ctx));
+            mul = mul.compose(power_modify_damage_multiplicative(state, power, owner, ctx, src));
         }
         if run_cap && MODIFY_DAMAGE_CAP_KINDS.contains(power.kind) {
             cap = cap.min(power_modify_damage_cap(
@@ -12778,21 +12830,42 @@ fn damage_power_stage(
         }
     });
     #[cfg(debug_assertions)]
-    assert_eq!(
-        (additive, mul, cap),
-        damage_power_stage_unscoped(state, ctx, run_add, run_mul, run_cap),
-        "the owner-scoped damage fold disagrees with the full power walk"
-    );
+    if !OV && src == CardSource::Resolving {
+        assert_eq!(
+            (additive, mul, cap),
+            damage_power_stage_unscoped(state, ctx, run_add, run_mul, run_cap),
+            "the owner-scoped damage fold disagrees with the full power walk"
+        );
+    }
     (additive, mul, cap)
 }
 
 /// [`modify_block`]'s power stage, `(additive, power_mul)`: one
 /// [`for_each_power_owned_by`] walk over the block target's rows — see
 /// [`damage_power_stage`].
+#[cfg(test)]
+fn block_power_stage(state: &CombatState, ctx: &BlockCtx) -> (i32, DamageMul) {
+    block_power_stage_ov::<false>(state, ctx, &crate::calc::Overrides::NONE)
+}
+
+/// [`block_power_stage`] with, when `OV`, the observation
+/// [`crate::calc::Overrides`]: player powers seen at amount 0, and a Stretch
+/// preview latch ([`crate::fool::stretch_preview_latch`]).
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn block_power_stage(state: &CombatState, ctx: &BlockCtx) -> (i32, DamageMul) {
+fn block_power_stage_ov<const OV: bool>(
+    state: &CombatState,
+    ctx: &BlockCtx,
+    ov: &crate::calc::Overrides,
+) -> (i32, DamageMul) {
     let (mut additive, mut mul) = (0i32, DamageMul::ONE);
+    // `Some(latch)`: the Stretch arm reads this latch instead of the state's.
+    let stretch_latch = if OV && ov.stretch_preview {
+        ctx.card_source
+            .and_then(|card| crate::fool::stretch_preview_latch(state, card))
+    } else {
+        None
+    };
     // Block a player card gives a co-op teammate also reads the player's
     // Dexterity (see the `PowerKind::Dexterity` arm).
     let card_to_teammate = matches!(ctx.target, CreatureRef::Ally(_)) && ctx.card_source.is_some();
@@ -12800,8 +12873,26 @@ fn block_power_stage(state: &CombatState, ctx: &BlockCtx) -> (i32, DamageMul) {
         state,
         |owner| owner == ctx.target || (card_to_teammate && owner == CreatureRef::Player),
         |power, owner| {
+            let zeroed;
+            let power = if OV
+                && owner == CreatureRef::Player
+                && ov.zero_player_powers.contains(power.kind)
+            {
+                zeroed = crate::Power { amount: 0, ..*power };
+                &zeroed
+            } else {
+                power
+            };
             let owner = Some(owner);
-            if MODIFY_BLOCK_ADDITIVE_ARMS.contains(power.kind) {
+            if OV && power.kind == PowerKind::Stretch && stretch_latch.is_some() {
+                additive = additive.saturating_add(crate::fool::stretch_block_bonus_with_latch(
+                    state,
+                    power.amount,
+                    ctx.props,
+                    ctx.card_source,
+                    stretch_latch,
+                ));
+            } else if MODIFY_BLOCK_ADDITIVE_ARMS.contains(power.kind) {
                 additive =
                     additive.saturating_add(power_modify_block_additive(state, power, owner, ctx));
             }
@@ -12811,11 +12902,13 @@ fn block_power_stage(state: &CombatState, ctx: &BlockCtx) -> (i32, DamageMul) {
         },
     );
     #[cfg(debug_assertions)]
-    assert_eq!(
-        (additive, mul),
-        block_power_stage_unscoped(state, ctx),
-        "the owner-scoped block fold disagrees with the full power walk"
-    );
+    if !OV {
+        assert_eq!(
+            (additive, mul),
+            block_power_stage_unscoped(state, ctx),
+            "the owner-scoped block fold disagrees with the full power walk"
+        );
+    }
     (additive, mul)
 }
 
@@ -13114,15 +13207,23 @@ pub(crate) fn modify_damage_with_relic_additive_inline(
 ) -> i32 {
     let mut parts = modify_damage_parts_inline(state, ctx);
     parts.additive = parts.additive.saturating_add(relic_additive);
-    let cap = parts.cap;
+    damage_parts_apply(&parts, base_damage)
+}
 
+/// The base-dependent tail of the damage pipeline over already-folded
+/// `parts`: single floor, cap, clamp at 0. Shared by the per-hit path and
+/// [`crate::calc::damage`].
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[must_use]
+pub(crate) fn damage_parts_apply(parts: &DamageParts, base_damage: i32) -> i32 {
     // Steps 1-3: additive (Strength, Vigor, ...) and multiplicative, with the
     // card enchantment's stage first, then a single floor at the end via
     // div_euclid (matches math.floor).
-    let after_mul = damage_parts_floor(&parts, base_damage);
+    let after_mul = damage_parts_floor(parts, base_damage);
 
     // Step 4: cap (Intangible's `min(damage, 1)`-ish).
-    let after_cap = after_mul.min(cap);
+    let after_cap = after_mul.min(parts.cap);
 
     // Step 5: clamp to non-negative. Python writes `max(0, math.floor(...))`.
     after_cap.max(0)
@@ -13144,6 +13245,22 @@ pub fn modify_damage_parts(state: &CombatState, ctx: &DamageCtx) -> DamageParts 
 #[allow(clippy::inline_always)]
 #[inline(always)]
 fn modify_damage_parts_inline(state: &CombatState, ctx: &DamageCtx) -> DamageParts {
+    damage_parts_kernel::<false>(state, ctx, CardSource::Resolving, &crate::calc::Overrides::NONE)
+}
+
+/// The damage fold itself — the [`crate::calc::damage_parts`] kernel. Every
+/// damage-modifier path runs this one body: the legacy wrappers with
+/// `src = CardSource::Resolving` and no overrides (`OV = false`, which
+/// compiles the override handling out), the calc queries with their own
+/// source. Each read of the hit's card source goes through `src`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn damage_parts_kernel<const OV: bool>(
+    state: &CombatState,
+    ctx: &DamageCtx,
+    src: CardSource,
+    ov: &crate::calc::Overrides,
+) -> DamageParts {
     // Single-pass listener fold. The additive sum, the multiplicative
     // composition, and the cap-min are three independent accumulators,
     // so we walk `iter_power_listeners` / `iter_relic_listeners` ONCE
@@ -13195,7 +13312,8 @@ fn modify_damage_parts_inline(state: &CombatState, ctx: &DamageCtx) -> DamagePar
         // Lethality) the player when its Osty deals the hit, each stage's arm
         // only for the kinds it has an arm for — bit-identical, see
         // [`damage_power_stage`].
-        (additive, power_mul, cap) = damage_power_stage(state, ctx, run_add, run_mul, run_cap);
+        (additive, power_mul, cap) =
+            damage_power_stage_src::<OV>(state, ctx, src, ov, run_add, run_mul, run_cap);
     }
     // Relic walk, multiplicative channel only. A relic's additive arm is
     // `ListenerRef::Relic(_) => 0` and its cap arm `=> i32::MAX`, so folding
@@ -13209,15 +13327,15 @@ fn modify_damage_parts_inline(state: &CombatState, ctx: &DamageCtx) -> DamagePar
             relic,
             Some(CreatureRef::Player),
             ctx,
+            src,
         ));
     }
 
     // Enchantment additive (`Sharp`/`Momentum`/`Vigorous`/`Inky`). C# threads
     // this through the attack's `cardSource` (`EnchantDamageAdditive`); the
-    // Rust damage path has no `DamageCtx.card_source`, so we read the player's
-    // currently-resolving card from the top of the play pile — the same
-    // convention `card_effects::originating_card_id` and the block pipeline
-    // already use. Gated to player-dealt damage; enemy attacks never carry a
+    // kernel reads it off `src` — on the legacy path
+    // (`CardSource::Resolving`) the player's currently-resolving card, the
+    // same convention `card_effects::originating_card_id` uses. Gated to player-dealt damage; enemy attacks never carry a
     // player card source. Bead `sts2-rs-enchant-damage-additive` (PARITY136).
     // The multiplicative enchantments (Favored/Instinct → 2×, Corrupted → 1.5×)
     // are wired alongside the additive below via `enchant_damage_multiplicative_x100`,
@@ -13237,7 +13355,7 @@ fn modify_damage_parts_inline(state: &CombatState, ctx: &DamageCtx) -> DamagePar
     // multiplies the whole `base + additive`, so it rides `mul` only.
     let mut card_mul = DamageMul::ONE;
     if dealt_by_player_or_osty {
-        if let Some(card) = crate::card_effects::resolving_card_inst(state) {
+        if let Some(card) = src.inst(state) {
             // An unenchanted card (the usual case) contributes the identities:
             // every term of `enchant_damage_additive_for` reads an enchantment
             // stack, which is 0, and `enchant_damage_multiplicative_x100` is
@@ -13296,7 +13414,7 @@ fn modify_damage_parts_inline(state: &CombatState, ctx: &DamageCtx) -> DamagePar
     // `sts2-rs-mcsra` (relic-side parallel to `y81a` block-side). J01b: a
     // dead channel composes the identity.
     let relic_mul = if relic_channel_live(state, PlannedChannel::ModifyDamageMultiplicative) {
-        crate::relic_effects::dispatch_modify_damage_multiplicative(state, ctx)
+        crate::relic_effects::dispatch_modify_damage_multiplicative_src(state, ctx, src)
     } else {
         DamageMul::ONE
     };
@@ -13541,7 +13659,13 @@ pub fn damage_modifier_breakdown(
     for relic in state.relics.iter().filter(|relic| !relic.is_melted) {
         let listener = ListenerRef::Relic(RelicUid(relic.id));
         let additive = modify_damage_additive(state, listener, ctx);
-        let mul = relic_modify_damage_multiplicative(state, relic, Some(CreatureRef::Player), ctx);
+        let mul = relic_modify_damage_multiplicative(
+            state,
+            relic,
+            Some(CreatureRef::Player),
+            ctx,
+            CardSource::Resolving,
+        );
         let cap = modify_damage_cap(state, listener, ctx);
         named_add = named_add.saturating_add(additive);
         named_mul = named_mul.compose(mul);
@@ -13737,6 +13861,23 @@ pub fn modify_block_is_positive(state: &CombatState, base_block: i32, ctx: &Bloc
 /// [`modify_block`] before its single floor: the additive total and the
 /// composed multiplier.
 fn modify_block_parts(state: &CombatState, base_block: i32, ctx: &BlockCtx) -> (i32, DamageMul) {
+    let parts = block_parts_kernel::<false>(state, ctx, &crate::calc::Overrides::NONE);
+    // Step 1: additive (Dexterity, ...).
+    (base_block.saturating_add(parts.additive), parts.mul)
+}
+
+/// The block fold itself — the [`crate::calc::block_parts`] kernel: the
+/// additive total and the composed multiplier, before the base. The block
+/// pipeline already reads its card source from `ctx.card_source` only, so no
+/// separate source travels here. `OV = false` compiles the observation
+/// [`crate::calc::Overrides`] out of the execution path.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn block_parts_kernel<const OV: bool>(
+    state: &CombatState,
+    ctx: &BlockCtx,
+    ov: &crate::calc::Overrides,
+) -> crate::calc::BlockParts {
     // Single-pass listener fold (additive sum + multiplicative compose are
     // independent accumulators). Walks `iter_power_listeners` /
     // `iter_relic_listeners` once each instead of twice (the prior
@@ -13769,7 +13910,7 @@ fn modify_block_parts(state: &CombatState, base_block: i32, ctx: &BlockCtx) -> (
     if run_powers {
         // One walk over the block target's rows, each stage's arm only for the
         // kinds it has an arm for — bit-identical, see [`block_power_stage`].
-        (additive, power_mul) = block_power_stage(state, ctx);
+        (additive, power_mul) = block_power_stage_ov::<OV>(state, ctx, ov);
     }
     // Relic walk, multiplicative channel only: a relic's additive arm is
     // `ListenerRef::Relic(_) => 0`, and every relic outside
@@ -13808,9 +13949,6 @@ fn modify_block_parts(state: &CombatState, base_block: i32, ctx: &BlockCtx) -> (
         }
     }
 
-    // Step 1: additive (Dexterity, ...).
-    let after_add = base_block.saturating_add(additive);
-
     // Step 2: compose the relic-side registry multiplicative fold after the
     // power+listener fold, preserving the prior `power_mul.compose(relic_mul)`
     // order so a listener registered through
@@ -13831,7 +13969,7 @@ fn modify_block_parts(state: &CombatState, base_block: i32, ctx: &BlockCtx) -> (
         }
         _ => mul,
     };
-    (after_add, mul)
+    crate::calc::BlockParts { additive, mul }
 }
 
 /// Power kinds with a non-default arm in [`modify_block_additive`]
@@ -36965,7 +37103,7 @@ mod power_hook_liveness {
 /// pair, compared bit for bit (`DamageMul` numerator AND denominator) with the
 /// unscoped walk. Debug builds also compare inside every fold call.
 #[cfg(test)]
-mod owner_scoped_power_folds {
+pub(crate) mod owner_scoped_power_folds {
     use super::{
         block_power_stage, block_power_stage_unscoped, damage_power_stage,
         damage_power_stage_unscoped, for_each_power_owned_by, hp_lost_power_stage,
@@ -36979,9 +37117,9 @@ mod owner_scoped_power_folds {
     /// The player's mirror creature.
     const MIRROR: u32 = 1;
     /// The player's Osty: in `creatures`, never in `enemy_uids`.
-    const OSTY: u32 = 9;
+    pub(crate) const OSTY: u32 = 9;
 
-    const PROPS: [ValueProps; 4] = [
+    pub(crate) const PROPS: [ValueProps; 4] = [
         ValueProps::NONE,
         ValueProps::MOVE,
         ValueProps::UNPOWERED,
@@ -36989,10 +37127,10 @@ mod owner_scoped_power_folds {
     ];
 
     /// splitmix64: a deterministic stream without a dev-dependency.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = self.0;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -37000,11 +37138,11 @@ mod owner_scoped_power_folds {
             z ^ (z >> 31)
         }
 
-        fn below(&mut self, n: u32) -> u32 {
+        pub(crate) fn below(&mut self, n: u32) -> u32 {
             u32::try_from(self.next() % u64::from(n)).unwrap()
         }
 
-        fn coin(&mut self) -> bool {
+        pub(crate) fn coin(&mut self) -> bool {
             self.next() & 1 == 1
         }
     }
@@ -37014,7 +37152,7 @@ mod owner_scoped_power_folds {
     }
 
     /// Every kind any of the three folds names, plus three that none does.
-    fn fold_kinds() -> Vec<PowerKind> {
+    pub(crate) fn fold_kinds() -> Vec<PowerKind> {
         let named = super::MODIFY_DAMAGE_ADDITIVE_KINDS
             .union(super::MODIFY_DAMAGE_MULTIPLICATIVE_KINDS)
             .union(super::MODIFY_DAMAGE_CAP_KINDS)
@@ -37093,7 +37231,7 @@ mod owner_scoped_power_folds {
     /// A random state over the walk's edge cases, and the creatures to try as
     /// dealer and target: the player, nobody, each enemy, the Osty, the
     /// mirror's own uid as an enemy (the label `damage.rs` uses), the ally.
-    fn random_state(rng: &mut Rng, kinds: &[PowerKind]) -> (CombatState, Vec<CreatureRef>) {
+    pub(crate) fn random_state(rng: &mut Rng, kinds: &[PowerKind]) -> (CombatState, Vec<CreatureRef>) {
         let mut state = CombatState {
             round: 1 + u16::try_from(rng.below(3)).unwrap(),
             ..CombatState::default()
@@ -37195,10 +37333,18 @@ mod owner_scoped_power_folds {
         for_each_power_owned_by(state, wanted, |power, owner| {
             let owner = Some(owner);
             additive = additive.saturating_add(super::power_modify_damage_additive(
-                state, power, owner, ctx,
+                state,
+                power,
+                owner,
+                ctx,
+                super::CardSource::Resolving,
             ));
             mul = mul.compose(super::power_modify_damage_multiplicative(
-                state, power, owner, ctx,
+                state,
+                power,
+                owner,
+                ctx,
+                super::CardSource::Resolving,
             ));
             cap = cap.min(super::power_modify_damage_cap(
                 power,
