@@ -67,6 +67,8 @@ pub mod card_mechanics;
 /// v0.113.0 The Fool: arrows, Impaled, Aim latch, melody tracking.
 pub mod fool;
 pub mod hooks;
+pub mod host_profile;
+pub use host_profile::{HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
 
 // Phase 0 (bead sts2-rs-ose): parity-trace serialization. Output shape
 // mirrors `sts2_env.parity.bridge_replay.combat_state_to_bridge_state` from
@@ -5565,29 +5567,14 @@ pub struct CombatState {
     /// not the `min_select.max(1)` prefix of [`Self::autoplay_inline_resolve`].
     /// Raised and lowered inside one `apply()`; `false` at rest (not hashed).
     pub vakuu_selector: bool,
-    /// The host's turn-start picks are real screens (the C# headless host's
-    /// `STS2_INTERACTIVE_TURN_START_PICKS`, and the game): `EntropyPower`'s
-    /// `FromHand` select signals `SignalPlayerChoiceBegun` and pauses
-    /// `SetupPlayerTurn`, so `AfterSideTurnStart` (Furnace) and Plasma run
-    /// before the pick resolves (GH #1642). Off in parity mode, where the host
-    /// patches Entropy to auto-take synchronously. Set from
-    /// `RunState::has_agent_decisions` by the run→combat builder; constant
-    /// for the whole fight (not hashed).
-    pub interactive_turn_start_picks: bool,
-    /// The AlphaDefect headless host's turn-start order: a setup pick does not
-    /// pause `StartTurn`, so `AfterSideTurnStart` and Plasma wait for the pick
-    /// (and the rest of `SetupPlayerTurn`) instead of running while the screen
-    /// is open ([`crate::combat_loop`]'s setup-pause fire). Off for the game's
-    /// own order. Set from `RunState::host_defers_side_turn_start` by the
-    /// run→combat builder; constant for the fight (not hashed).
-    pub defer_side_turn_start_on_pick: bool,
-    /// The AlphaDefect headless host runs with `TestMode.IsOn`, so the few
-    /// combat branches that read it take the test-mode path: Rolling Boulder
-    /// hits every enemy in one `CreatureCmd.Damage` (`RollingBoulderPower.cs`
-    /// `TestMode.IsOn` branch) instead of one call per enemy as the boulder
-    /// rolls. Off for the game's own order. Set from `RunState::host_test_mode`
-    /// by the run→combat builder; constant for the fight (not hashed).
-    pub host_test_mode: bool,
+    /// The host semantics this fight runs under (turn-start pick timing,
+    /// `TestMode`, interactive turn-start picks, ...): see
+    /// [`HostProfile`]. Set once from
+    /// [`RunState::combat_host_profile`](crate::RunState::combat_host_profile)
+    /// by the run→combat builder; constant for the whole fight (not hashed).
+    /// Replaces the former `interactive_turn_start_picks`,
+    /// `defer_side_turn_start_on_pick` and `host_test_mode` bools.
+    pub host: HostProfile,
     pub combat_log: TurnEvents,
 
     /// Cards stolen from the run deck this combat by `SwipePower` thieves
@@ -5893,9 +5880,7 @@ impl Clone for CombatState {
             pending_autoplay_resume,
             autoplay_inline_resolve,
             vakuu_selector,
-            interactive_turn_start_picks,
-            defer_side_turn_start_on_pick,
-            host_test_mode,
+            host,
             combat_log,
             swipe_stolen,
             deck_link,
@@ -5959,9 +5944,7 @@ impl Clone for CombatState {
             pending_autoplay_resume: pending_autoplay_resume.clone(),
             autoplay_inline_resolve: *autoplay_inline_resolve,
             vakuu_selector: *vakuu_selector,
-            interactive_turn_start_picks: *interactive_turn_start_picks,
-            defer_side_turn_start_on_pick: *defer_side_turn_start_on_pick,
-            host_test_mode: *host_test_mode,
+            host: *host,
             combat_log: combat_log.clone(),
             swipe_stolen: clone_vec_or_empty(swipe_stolen),
             deck_link: *deck_link,
@@ -6046,9 +6029,7 @@ impl Default for CombatState {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: HostProfile::GAME,
             combat_log: TurnEvents::default(),
             swipe_stolen: Vec::new(),
             deck_link: None,

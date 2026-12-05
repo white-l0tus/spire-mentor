@@ -6884,7 +6884,7 @@ impl RunManager {
                 picks.sort_by_key(|&(orig, _)| orig);
                 // A host returning the selection in pick order (lockstep
                 // seed LS00848): equal entries keep that order instead.
-                if self.run_state.host_selections_in_pick_order
+                if self.run_state.host.selections_in_pick_order()
                     && !self.deferred_pick_order.is_empty()
                 {
                     let order = &self.deferred_pick_order;
@@ -12485,7 +12485,7 @@ mod tests {
     }
 
     /// A host that hands the pick-N selection back in PICK order (AlphaDefect
-    /// `RunSession`, `host_selections_in_pick_order`): C#'s stable `OrderBy`
+    /// `RunSession`, `HostProfile::selection_order`): C#'s stable `OrderBy`
     /// (`PaelsTooth.cs:83-88`) then keeps equal entries in that order.
     /// Lockstep seed LS00848 stashed an enchanted Strike at a different slot,
     /// so the post-combat roll returned another Strike. Off: offer order.
@@ -12500,7 +12500,11 @@ mod tests {
             let mut rm = RunManager::new(0, CharacterId::Ironclad);
             rm.run_state.interactive_card_removal = true;
             rm.run_state.deck_select_screens = true;
-            rm.run_state.host_selections_in_pick_order = flag;
+            rm.run_state.host.selection_order = if flag {
+                crate::SelectionOrder::Pick
+            } else {
+                crate::SelectionOrder::Offer
+            };
             rm.run_state.master_deck = vec![
                 card(1, crate::cards::CardId::StrikeIronclad),
                 card(2, crate::cards::CardId::StrikeIronclad),

@@ -3049,7 +3049,7 @@ fn after_side_turn_start_fires_during_the_foregone_conclusion_pause() {
     );
 }
 
-/// `CombatState::defer_side_turn_start_on_pick` (the AlphaDefect host's
+/// `HostProfile::side_turn_start_on_pick` (the AlphaDefect host's
 /// order): its selector does not pause `StartTurn`, so DemonForm's
 /// `AfterSideTurnStart` waits for the Foregone Conclusion pick and the rest
 /// of setup, then fires once (lockstep seeds LS00177, LS00311).
@@ -3060,7 +3060,7 @@ fn deferred_side_turn_start_waits_for_the_foregone_conclusion_pick() {
     crate::cards::dispatch::install_default_registry();
     let (mut state, _e) = fresh_state_with_enemy(200);
     let _ = state.init_player_creature();
-    state.defer_side_turn_start_on_pick = true;
+    state.host.side_turn_start_on_pick = sts2_core::SideTurnStartOnPick::Deferred;
     state.phase = sts2_core::CombatPhase::PlayerTurnStart;
     state.round = 2;
     apply_power_to_player(&mut state, PowerKind::ForegoneConclusion, 1);

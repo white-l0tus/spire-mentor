@@ -1294,7 +1294,7 @@ fn fire_side_turn_start_on_setup_pause(state: &mut CombatState, already_fired: b
     if already_fired {
         return true;
     }
-    if state.coop.seat_run.is_some() || state.defer_side_turn_start_on_pick {
+    if state.coop.seat_run.is_some() || state.host.defers_side_turn_start() {
         return false;
     }
     if !state.is_over {
@@ -2084,7 +2084,7 @@ fn run_after_player_turn_start_cluster(
                 // with no amount check.
                 crate::event_log::flash_player_power(state, crate::PowerKind::RollingBoulder);
                 if amount > 0 {
-                    if state.host_test_mode {
+                    if state.host.test_mode {
                         // TestMode's one `DoDamage` over every hittable enemy:
                         // its kills die after the last hit, so a Kaiser Crab
                         // arm's Crab Rage block comes too late for the other
@@ -2122,7 +2122,8 @@ fn run_after_player_turn_start_cluster(
                     let take = amount as usize;
                     let entropy = kind == crate::PowerKind::Entropy;
                     if entropy
-                        && (!state.interactive_turn_start_picks || state.player.hand.len() <= take)
+                        && (!state.host.interactive_turn_start_picks
+                            || state.player.hand.len() <= take)
                     {
                         let selected: smallvec::SmallVec<[crate::CardUid; 10]> =
                             state.player.hand.iter().take(take).copied().collect();
@@ -9459,8 +9460,10 @@ pub fn play_card(state: &mut CombatState, hand_index: u8, target: Option<u8>) ->
 /// `AfterDamageReceived` of the combat.
 #[inline]
 pub(crate) fn action_capture_possible(state: &CombatState) -> bool {
-    state.game_version >= crate::GameVersion::V0_114_0
-        && state.player.fool.is_some()
+    // The host / version / character half lives on `HostProfile` (Phase 1.3:
+    // moved there unchanged; Phase 1.4 generalises it to the generated
+    // suspend-potential listener sets for every character).
+    state.host.captures_in_place_selects(state)
         && state.enemy_side_capture.is_none()
         && state.combat_log.card_death_capture.is_none()
         && state.enemy_side_replay.is_none()

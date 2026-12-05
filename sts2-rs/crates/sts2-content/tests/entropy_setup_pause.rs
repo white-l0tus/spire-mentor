@@ -12,7 +12,7 @@
 //! Transforming first left no blade, and Furnace then forged a fresh one into
 //! the hand (Regent AP1000, v0.111.0).
 //!
-//! That is agent mode (`CombatState::interactive_turn_start_picks`, the host's
+//! That is agent mode (`HostProfile::interactive_turn_start_picks`, the host's
 //! `STS2_INTERACTIVE_TURN_START_PICKS`). In parity mode the host patches
 //! Entropy to auto-take synchronously, and a hand no larger than Entropy's
 //! amount is auto-taken without a screen (`FromHand`'s `Count <= MinSelect`
@@ -97,7 +97,7 @@ fn turn_start(
     interactive: bool,
 ) -> (CombatState, sts2_core::CardUid) {
     let mut state = fresh(version);
-    state.interactive_turn_start_picks = interactive;
+    state.host.interactive_turn_start_picks = interactive;
     let blade = new_card(&mut state, CardId::SovereignBlade);
     state.player.hand.push(blade);
     for _ in 0..drawn {

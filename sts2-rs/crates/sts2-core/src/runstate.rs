@@ -2061,16 +2061,17 @@ pub struct RunState {
     /// like [`Self::ooc_potion_actions`], off unless the host's policy can
     /// score the action.
     pub card_reward_reroll_actions: bool,
-    /// Combats copy it to `CombatState::defer_side_turn_start_on_pick`: the
-    /// AlphaDefect host's turn-start order around a setup pick. Off by default.
-    pub host_defers_side_turn_start: bool,
-    /// The host's deck selects return the picked cards in the order they
-    /// were picked (the AlphaDefect host's `CardSelectDecision` resolves
-    /// `_selected` as clicked), not in offer order. Off by default.
-    pub host_selections_in_pick_order: bool,
-    /// Combats copy it to `CombatState::host_test_mode`: the AlphaDefect host
-    /// runs the game with `TestMode.IsOn`. Off by default.
-    pub host_test_mode: bool,
+    /// The host semantics this run is simulated under: turn-start pick
+    /// timing, deck-select pick order, `TestMode` (see
+    /// [`crate::HostProfile`]). [`HostProfile::GAME`](crate::HostProfile::GAME)
+    /// by default (the parity mode); the AlphaDefect host sets
+    /// [`HostProfile::ALPHADEFECT_HOST`](crate::HostProfile::ALPHADEFECT_HOST).
+    /// Combats copy it once through [`Self::combat_host_profile`], which
+    /// re-derives `interactive_turn_start_picks` from
+    /// [`Self::has_agent_decisions`] (the value stored here is ignored).
+    /// Replaces the former `host_defers_side_turn_start`,
+    /// `host_selections_in_pick_order` and `host_test_mode` bools.
+    pub host: crate::HostProfile,
     /// Crystal Sphere's event Rng after its rewards were rolled: its card
     /// rewards carry it as their `CardCreationOptions` Rng override, so
     /// Driftwood's re-roll draws on from here (`CrystalSphereCardReward.
@@ -2662,9 +2663,7 @@ impl Default for RunState {
             withhold_abandon_run_options: false,
             ooc_potion_actions: false,
             card_reward_reroll_actions: false,
-            host_defers_side_turn_start: false,
-            host_selections_in_pick_order: false,
-            host_test_mode: false,
+            host: crate::HostProfile::GAME,
             crystal_sphere_reward_rng: None,
             deck_select_screens: false,
             deck_select_picked: Vec::new(),
@@ -2808,6 +2807,17 @@ impl RunState {
             && self.direct_event_relic_grant
             && self.crystal_sphere_digger
             && self.withhold_abandon_run_options
+    }
+
+    /// The [`crate::HostProfile`] a combat entered from this run runs under:
+    /// [`Self::host`] with `interactive_turn_start_picks` derived from
+    /// [`Self::has_agent_decisions`] (a run with agent decisions gets real
+    /// turn-start pick screens; the parity mode auto-takes them).
+    #[inline]
+    #[must_use]
+    pub fn combat_host_profile(&self) -> crate::HostProfile {
+        self.host
+            .with_interactive_turn_start_picks(self.has_agent_decisions())
     }
 
     /// Whether every flag [`Self::set_agent_decisions`] sets is off (the
