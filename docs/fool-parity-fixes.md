@@ -830,6 +830,34 @@ nice -n 10 ionice -c 2 -n 7 /tmp/lrank-env/bin/python experiments/parity/run_tie
 
 새 시드 회귀 사례 17개는 모두 수정 전 바이너리에서 실패했다. 수정 후 어댑터 라이브러리 8개와 두 바이너리의 테스트 각 34개, 코어 표적 테스트 22개가 통과했다. Tier-0 골든 10/10런·7,871프레임은 기존 허용 차이 11개로 통과했다. 어댑터와 `fool-envd`는 릴리스로 빌드했다. Tier-0의 정책 단위 테스트 1개는 기존 실행 파일로 통과했다. 현재 정책 테스트 소스의 재빌드는 `segment_content_hash` 참조 오류로 실패했다.
 
+## 2026-12-05 · Vast v1600 EMA 영향 시드 재검증
+
+게임 v0.114.0 풀 A10, greedy, 모델 SHA-256 `ea367fc52c89615bdbbdf10771772332f27251b33107d754730c9f88cdc7506e`. 시드 번호의 공통 접두어는 `VASTPAR`다. 원래 1,008런에서 P0 2개 시드, P1 9개 시드를 선별했다. 엔진 `3aba89f2`와 어댑터 `c8362a3`로 재검사했을 때 001699와 001694는 이미 완주했고 P0·P1은 0이었다. 001233의 기존 693·696·760번 차이도 해소됐지만 756번에서 새 정책 분기가 재현됐다.
+
+| 분류 | 시드 · 스텝 | C# 관측값과 수정 |
+| --- | --- | --- |
+| P0 | 001766 · 838 | 모티프의 뽑기가 책략 선택을 열었을 때 후속 능력을 너무 일찍 처리했다. 선택 중에는 스트레칭 10과 방어도 14를 유지하고 뽑기가 끝나면 노래의 길과 스트레칭 처리를 재개한다. 531번 선택 화면의 스트레칭도 검사한다. |
+| P1 | 001176 · 422 | 빙하의 서리 구체 2개가 후보 예측에서 빠졌다. 구체 슬롯 계산에 넣어 턴 종료 방어도 증가량 4를 반영했다. |
+| P1 | 001233 · 756 | 빗발치는 사격의 피해를 다시 계산한 뒤 목 조르기 6을 중복 합산했다. 대상 피해 특징을 27에서 21로 수정했다. |
+| P1 | 001555 · 224 | 현재 에너지가 천원돌파의 두 배 타격 조건을 충족하면 손패의 금색 강조 특징을 1로 기록한다. |
+| P1 | 001679 · 754 | 쳐내기용 방패의 턴 종료 피해로 실험체를 처치한다고 예측했다. 확정 피해의 각 타격에서 방어도와 체력 손실 보정을 적용해 불가침을 반영한다. 예상 피격량은 36이다. |
+| P1 | 001745 · 894 | 돌격!!이 두 장의 변환 대상을 고르는 화면에서 카드 전용 안내를 표시했다. 오라클의 일반 변환 안내와 출처 ID 0을 반영했다. |
+| P1 | 001949 · 468, 002001 · 492 | 압축이 걸린 적에게 딱정벌레 주스를 다시 쓰는 후보에서 공격 감소가 빠졌다. C# 후보 계산처럼 기존 피해에 추가 배율을 적용한 뒤 정수화한다. 예상 피격량은 각각 23과 9다. |
+| P1 | 001962 · 208–210 | 이중 사격과 폭발성 화살의 표시 피해 합계로 처치를 판정했다. 타격마다 남은 방어도와 질긴 생존력의 체력 손실 상한을 적용한다. |
+
+수정 전후 11런이 각각 8,516프레임을 완주했다. P0 1→0, P1 10→0, P2 단독 12→2프레임이었다. 남은 두 프레임은 001233의 755번과 001745의 898번으로, 새로 생긴 관측 차이와 행동 순서 차이는 0이었다. Tier-0 골든은 10/10런·7,871프레임과 기존 허용 차이 11개로 통과했다. 정책 단위 검사는 기존 릴리스 테스트 실행 파일을 사용했다.
+
+어댑터 라이브러리는 수정 전후 각각 8개, 두 바이너리는 각각 34→35개 테스트가 통과했다. 코어의 책략 표적 테스트 4개가 통과했다. 추가 코어 전체 검사 결과는 통과 2,715개, 실패 78개, 무시 3개였다. 실패 목록은 빌더의 이전 전체 검사 기록과 일치했다.
+
+C# 행동과 해당 프레임의 관측값은 어댑터의 `tests/data/vast_v1600_oracle.jsonl`에 기록했다. 11개 시드 전체 재검사는 워크스페이스 루트에서 다음 명령으로 실행한다.
+
+```bash
+/tmp/lrank-env/bin/python experiments/parity/run_tier1.py \
+  --ckpt experiments/parity/auto_scan/v1600_001300/v1600_ema.pt \
+  --seeds VASTPAR001699,VASTPAR001766,VASTPAR001176,VASTPAR001233,VASTPAR001555,VASTPAR001679,VASTPAR001694,VASTPAR001745,VASTPAR001949,VASTPAR001962,VASTPAR002001 \
+  --out-dir "$(mktemp -d)"
+```
+
 ## Maintaining the ledger
 
 Give each new mismatch a stable ID and append it in the patch that addresses it. Record the engine revisions or binary digests, model digest and policy mode, ruleset, character, ascension, game seed, separate combat seed or saved RNG cursors, fixture path, and the first differing step. Include the previous action, expected and actual values, fix location and exact reproduction command. For an observation change, identify whether it changed the selected action. For a harness change, name the harness.

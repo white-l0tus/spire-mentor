@@ -12997,6 +12997,10 @@ fn resolve_choice_atomic(
             if let Some(r) = state.resume_suspended_draw(pdr) {
                 return r;
             }
+            // Motif's draw has completed. Finish the listeners after Motif.
+            if crate::fool::run_deferred_walks(state) {
+                return StepResult::PendingChoice;
+            }
         }
     }
     // Bead `sts2-rs-o0rz3`: resume the turn-start `AfterPlayerTurnStart` cluster

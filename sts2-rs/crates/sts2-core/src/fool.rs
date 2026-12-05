@@ -1243,10 +1243,11 @@ pub fn walk_defers(kind: PowerKind) -> bool {
 pub fn walk_suspended(state: &CombatState, kind: PowerKind, surfaced_before: bool) -> bool {
     // Either a collected card's select (`pending_autoplay_resume`) or a
     // reshuffle select while collecting (`pending_collect_resume`, Stratagem).
-    kind == PowerKind::LostLute
-        && !surfaced_before
-        && state.pending_choice.is_some()
-        && (state.pending_autoplay_resume.is_some() || state.pending_collect_resume.is_some())
+    !surfaced_before && state.pending_choice.is_some() && match kind {
+        PowerKind::LostLute => state.pending_autoplay_resume.is_some() || state.pending_collect_resume.is_some(),
+        PowerKind::Motif => state.pending_draw_resume.is_some(),
+        _ => false,
+    }
 }
 
 /// Run the Fool `AfterCardPlayed` walks a surfaced Lost Lute auto-play
