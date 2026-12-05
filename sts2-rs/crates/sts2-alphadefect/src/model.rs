@@ -67,7 +67,7 @@ fn frame_key(f: &Frame) -> (u64, u64) {
 
 #[derive(Debug)]
 enum Backend {
-    Tract(Plan),
+    Tract(Plan, bool),
     #[cfg(unix)]
     Remote(crate::remote::Remote),
 }
@@ -106,16 +106,12 @@ impl Output {
         e.iter().map(|x| x / z).collect()
     }
 
-    /// The greedy candidate (the first of equals).
+    /// The first finite candidate within 1e-4 of the best logit.
     #[must_use]
     pub fn argmax(&self) -> usize {
-        let mut best = 0;
-        for (i, &x) in self.logits.iter().enumerate() {
-            if x > self.logits[best] {
-                best = i;
-            }
-        }
-        best
+        let best = self.logits.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+        self.logits.iter().position(|&x| x.is_finite() && f64::from(best) - f64::from(x) <= 1e-4)
+            .expect("greedy evaluation requires a finite candidate")
     }
 
     /// P(win this fight): the sigmoid of the combat head's logit.
@@ -132,12 +128,22 @@ impl Model {
     ///
     /// The file is missing or tract refuses it.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let plan = tract_onnx::onnx()
+        let model = tract_onnx::onnx()
             .model_for_path(path)
-            .and_then(|m| m.into_optimized())
+            .map_err(|e| format!("{e:#}"))?;
+        let inputs = model.input_outlets().map_err(|e| e.to_string())?;
+        let dedup = match inputs.len() {
+            6 => false,
+            7 if model.node(inputs[6].node).name == "cand_mult" => true,
+            _ => {
+                return Err("expected six frame inputs and optional seventh input cand_mult".into())
+            }
+        };
+        let plan = model
+            .into_optimized()
             .and_then(|m| m.into_runnable())
             .map_err(|e| format!("{e:#}"))?;
-        Ok(Self::with(Backend::Tract(plan)))
+        Ok(Self::with(Backend::Tract(plan, dedup)))
     }
 
     fn with(backend: Backend) -> Self {
@@ -202,7 +208,7 @@ impl Model {
     #[must_use]
     pub fn backend(&self) -> String {
         match &self.backend {
-            Backend::Tract(_) => "tract".into(),
+            Backend::Tract(..) => "tract".into(),
             #[cfg(unix)]
             Backend::Remote(r) => format!("remote:{}", r.socket().display()),
         }
@@ -284,8 +290,7 @@ impl Model {
     ///
     /// A frame with no candidates, or a tract failure.
     pub fn eval(&self, f: &Frame) -> Result<Output, String> {
-        let c = f.ci.len() / obs::CAND_INTS;
-        if c == 0 {
+        if f.num_cands() == 0 {
             return Err("a frame with no candidates".into());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -294,7 +299,7 @@ impl Model {
             return Ok(o);
         }
         let o = self.timed(|| match &self.backend {
-            Backend::Tract(plan) => eval_tract(plan, f),
+            Backend::Tract(plan, dedup) => eval_tract(plan, f, *dedup),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
         })?;
@@ -312,11 +317,11 @@ impl Model {
     ///
     /// As [`Self::eval`].
     pub fn eval_many(&self, fs: &[&Frame]) -> Result<Vec<Output>, String> {
-        if fs.iter().any(|f| f.ci.len() / obs::CAND_INTS == 0) {
+        if fs.iter().any(|f| f.num_cands() == 0) {
             return Err("a frame with no candidates".into());
         }
         match &self.backend {
-            Backend::Tract(_) => fs.iter().map(|f| self.eval(f)).collect(),
+            Backend::Tract(..) => fs.iter().map(|f| self.eval(f)).collect(),
             #[cfg(unix)]
             Backend::Remote(r) => {
                 self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
@@ -337,21 +342,107 @@ impl Model {
     }
 }
 
+/// First representative in input order, class size, and compact index per original action.
+struct Classes {
+    reps: Vec<usize>,
+    counts: Vec<f32>,
+    scatter: Vec<usize>,
+}
+
+fn candidate_classes(ti: &[i32], tf: &[f32], ci: &[i32], cf: &[f32]) -> Classes {
+    use std::collections::BTreeMap;
+    let tokens = ti.as_chunks::<{ obs::TOK_INTS }>().0;
+    let feats: Vec<_> = tf
+        .as_chunks::<{ obs::TOK_FEATS }>()
+        .0
+        .iter()
+        .map(|row| row.map(f32::to_bits))
+        .collect();
+    let mut children = vec![Vec::new(); tokens.len()];
+    for (i, token) in tokens.iter().enumerate() {
+        if let Some(kids) = children.get_mut(token[3] as usize) {
+            kids.push((token[0], token[1], &feats[i]));
+        }
+    }
+    for kids in &mut children {
+        kids.sort_unstable();
+    }
+    let mut classes = Classes {
+        reps: vec![],
+        counts: vec![],
+        scatter: vec![],
+    };
+    let mut seen = BTreeMap::new();
+    for (i, (cand, features)) in ci
+        .chunks_exact(obs::CAND_INTS)
+        .zip(cf.as_chunks::<{ obs::CAND_FEATS }>().0)
+        .enumerate()
+    {
+        // A compares by content (including its children as a multiset). B is an index.
+        let a = cand[1] as usize;
+        let content = tokens.get(a).map(|token| (token, &feats[a], &children[a]));
+        let invalid_a = if content.is_none() {
+            cand[1].max(-1)
+        } else {
+            -1
+        };
+        let key = (
+            cand[0],
+            cand[2],
+            cand[3],
+            cand[4],
+            features.map(f32::to_bits),
+            content,
+            invalid_a,
+        );
+        let index = *seen.entry(key).or_insert_with(|| {
+            classes.counts.push(0.0);
+            classes.reps.push(i);
+            classes.reps.len() - 1
+        });
+        classes.scatter.push(index);
+        classes.counts[index] += 1.0;
+    }
+    classes
+}
+
 /// One frame through tract (privileged features zeroed).
-fn eval_tract(plan: &Plan, f: &Frame) -> Result<Output, String> {
-    let s = f.ti.len() / obs::TOK_INTS;
-    let c = f.ci.len() / obs::CAND_INTS;
+fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
+    let s = f.num_tokens();
+    let ti = &f.ti[f.tok_base * obs::TOK_INTS..];
+    let tf = &f.tf[f.tok_base * obs::TOK_FEATS..];
+    let ci = &f.ci[f.cand_base * obs::CAND_INTS..];
+    let cf = &f.cf[f.cand_base * obs::CAND_FEATS..];
+    if tf.len() != s * obs::TOK_FEATS || cf.len() != f.num_cands() * obs::CAND_FEATS {
+        return Err("frame feature row count mismatch".into());
+    }
     let ints = |v: &[i32]| v.iter().map(|&x| i64::from(x)).collect::<Vec<i64>>();
+    let classes = dedup.then(|| candidate_classes(ti, tf, ci, cf));
+    let (ci, cf) = if let Some(classes) = &classes {
+        let cand_rows = ci.as_chunks::<{ obs::CAND_INTS }>().0;
+        let feats = cf.as_chunks::<{ obs::CAND_FEATS }>().0;
+        (
+            classes
+                .reps
+                .iter()
+                .flat_map(|&i| cand_rows[i].map(i64::from))
+                .collect::<Vec<_>>(),
+            classes.reps.iter().flat_map(|&i| feats[i]).collect(),
+        )
+    } else {
+        (ints(ci), cf.to_vec())
+    };
+    let c = ci.len() / obs::CAND_INTS;
     let e = |e: tract_ndarray::ShapeError| e.to_string();
-    let inputs: TVec<TValue> = tvec!(
+    let mut inputs: TVec<TValue> = tvec!(
         tract_ndarray::Array1::from(ints(&f.header))
             .into_tensor()
             .into(),
-        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ints(&f.ti))
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ints(ti))
             .map_err(e)?
             .into_tensor()
             .into(),
-        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), f.tf.clone())
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), tf.to_vec())
             .map_err(e)?
             .into_tensor()
             .into(),
@@ -359,15 +450,22 @@ fn eval_tract(plan: &Plan, f: &Frame) -> Result<Output, String> {
             .map_err(e)?
             .into_tensor()
             .into(),
-        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_INTS), ints(&f.ci))
+        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_INTS), ci)
             .map_err(e)?
             .into_tensor()
             .into(),
-        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_FEATS), f.cf.clone())
+        tract_ndarray::Array2::from_shape_vec((c, obs::CAND_FEATS), cf)
             .map_err(e)?
             .into_tensor()
             .into(),
     );
+    if let Some(classes) = &classes {
+        inputs.push(
+            tract_ndarray::Array1::from(classes.counts.clone())
+                .into_tensor()
+                .into(),
+        );
+    }
     let out = plan.run(inputs).map_err(|e| format!("{e:#}"))?;
     let view = |i: usize| -> Result<Vec<f32>, String> {
         Ok(out[i]
@@ -389,10 +487,113 @@ fn eval_tract(plan: &Plan, f: &Frame) -> Result<Output, String> {
             aux.len()
         ));
     }
+    let fh = fh.as_chunks::<5>().0;
+    let (logits, fh) = match classes {
+        Some(classes) => (
+            classes.scatter.iter().map(|&i| logits[i]).collect(),
+            classes.scatter.iter().map(|&i| fh[i]).collect(),
+        ),
+        None => (logits, fh.to_vec()),
+    };
     Ok(Output {
         logits,
         value,
         aux: [aux[0], aux[1]],
-        fh: fh.as_chunks::<5>().0.to_vec(),
+        fh,
     })
+}
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[test]
+    fn greedy_upgrade_copies() {
+        let out = Output {
+            logits: vec![f32::NEG_INFINITY, 0.9998, 0.99999, 1.0],
+            value: 0.0, aux: [0.0; 2], fh: vec![],
+        };
+        assert_eq!(out.argmax(), 2);
+    }
+
+    #[test]
+    fn class_keys_and_multiplicities() {
+        let ti = [1, 2, 0, -1, 4, 1, 2, 0, -1, 4, 5, 6, 0, 0, 7, 5, 6, 0, 1, 8];
+        let tf = [0.; 4 * obs::TOK_FEATS];
+        let ci = [
+            1, 0, 0, 2, 3, 1, 1, 0, 2, 3, 1, 1, 1, 2, 3, 1, -1, 0, 2, 3, 1, -2, 0, 2, 3, 1, 9, 0,
+            2, 3, 1, 8, 0, 2, 3, 1, 0, 0, 2, 3,
+        ];
+        let mut cf = [0.; 8 * obs::CAND_FEATS];
+        cf[7 * obs::CAND_FEATS] = -0.0;
+        let cls = candidate_classes(&ti, &tf, &ci, &cf);
+        assert_eq!(cls.reps, [0, 2, 3, 5, 6, 7]);
+        assert_eq!(cls.scatter, [0, 0, 1, 2, 2, 3, 4, 5]);
+        assert_eq!(cls.counts, [2., 1., 2., 1., 1., 1.]);
+        let mut tf = tf;
+        tf[3 * obs::TOK_FEATS] = -0.0;
+        assert_eq!(candidate_classes(&ti, &tf, &ci, &cf).reps.len(), 7);
+        assert!(candidate_classes(&[], &[], &[], &[]).reps.is_empty());
+    }
+
+    /// Generate the inputs with check_framenet.py CKPT MODEL --rust-fixture FILE.
+    #[test]
+    #[ignore = "requires CAND_MULT_MODEL and CAND_MULT_FIXTURE"]
+    fn tract_vs_forward_all() {
+        use serde_json::Value;
+        let path = std::env::var("CAND_MULT_MODEL").unwrap();
+        let model = Model::open("tract", Path::new(&path)).unwrap();
+        let data = std::fs::read(std::env::var("CAND_MULT_FIXTURE").unwrap()).unwrap();
+        let fixtures: Vec<Value> = serde_json::from_slice(&data).unwrap();
+        let mut worst = [0f32; 4];
+        for x in fixtures {
+            let ints = |name: &str| {
+                serde_json::from_value::<Vec<Vec<i32>>>(x[name].clone())
+                    .unwrap()
+                    .concat()
+            };
+            let floats = |name: &str| {
+                serde_json::from_value::<Vec<Vec<f32>>>(x[name].clone())
+                    .unwrap()
+                    .concat()
+            };
+            let list = |name: &str| serde_json::from_value::<Vec<f32>>(x[name].clone()).unwrap();
+            let mut f = Frame::default();
+            f.header
+                .copy_from_slice(&serde_json::from_value::<Vec<i32>>(x["header"].clone()).unwrap());
+            f.ti = ints("tok_ints");
+            f.tf = floats("tok_feats");
+            f.ci = ints("cand_ints");
+            f.cf = floats("cand_feats");
+            if matches!(&model.backend, Backend::Tract(_, true)) {
+                let cls = candidate_classes(&f.ti, &f.tf, &f.ci, &f.cf);
+                assert_eq!(
+                    cls.scatter,
+                    serde_json::from_value::<Vec<usize>>(x["scatter"].clone()).unwrap()
+                );
+            }
+            let out = model.eval(&f).unwrap();
+            let actual = [
+                out.logits,
+                vec![out.value],
+                out.aux.to_vec(),
+                out.fh.concat(),
+            ];
+            let expected = [
+                list("logits"),
+                vec![x["value"].as_f64().unwrap() as f32],
+                list("aux"),
+                floats("fh"),
+            ];
+            for (w, (a, b)) in worst.iter_mut().zip(actual.into_iter().zip(expected)) {
+                assert_eq!(a.len(), b.len());
+                for (v, r) in a.into_iter().zip(b) {
+                    let d = (v - r).abs();
+                    assert!(d < 1e-4, "{v} vs {r}");
+                    *w = w.max(d);
+                }
+            }
+        }
+        eprintln!("tract vs forward_all [logits, value, aux, fh]: {worst:?}");
+    }
 }
