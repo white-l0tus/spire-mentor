@@ -678,6 +678,26 @@ seeds=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(",".j
 /tmp/lrank-env/bin/python experiments/parity/run_tier1.py --ckpt "$scan/v800_ema.pt" --seeds "$seeds" --out-dir "$(mktemp -d)"
 ```
 
+### 마지막 정책 분기 5건
+
+같은 체크포인트로 재현한 다섯 분기는 형식 27 관측 인코더에서 발생했다. 아래 값은 같은 스텝에서 수정 전 Rust와 실행 중인 C#을 비교한 결과다. 스텝은 0부터 센다.
+
+| 시드 | 스텝 | 관측 | 수정 전 Rust | C# 기준 |
+|---|---:|---|---|---|
+| VASTPAR000190 | 621 | 적 토큰 18열, 묵직한 사격의 조준 배율을 포함한 손패 최대 피해 | 136 | 199 |
+| VASTPAR000232 | 395 | 플레이어 능력 토큰 순서 | 포위됨 → 조준 12 | 조준 12 → 포위됨 |
+| VASTPAR000285 | 613 | 적 토큰 18·19열, 본능이 부여된 얼빠진 사격을 포함한 최대 피해와 처치 가능 여부 | 31, 0 | 54, 1 |
+| VASTPAR000725 | 782 | 동기화 후보 9열, 냉기 구체의 턴 종료 방어도 증가량 | 0 | 1 |
+| VASTPAR000864 | 805 | 적 토큰 18·19열, 본능이 부여된 발목 사격을 포함한 최대 피해와 처치 가능 여부 | 67, 0 | 99, 1 |
+
+- C#의 `EndTurn.cs::KnapForFoe`는 화살을 회수할 수 있으면 대상과 출처 카드가 설정된 피해 미리보기를 읽는다. Rust는 화살이 없을 때 기본 피해로 다시 계산하면서 묵직한 사격의 조준 배율과 본능의 피해 배율을 누락했다. 회수 후 사격을 평가할 때도 일반 카드와 같은 출처 문맥을 사용한다.
+- 이야기꾼은 방 진입 시 조준을 12 부여한다. 관측 인코더가 이 최초 조준 인스턴스를 유물로 받은 능력으로 인식하도록 고쳐 포위됨보다 먼저 출력한다.
+- C#의 `Defect.cs`는 동기화의 계산된 집중 증가량과 사용 횟수를 적용한 뒤 냉기 구체별 지속 방어도의 전후 차이를 합산한다. Rust 후보 9열에도 같은 계산을 적용했다.
+
+다섯 시드 모두 수정 전후 같은 길이로 종료했다. Tier-1의 4,041프레임에서 P0는 0 → 0건, P1은 5 → 0건이었고, 수정 후 관측 배열 차이와 행동 순서 차이도 0건이었다. C# 행동 테이프와 해당 스텝의 오라클 값 8개를 Rust 회귀 테스트에 추가했다. 어댑터 릴리스 테스트는 수정 전후 각각 10건을 통과했다.
+
+Tier-0은 골든 10런·7,871프레임을 통과했고 기존 허용 차이 12프레임을 유지했다. 어댑터 두 바이너리와 어댑터 테스트는 새로 빌드했다. 정책 테스트는 빌더에 준비된 실행 파일을 사용했다. 이 체크아웃에서 정책 테스트를 다시 빌드하면 `segment.rs`가 참조하는 `sts2_core::hashing::segment_content_hash` 심볼 누락으로 실패한다.
+
 ## Reproduce
 
 **Historical C# boss replay (B01–B14).** Set P to `parity-1000`, `parity-1000-holdout` or `parity-1000-holdout-2` according to the seed lookup. Use the parity-instrumented C# headless DLL and the same game installation used to generate the combat specs. The host patch scripts are alongside `active.py`. On the configured benchmark pod the .NET executable lives at `/workspace/alphadefect/dotnet/dotnet`. The driver compares each normalized frame digest, applies its recorded action and reports the first divergence or terminal. The original pre-fix values remain in the panel files.
