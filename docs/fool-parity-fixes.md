@@ -748,6 +748,25 @@ assert sum(r["won"] for r in rows) == 57
 PYTHON
 ```
 
+## 2026-12-05 자동 스캔 v800_000100
+
+풀 승천 10, v0.114.0, 형식 27에서 v800 EMA의 C# greedy 행동을 두 엔진에 적용했다. 시작 커밋은 시뮬레이터 `65231d89`, 어댑터 `c9e42c2`다. `AUTOPAR000100`–`AUTOPAR000299` 200개가 모두 종료됐다. 수정 전 143,644프레임에서 상태·행동 목록 분기(P0)는 0건, 정책 분기(P1)는 4건, 정책 분기 없이 관측만 달랐던 프레임(P2)은 94개였다.
+
+| 기록 | 시드와 스텝 | C# 오라클과 수정 |
+|---|---|---|
+| AP800-01 | 000110 · 339 | 직전 행동 후 이번 턴에 시작한 카드 사용이 3회에 도달했다. 손패의 규칙 준수 토큰 21열은 C# 1, Rust 0이었고 행동 인덱스가 0과 1로 갈렸다. 인코더가 턴 내 카드 사용 시작 횟수로 빨간색 표시를 계산하도록 수정했다. |
+| AP800-02 | 000238 · 354, 519, 942 | 광란을 다시 뽑았을 때 손패의 피해 미리보기는 각각 C# 20·20·15, Rust 10·10·7이었다. Rust가 대상별 피해를 예측할 때 전투 중 누적 증가량을 누락했다. 누적된 기본 피해에 대상별 보정을 적용해 후보 피해, 처치 예측, 적 토큰 18열을 함께 바로잡았다. |
+
+영향 시드 재검사에서 375 + 951프레임 모두 공개 관측, 행동 목록 및 정책 선택이 일치했다. 두 오라클 단위 테스트는 수정 전에 두 바이너리 모두에서 실패했고 수정 후 모두 통과했다. Tier-0 골든 재생은 10/10런, 7,871프레임을 통과했다(기등록 차이 12프레임). 정책 크레이트의 별도 재빌드는 기존 `segment_content_hash` 참조 오류로 실패하여 Tier-0의 정책 단위 테스트는 기존 준비 바이너리로 실행했다. 어댑터 단위 테스트 및 골든 재생에는 이번 빌드를 사용했다.
+
+워크스페이스 루트에서 두 시드를 재현하는 명령은 다음과 같다. 원자료는 `experiments/parity/auto_scan/v800_000100/`의 여섯 샤드와 `recheck/`에 있다.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TORCH_NUM_THREADS=1 DOTNET_GCHeapCount=1 DOTNET_PROCESSOR_COUNT=1 RAYON_NUM_THREADS=1 \
+  nice -n 10 ionice -c 2 -n 7 /tmp/lrank-env/bin/python experiments/parity/run_tier1.py \
+  --ckpt experiments/parity/vast_v800_1008/v800_ema.pt --seeds AUTOPAR000110,AUTOPAR000238 --out-dir "$(mktemp -d)"
+```
+
 ## Maintaining the ledger
 
 Give each new mismatch a stable ID and append it in the patch that addresses it. Record the engine revisions or binary digests, model digest and policy mode, ruleset, character, ascension, game seed, separate combat seed or saved RNG cursors, fixture path, and the first differing step. Include the previous action, expected and actual values, fix location and exact reproduction command. For an observation change, identify whether it changed the selected action. For a harness change, name the harness.
