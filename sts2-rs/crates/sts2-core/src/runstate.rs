@@ -3408,6 +3408,7 @@ impl RunState {
         // Fresh event → fresh multi-page scratch (page 0, no RNG, no
         // slots). Single-page events never read it. Bead `sts2-rs-2guyj`.
         self.event_state = crate::events::MultiPageEventState::default();
+        self.event_state.initial_hp = Some(self.current_hp);
         // A Combat-layout event builds its fight's creatures on entry, rolling
         // each one's HP off `Rng.Niche` before `AfterRoomEntered`
         // (EventRoom.cs:70-72 → EventModel.cs:383-402), even if the player

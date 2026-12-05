@@ -515,56 +515,60 @@ pub(crate) fn play_trick_shot(state: &mut CombatState, t: Option<CreatureUid>) -
 pub(crate) fn play_rain_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RainShot");
     let dmg = current_damage(state);
-    let _ = fool::shoot_arrow_at_target_with(state, t, |state| {
-        fool::begin_arrow_attack(state);
-        let card = card_effects::originating_card_id(state);
-        let out = sts2_core::damage::apply_damage_full(
+    let Some(slot) = fool::try_shoot_at_living_target(state, t) else {
+        return EffectResult::Resolved;
+    };
+    fool::begin_arrow_attack(state);
+    let card = card_effects::originating_card_id(state);
+    let out = sts2_core::damage::apply_damage_full(
+        state,
+        CreatureRef::Player,
+        t,
+        dmg,
+        ValueProps::MOVE.union(ValueProps::FROM_ARROW),
+        card,
+    );
+    fool::remove_player_power(state, PowerKind::Aim);
+    fool::remove_player_power(state, PowerKind::Quietus);
+    let splash = out.total_damage + out.overkill;
+    let others: SmallVec<[CreatureUid; 4]> = state
+        .enemy_uids
+        .iter()
+        .copied()
+        .filter(|&e| {
+            e != t
+                && state
+                    .creatures
+                    .iter()
+                    .any(|c| c.id == e.0 && c.current_hp > 0)
+        })
+        .collect();
+    // `CreatureCmd.Damage` over a list resolves every target's amount
+    // before the first hit lands.
+    let finals: SmallVec<[(CreatureUid, i32); 4]> = others
+        .iter()
+        .map(|&e| {
+            let ctx = sts2_core::hooks::DamageCtx {
+                dealer: CreatureRef::Player,
+                target: CreatureRef::Enemy(e),
+                props: ValueProps::MOVE,
+            };
+            let cap = sts2_core::hooks::dispatch_modify_damage_cap(state, &ctx);
+            (e, splash.min(cap).max(0))
+        })
+        .collect();
+    for (e, amount) in finals {
+        let _ = sts2_core::damage::apply_damage_with_final(
             state,
             CreatureRef::Player,
-            t,
-            dmg,
-            ValueProps::MOVE.union(ValueProps::FROM_ARROW),
-            card,
+            e,
+            amount,
+            ValueProps::MOVE,
         );
-        fool::remove_player_power(state, PowerKind::Aim);
-        fool::remove_player_power(state, PowerKind::Quietus);
-        let splash = out.total_damage + out.overkill;
-        let others: SmallVec<[CreatureUid; 4]> = state
-            .enemy_uids
-            .iter()
-            .copied()
-            .filter(|&e| {
-                e != t
-                    && state
-                        .creatures
-                        .iter()
-                        .any(|c| c.id == e.0 && c.current_hp > 0)
-            })
-            .collect();
-        // `CreatureCmd.Damage` over a list resolves every target's amount
-        // before the first hit lands.
-        let finals: SmallVec<[(CreatureUid, i32); 4]> = others
-            .iter()
-            .map(|&e| {
-                let ctx = sts2_core::hooks::DamageCtx {
-                    dealer: CreatureRef::Player,
-                    target: CreatureRef::Enemy(e),
-                    props: ValueProps::MOVE,
-                };
-                let cap = sts2_core::hooks::dispatch_modify_damage_cap(state, &ctx);
-                (e, splash.min(cap).max(0))
-            })
-            .collect();
-        for (e, amount) in finals {
-            let _ = sts2_core::damage::apply_damage_with_final(
-                state,
-                CreatureRef::Player,
-                e,
-                amount,
-                ValueProps::MOVE,
-            );
-        }
-        fool::end_arrow_attack(state);
-    });
+    }
+    // RainShot keeps its AttackContext open through the impale and its explosion.
+    fool::impale(state, t, slot);
+    fool::end_arrow_attack(state);
+    sts2_core::hooks::grant_latched_skittish(state);
     EffectResult::Resolved
 }

@@ -4273,12 +4273,8 @@ fn power_modify_damage_multiplicative(
             // on a Hang-afflicted target scales by the stacks already
             // present (play_hang deals damage BEFORE applying its stacks,
             // so the first play sees no Hang and ×1; later plays scale).
-            // C# threads the played card as `cardSource`; the Rust damage
-            // pipeline does not carry the card in `DamageCtx`, but the
-            // card mid-resolution is the top of `state.player.play` — the
-            // same source `originating_card_id` reads when the card deals
-            // its damage. Gate on target == owner and that top-of-play
-            // card being Hang. Bead `sts2-rs-4wppb`.
+            // The preview sets resolving_card while the card is still in hand.
+            // Use the same source lookup for the preview and the live attack.
             // The card's own `DamageCmd.Attack` is powered (`Move`); damage a
             // reaction deals while Hang is still resolving — SleightOfFlesh on
             // the Hang apply, Panache on the 5th play — is `Unpowered` with
@@ -4288,13 +4284,7 @@ fn power_modify_damage_multiplicative(
             if owner != Some(ctx.target) || power.amount <= 0 || !ctx.props.is_powered() {
                 return DamageMul::ONE;
             }
-            let from_hang_card = state
-                .player
-                .play
-                .last()
-                .and_then(|uid| state.cards.iter().find(|c| c.uid == *uid))
-                .is_some_and(|c| c.card_id == CardId::Hang);
-            if from_hang_card {
+            if crate::card_effects::originating_card_id(state) == Some(CardId::Hang) {
                 DamageMul::new(i64::from(power.amount), 1)
             } else {
                 DamageMul::ONE
@@ -8444,18 +8434,13 @@ pub fn after_turn_end(
             Some(effects)
         }
         PowerKind::Strangle => {
-            // C# `StranglePower.AfterTurnEnd`
-            // (../sts2-wiki/decompiled/v0.103.2/MegaCrit.Sts2.Core.Models.Powers/StranglePower.cs:43-46):
-            // `PowerCmd.Remove(this)` with NO side guard — Strangle self-
-            // removes at the FIRST turn end after it is applied, regardless of
-            // whose turn ends. Strangle's active effect (per-card-played
-            // unblockable damage to the marked enemy) is dispatched in
-            // [`dispatch_after_card_played`]'s `Strangle` arm: C#
-            // `StranglePower.BeforeCardPlayed` has NO owner guard, so EVERY
-            // card the player plays ticks `Amount` unblockable damage onto the
-            // afflicted enemy until this turn-end removal fires. Bead
-            // `sts2-rs-myte-strangle` (Constrict -> StranglePower correction);
-            // the per-card tick was restored by the Silent coverage sweep.
+            // v0.113.1 and v0.114.0 StranglePower.AfterSideTurnEnd remove
+            // the power only when the afflicted creature participated.
+            if state.game_version >= crate::GameVersion::V0_113_0
+                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
+            {
+                return None;
+            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8675,6 +8660,16 @@ pub fn after_turn_end(
             // turn end after application (the player's own turn end).
             // Supersedes the bead-16p0 start-of-player-turn strip in
             // `combat_loop.rs`.
+            // v0.113.1 / v0.114.0 `NoDrawPower.AfterSideTurnEnd`
+            // (NoDrawPower.cs:33-39) removes it only when the owner
+            // participated in the ending turn (audit C-1, same version gate as
+            // Strangle): one applied during the enemy turn lasts the player's
+            // next turn.
+            if state.game_version >= crate::GameVersion::V0_113_0
+                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
+            {
+                return None;
+            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8683,6 +8678,13 @@ pub fn after_turn_end(
             // q6bix F-A. C# `NoEnergyGainPower.AfterTurnEnd`
             // (NoEnergyGainPower.cs:31-34): `PowerCmd.Remove(this)`, no side
             // guard. ExpectAFight's single-turn "no energy gain" debuff.
+            // v0.113.1 / v0.114.0 `NoEnergyGainPower.AfterSideTurnEnd`
+            // (NoEnergyGainPower.cs:34-40) adds the participant guard (C-1).
+            if state.game_version >= crate::GameVersion::V0_113_0
+                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
+            {
+                return None;
+            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -15841,20 +15843,23 @@ fn dispatch_before_card_played_powers_body(
     // Monologue uses the same "armed at BeforeCardPlayed" snapshot as
     // Strangle/SerpentForm, but its per-instance `counter` already holds the
     // running `StrengthApplied` accumulator (the total Strength it has granted
-    // this turn, undone at turn end). So Monologue arms via the otherwise-unused
-    // `skip_next_tick` flag instead of `counter`. C# `MonologuePower`
+    // this turn, undone at turn end). So Monologue arms via
+    // `TurnEvents::monologue_armed` instead of `counter`. C# `MonologuePower`
     // (MonologuePower.cs:53-72) snapshots the played card's Strength in
     // `BeforeCardPlayed` and applies it in `AfterCardPlayed`; a Monologue
-    // applied DURING this card's `OnPlay` is created with `skip_next_tick:
-    // false` (the `apply_power_*` default for non-V/W/F kinds), so it is never
+    // applied DURING this card's `OnPlay` has no armed entry, so it is never
     // armed for the card that created it — exactly C#'s "the applying card
     // isn't in the dictionary yet" behavior. Gated to the player power union so
     // a (hypothetical) enemy Monologue never dangles the flag.
+    //
+    // Armed as a per-instance COUNT of begun plays
+    // ([`crate::TurnEvents::monologue_armed`]), not a flag: C# keys
+    // `amountsForPlayedCards` by card, so a card Lost Lute auto-plays inside
+    // this card's `AfterCardPlayed` arms its own entry while this card's is
+    // still pending, and each `AfterCardPlayed` spends one.
     for uid in player_power_uids.iter().copied() {
-        if let Some(p) = state.powers.get_mut_by_id(uid.0) {
-            if p.kind == PowerKind::Monologue {
-                p.skip_next_tick = true;
-            }
+        if state.powers.get_by_id(uid.0).is_some_and(|p| p.kind == PowerKind::Monologue) {
+            state.monologue_arm(uid.0);
         }
     }
     // Storm uses the same transient `counter` lane, but snapshots the
@@ -17068,7 +17073,20 @@ fn tender_after_card_played(state: &mut CombatState, tender: crate::PowerUid) {
 /// Storm channels before Game Piece draws (Ironclad-6155-a0-act3#b3).
 #[inline]
 pub fn dispatch_after_card_played_player_lanes(state: &mut CombatState, ctx: &CardCtx) {
-    dispatch_after_card_played_player_powers(state, ctx, false);
+    dispatch_after_card_played_player_powers(state, ctx, false, &[]);
+}
+
+/// [`dispatch_after_card_played_player_lanes`] skipping the listeners `deferred`
+/// that the ordered walk parked behind a Lost Lute / Motif select (the uid list
+/// [`dispatch_after_card_played_ordered_enemy_hits`] returns): they run when the
+/// select is answered ([`crate::fool::run_deferred_walks`]).
+#[inline]
+pub fn dispatch_after_card_played_player_lanes_deferring(
+    state: &mut CombatState,
+    ctx: &CardCtx,
+    deferred: &[std::num::NonZeroU32],
+) {
+    dispatch_after_card_played_player_powers(state, ctx, false, deferred);
 }
 
 /// The ordered player-power walk of `Hook.AfterCardPlayed` that mutates
@@ -17077,16 +17095,37 @@ pub fn dispatch_after_card_played_player_lanes(state: &mut CombatState, ctx: &Ca
 /// Inline front of [`dispatch_after_card_played_ordered_enemy_hits_body`]: tests the body's own opening
 /// `present_kinds` gate here, so the common nothing-live play skips the
 /// call and the large body's prologue. The body re-tests it.
+///
+/// Returns the listeners a Lost Lute / Motif select parked
+/// ([`crate::fool::walk_defers`]), including the player-lane kinds
+/// ([`crate::fool::lane_defers`]) the caller must then skip
+/// ([`dispatch_after_card_played_player_lanes_deferring`]).
 #[inline]
-pub fn dispatch_after_card_played_ordered_enemy_hits(state: &mut CombatState, ctx: &CardCtx) {
+pub fn dispatch_after_card_played_ordered_enemy_hits(
+    state: &mut CombatState,
+    ctx: &CardCtx,
+) -> SmallVec<[std::num::NonZeroU32; 4]> {
+    ordered_enemy_hits(state, ctx, true)
+}
+
+#[inline]
+fn ordered_enemy_hits(
+    state: &mut CombatState,
+    ctx: &CardCtx,
+    defer_lanes: bool,
+) -> SmallVec<[std::num::NonZeroU32; 4]> {
     if !kinds_live(state, KindGate::AfterCardPlayedOrderedEnemyHit) {
-        return;
+        return SmallVec::new();
     }
-    dispatch_after_card_played_ordered_enemy_hits_body(state, ctx);
+    dispatch_after_card_played_ordered_enemy_hits_body(state, ctx, defer_lanes)
 }
 
 #[inline(never)]
-fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, ctx: &CardCtx) {
+fn dispatch_after_card_played_ordered_enemy_hits_body(
+    state: &mut CombatState,
+    ctx: &CardCtx,
+    defer_lanes: bool,
+) -> SmallVec<[std::num::NonZeroU32; 4]> {
     // ── React (ordered): player powers that hit enemies ─────────────────
     // C# `Hook.AfterCardPlayed` (Hook.cs:181) fans out to
     // `combatState.IterateHookListeners()` (CombatState.cs:521), which walks
@@ -17119,8 +17158,9 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
     //
     // Perf 2026-07-04: absence-gated on the three kinds this walk
     // discriminates on — when none is live the walk matches nothing.
+    let mut parked: SmallVec<[std::num::NonZeroU32; 4]> = SmallVec::new();
     if !kinds_live(state, KindGate::AfterCardPlayedOrderedEnemyHit) {
-        return;
+        return parked;
     }
     let is_soul = ctx.card_id == Some(crate::cards::CardId::Soul);
     let is_attack = ctx.card_type == Some(crate::cards::CardType::Attack);
@@ -17149,10 +17189,10 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
                         [walk_i + 1..]
                         .iter()
                         .filter(|u| {
-                            state
-                                .powers
-                                .get_by_id(u.0)
-                                .is_some_and(|p| crate::fool::walk_defers(p.kind))
+                            state.powers.get_by_id(u.0).is_some_and(|p| {
+                                crate::fool::walk_defers(p.kind)
+                                    && (defer_lanes || !crate::fool::lane_defers(p.kind))
+                            })
                         })
                         .map(|u| u.0)
                         .collect();
@@ -17160,6 +17200,8 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
                     // auto-played card's relic tail joins this frame
                     // (`combat_loop::after_card_played_buses_from`).
                     fool_walk_deferred = !rest.is_empty();
+                    let snapshots = crate::fool::take_walk_snapshots(state, &rest, is_power);
+                    parked.extend(rest.iter().copied());
                     crate::fool::fool_mut(state)
                         .deferred_walks
                         .push(crate::fool::DeferredWalk {
@@ -17168,6 +17210,9 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
                             seq: play_seq,
                             is_attack,
                             card: ctx.card_uid,
+                            card_type: ctx.card_type,
+                            is_soul,
+                            snapshots,
                         });
                 }
             }
@@ -17186,14 +17231,14 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // read the drained Strength in this same hook: a Lost Lute applied
             // after Tender auto-plays its attack one Strength down
             // (LostLutePower.cs:24-49; act23 dread Fool:1000 act2 combat@751).
-            PowerKind::Tender => tender_after_card_played(state, uid),
+            PowerKind::Tender if !fool_walk_deferred => tender_after_card_played(state, uid),
             // `BlackHolePower.AfterCardPlayed` (BlackHolePower.cs:21-27): the
             // stars this play spent in `SpendResources` deal the AoE now, in
             // the player's power order — a Calamity applied earlier adds its
             // card first (loadout Regent 1299 v0.107.1: the AoE kill's Gremlin
             // Horn draw landed before Calamity's card in Rust). See
             // `CombatState::spend_card_play_stars`.
-            PowerKind::BlackHole => {
+            PowerKind::BlackHole if !fool_walk_deferred => {
                 let spent = std::mem::take(&mut state.combat_log.black_hole_stars_spent_on_play);
                 if spent > 0 {
                     state.apply_black_hole_on_stars_event(spent);
@@ -17207,7 +17252,7 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // `BeforeCardPlayed` snapshot armed by [`arm_storm_snapshot`]; C#
             // records it only for POWER cards and channels it here
             // (StormPower.cs:42-64), flashing once. Always disarm.
-            PowerKind::Storm => {
+            PowerKind::Storm if !fool_walk_deferred => {
                 let snapshot = match state.powers.get_mut_by_id(uid.0) {
                     Some(power) => std::mem::take(&mut power.counter),
                     None => continue,
@@ -17234,7 +17279,7 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // (`get_random_enemy` mirrors `Rng.CombatTargets.NextItem`). C#
             // passes a `null` dealer; attributed to the player (SerpentForm
             // precedent). C# `HauntPower.AfterCardPlayed` (HauntPower.cs:19-30).
-            PowerKind::Haunt if is_soul => {
+            PowerKind::Haunt if is_soul && !fool_walk_deferred => {
                 let amount = state.powers.get_by_id(uid.0).map_or(0, |p| p.amount);
                 if amount > 0 {
                     if let Some(target) = state.get_random_enemy() {
@@ -17249,62 +17294,7 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
                     }
                 }
             }
-            // Panache (Colorless Uncommon power): C# `PanachePower
-            // .AfterCardPlayed` (PanachePower.cs:39-58) — decrement `CardsLeft`
-            // (counter) and when it reaches 0 deal `Amount` Unpowered damage to
-            // all hittable enemies, then reset `CardsLeft = 5`. Counter
-            // encoding: `counter == -1` means `alreadyApplied == false` — the
-            // first call (the Panache card's own play) sets counter = 5 without
-            // decrementing (C# `data.alreadyApplied`, PanachePower.cs:47-52).
-            // Panache is IsInstanced, so each instance is an independent
-            // countdown; the ordered walk handles each in application order.
-            // `cardPlay.Card.Owner == base.Owner.Player` is always true here.
-            // Bead `sts2-rs-5jgpx`.
-            PowerKind::Panache => {
-                let (damage_amount, counter) = match state.powers.get_by_id(uid.0) {
-                    Some(power) => (power.amount, power.counter),
-                    None => continue,
-                };
-                if counter == -1 {
-                    if let Some(power) = state.powers.get_mut_by_id(uid.0) {
-                        power.counter = 5;
-                    }
-                } else {
-                    let new_counter = counter.saturating_sub(1);
-                    if new_counter <= 0 {
-                        let alive_enemies: SmallVec<[CreatureUid; 4]> = state
-                            .enemy_uids
-                            .iter()
-                            .copied()
-                            .filter(|uid| {
-                                state
-                                    .creatures
-                                    .iter()
-                                    .any(|c| c.id == uid.0 && c.current_hp > 0)
-                            })
-                            .collect();
-                        // One multi-target `CreatureCmd.Damage`
-                        // (PanachePower.cs): kills die after the last hit.
-                        crate::damage::with_deferred_enemy_deaths(state, |state| {
-                            for enemy_uid in alive_enemies {
-                                crate::damage::apply_damage(
-                                    state,
-                                    CreatureRef::Player,
-                                    enemy_uid,
-                                    damage_amount,
-                                    ValueProps::UNPOWERED,
-                                    None,
-                                );
-                            }
-                        });
-                        if let Some(power) = state.powers.get_mut_by_id(uid.0) {
-                            power.counter = 5;
-                        }
-                    } else if let Some(power) = state.powers.get_mut_by_id(uid.0) {
-                        power.counter = new_counter;
-                    }
-                }
-            }
+            PowerKind::Panache if !fool_walk_deferred => panache_after_card_played(state, uid.0),
             // Juggling (v0.107.1 only — v0.111.0 moved the count + clone to
             // `BeforeCardPlayed`, see [`juggling_before_card_played_v0111`]):
             // C# `JugglingPower.AfterCardPlayed` (v0.107.1 JugglingPower.cs:36)
@@ -17313,13 +17303,13 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             // times to hand. It appends to the hand, so it fires in this
             // application-order walk: Juggling applied before Calamity puts
             // the clone ahead of Calamity's conjured Attacks (and vice versa).
-            PowerKind::Juggling if state.game_version >= crate::GameVersion::V0_113_0 => {
+            PowerKind::Juggling if state.game_version >= crate::GameVersion::V0_113_0 && !fool_walk_deferred => {
                 if let Some(card_uid) = ctx.card_uid {
                     juggling_after_card_played_v0113(state, card_uid);
                 }
             }
             PowerKind::Juggling
-                if is_attack && state.game_version < crate::GameVersion::V0_111_0 =>
+                if is_attack && state.game_version < crate::GameVersion::V0_111_0 && !fool_walk_deferred =>
             {
                 let Some(card_uid) = ctx.card_uid else {
                     continue;
@@ -17372,6 +17362,106 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(state: &mut CombatState, c
             _ => {}
         }
     }
+    parked
+}
+
+/// A seated-player `AfterCardPlayed` listener a Lost Lute / Motif select
+/// parked (audit A-3), with the per-play amount it owns
+/// ([`crate::fool::take_walk_snapshots`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeferredListener {
+    pub uid: std::num::NonZeroU32,
+    pub kind: PowerKind,
+    pub amount: i32,
+    pub owned: i32,
+    pub is_attack: bool,
+    pub is_soul: bool,
+    pub card: Option<CardUid>,
+    pub card_type: Option<crate::cards::CardType>,
+}
+
+/// Run one parked listener when the select that held it is answered: the
+/// bodies of the ordered walk's Storm / Haunt / Juggling / Black Hole / Tender
+/// arms and of the player lanes' Rage / Afterimage / Monologue / Devour Life /
+/// Subroutine / Pale Blue Dot / Master Planner, with the play's own snapshot.
+pub(crate) fn deferred_after_card_played(state: &mut CombatState, l: DeferredListener) {
+    use crate::cards::CardType;
+    let is_power = l.card_type == Some(CardType::Power);
+    match l.kind {
+        // StormPower.AfterCardPlayed (StormPower.cs:42-64).
+        PowerKind::Storm if is_power && l.owned > 0 => {
+            crate::event_log::flash_player_power(state, PowerKind::Storm);
+            for _ in 0..l.owned {
+                crate::orbs::channel_orb(state, crate::orbs::Orb::Lightning);
+            }
+        }
+        // SubroutinePower.AfterCardPlayed (SubroutinePower.cs:42-52).
+        PowerKind::Subroutine if is_power && l.owned > 0 => {
+            crate::event_log::flash_player_power(state, PowerKind::Subroutine);
+            for _ in 0..l.owned {
+                state.gain_energy(1);
+            }
+        }
+        // HauntPower.AfterCardPlayed (HauntPower.cs:19-30).
+        PowerKind::Haunt if l.is_soul && l.amount > 0 => {
+            if let Some(target) = state.get_random_enemy() {
+                crate::damage::apply_damage(
+                    state,
+                    CreatureRef::Player,
+                    target,
+                    l.amount,
+                    ValueProps::UNBLOCKABLE.union(ValueProps::UNPOWERED),
+                    None,
+                );
+            }
+        }
+        PowerKind::Juggling if state.game_version >= crate::GameVersion::V0_113_0 => {
+            if let Some(card) = l.card {
+                juggling_after_card_played_v0113(state, card);
+            }
+        }
+        // BlackHolePower.AfterCardPlayed (BlackHolePower.cs:21-27).
+        PowerKind::BlackHole if l.owned > 0 => state.apply_black_hole_on_stars_event(l.owned),
+        PowerKind::Tender => tender_after_card_played(state, crate::PowerUid(l.uid)),
+        // RagePower.AfterCardPlayed (RagePower.cs:25), Unpowered block.
+        PowerKind::Rage if l.is_attack => {
+            crate::card_effects::gain_block_player_unpowered(state, l.amount);
+        }
+        // AfterimagePower.AfterCardPlayed (AfterimagePower.cs:44).
+        PowerKind::Afterimage if l.owned > 0 => {
+            crate::card_effects::gain_block_player_unpowered(state, l.owned);
+        }
+        // MonologuePower.AfterCardPlayed (MonologuePower.cs:63-74).
+        PowerKind::Monologue if l.owned > 0 => {
+            crate::event_log::flash_player_power(state, PowerKind::Monologue);
+            let delta = crate::powers::regent::monologue_strength_per_card_played(l.amount, true);
+            if let Some(player_uid) = state.player.creature_uid {
+                if delta > 0 {
+                    crate::card_effects::apply_power_to_creature(state, player_uid, PowerKind::Strength, delta);
+                }
+            }
+            // The armed play was spent when the walk parked
+            // (`fool::take_walk_snapshots`).
+            if let Some(power) = state.powers.get_mut_by_id(l.uid) {
+                power.counter = power.counter.saturating_add(delta);
+            }
+        }
+        // DevourLifePower.AfterCardPlayed (DevourLifePower.cs:23-29).
+        PowerKind::DevourLifePower if l.is_soul && l.amount > 0 => {
+            state.summon_osty(l.amount);
+        }
+        PowerKind::PaleBlueDot => pale_blue_dot_after_card_played_v0111(state),
+        // MasterPlannerPower.AfterCardPlayed: a Skill gains Sly.
+        PowerKind::MasterPlanner if l.card_type == Some(CardType::Skill) && l.amount > 0 => {
+            crate::event_log::flash_player_power(state, PowerKind::MasterPlanner);
+            if let Some(uid) = l.card {
+                if !state.player.sly_this_combat.contains(&uid) {
+                    state.player.sly_this_combat.push(uid);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `CalamityPower.AfterCardPlayed`: armed at `BeforeCardPlayed` (see
@@ -17405,8 +17495,55 @@ pub(crate) fn calamity_after_card_played(
 }
 
 fn dispatch_after_card_played_impl(state: &mut CombatState, ctx: &CardCtx, run_ordered_walk: bool) {
-    dispatch_after_card_played_player_powers(state, ctx, run_ordered_walk);
+    dispatch_after_card_played_player_powers(state, ctx, run_ordered_walk, &[]);
     dispatch_after_card_played_other_creatures(state, ctx);
+}
+
+/// Advance this Panache instance after earlier power listeners complete.
+pub(crate) fn panache_after_card_played(state: &mut CombatState, uid: std::num::NonZeroU32) {
+    let (damage_amount, counter) = match state.powers.get_by_id(uid) {
+        Some(power) => (power.amount, power.counter),
+        None => return,
+    };
+    if counter == -1 {
+        if let Some(power) = state.powers.get_mut_by_id(uid) {
+            power.counter = 5;
+        }
+    } else {
+        let new_counter = counter.saturating_sub(1);
+        if new_counter <= 0 {
+            let alive_enemies: SmallVec<[CreatureUid; 4]> = state
+                .enemy_uids
+                .iter()
+                .copied()
+                .filter(|uid| {
+                    state
+                        .creatures
+                        .iter()
+                        .any(|c| c.id == uid.0 && c.current_hp > 0)
+                })
+                .collect();
+            // One multi-target `CreatureCmd.Damage`
+            // (PanachePower.cs): kills die after the last hit.
+            crate::damage::with_deferred_enemy_deaths(state, |state| {
+                for enemy_uid in alive_enemies {
+                    crate::damage::apply_damage(
+                        state,
+                        CreatureRef::Player,
+                        enemy_uid,
+                        damage_amount,
+                        ValueProps::UNPOWERED,
+                        None,
+                    );
+                }
+            });
+            if let Some(power) = state.powers.get_mut_by_id(uid) {
+                power.counter = 5;
+            }
+        } else if let Some(power) = state.powers.get_mut_by_id(uid) {
+            power.counter = new_counter;
+        }
+    }
 }
 
 pub(crate) fn serpent_after_card_played(state: &mut CombatState, uid: std::num::NonZeroU32) {
@@ -17497,7 +17634,7 @@ fn after_card_played_player_powers_residual(
         state.player.vigor_latch_card = None;
     }
     if run_ordered_walk {
-        dispatch_after_card_played_ordered_enemy_hits(state, ctx);
+        let _ = ordered_enemy_hits(state, ctx, false);
     }
 }
 
@@ -17510,12 +17647,21 @@ fn dispatch_after_card_played_player_powers(
     state: &mut CombatState,
     ctx: &CardCtx,
     run_ordered_walk: bool,
+    deferred: &[std::num::NonZeroU32],
 ) {
     if !kinds_live(state, KindGate::AfterCardPlayedPlayerPowers) {
         after_card_played_player_powers_residual(state, ctx, run_ordered_walk);
         return;
     }
-    dispatch_after_card_played_player_powers_body(state, ctx, run_ordered_walk);
+    dispatch_after_card_played_player_powers_body(state, ctx, run_ordered_walk, deferred);
+}
+
+/// Whether the ordered walk parked a `kind` listener (see
+/// [`dispatch_after_card_played_player_lanes_deferring`]).
+fn lane_parked(state: &CombatState, deferred: &[std::num::NonZeroU32], kind: PowerKind) -> bool {
+    deferred
+        .iter()
+        .any(|&u| state.powers.get_by_id(u).is_some_and(|p| p.kind == kind))
 }
 
 #[inline(never)]
@@ -17523,6 +17669,7 @@ fn dispatch_after_card_played_player_powers_body(
     state: &mut CombatState,
     ctx: &CardCtx,
     run_ordered_walk: bool,
+    deferred: &[std::num::NonZeroU32],
 ) {
     // Whole-dispatcher gate: `present_kinds` is a superset of every live
     // kind, so with none of the kinds a lane below reacts to, only the
@@ -17547,6 +17694,7 @@ fn dispatch_after_card_played_player_powers_body(
     // ── React: PaleBlueDot (v0.111.0 rework) ───────────────────────────
     if state.game_version >= crate::GameVersion::V0_111_0
         && power_kind_live(state, PowerKind::PaleBlueDot)
+        && !lane_parked(state, deferred, PowerKind::PaleBlueDot)
     {
         pale_blue_dot_after_card_played_v0111(state);
     }
@@ -17558,7 +17706,7 @@ fn dispatch_after_card_played_player_powers_body(
     // discard of it auto-plays it. Bead `sts2-rs-masterplanner-sly`.
     // present_kinds lane gate (perf): no live MasterPlanner ⇒ the helper's
     // own `player_power_amount(MasterPlanner) <= 0` early-return fires.
-    if power_kind_live(state, PowerKind::MasterPlanner) {
+    if power_kind_live(state, PowerKind::MasterPlanner) && !lane_parked(state, deferred, PowerKind::MasterPlanner) {
         master_planner_after_card_played(state, ctx);
     }
 
@@ -17622,6 +17770,8 @@ fn dispatch_after_card_played_player_powers_body(
                     v.push(uid);
                 }
             }
+            // Listeners a Lost Lute / Motif select parked run on its answer.
+            v.retain(|u| !deferred.contains(&u.0));
             v
         } else {
             SmallVec::new()
@@ -18011,7 +18161,7 @@ fn dispatch_after_card_played_player_powers_body(
     // runs that walk itself BEFORE the relic bus (C# listener order: player
     // powers, then relics) and passes `run_ordered_walk = false`.
     if run_ordered_walk {
-        dispatch_after_card_played_ordered_enemy_hits(state, ctx);
+        let _ = ordered_enemy_hits(state, ctx, false);
     }
 
     // Juggling (v0.107.1 `AfterCardPlayed`) fires in the ordered walk
@@ -18031,9 +18181,9 @@ fn dispatch_after_card_played_player_powers_body(
     //
     // Encoding: `amount` = per-card Strength (1, never upgraded — OnUpgrade only
     // adds Retain); `counter` = the `StrengthApplied` accumulator; the
-    // before-play arm set `skip_next_tick` on every Monologue present BEFORE this
-    // card's `OnPlay`. Only armed instances react (a Monologue applied THIS play
-    // has `skip_next_tick == false` → it never buffs the card that created it,
+    // before-play arm counted one begun play on every Monologue present BEFORE
+    // this card's `OnPlay`. Only armed instances react (a Monologue applied THIS
+    // play has no armed entry → it never buffs the card that created it,
     // matching C#'s "the applying card isn't in the dictionary yet"). Disarm and
     // bump the accumulator after granting. Player creature uid resolves the
     // Strength target. Collect first to avoid mutating mid-iteration.
@@ -18047,7 +18197,8 @@ fn dispatch_after_card_played_player_powers_body(
                 state
                     .powers
                     .iter()
-                    .find(|p| p.id == uid.0 && p.kind == PowerKind::Monologue && p.skip_next_tick)
+                    .find(|p| p.id == uid.0 && p.kind == PowerKind::Monologue)
+                    .filter(|_| state.monologue_armed(uid.0) > 0)
                     .map(|p| (uid, p.amount))
             })
             .collect();
@@ -18071,18 +18222,16 @@ fn dispatch_after_card_played_player_powers_body(
                             delta,
                         );
                     }
+                    state.monologue_take_arm(puid.0);
                     if let Some(power) = state.powers.get_mut_by_id(puid.0) {
                         power.counter = power.counter.saturating_add(delta);
-                        power.skip_next_tick = false;
                     }
                 }
             } else {
                 // No mirror creature wired (legacy fixtures): still disarm so the
-                // transient flag never dangles across an action boundary.
+                // transient count never dangles across an action boundary.
                 for (puid, _) in monologue_grants {
-                    if let Some(power) = state.powers.get_mut_by_id(puid.0) {
-                        power.skip_next_tick = false;
-                    }
+                    state.monologue_take_arm(puid.0);
                 }
             }
         }
@@ -19611,6 +19760,11 @@ fn dispatch_after_turn_end_late_seated(state: &mut CombatState, ctx: &TurnSideCt
 #[allow(clippy::inline_always)]
 #[inline(always)]
 pub fn dispatch_after_turn_end(state: &mut CombatState, ctx: &TurnSideCtx) {
+    // Audit C-2: rewritten at every enemy turn end, even when no listener is
+    // live and the walk below is skipped.
+    if ctx.side == Side::Enemy {
+        state.combat_log.player_plating_early_tick = None;
+    }
     dispatch_after_turn_end_seated(state, ctx);
     crate::coop::seat_pass(state, ctx, |state, ctx| {
         dispatch_after_turn_end_seated(state, ctx);
@@ -19978,12 +20132,36 @@ fn dispatch_after_turn_end_body(state: &mut CombatState, ctx: &TurnSideCtx) {
     // In a co-op seat pass the walk yields only the seated teammate's
     // listeners, so their Weak / Vulnerable / Frail tick here like ours.
     if ctx.side == Side::Enemy {
+        let plating_before = player_plating(state);
         let mut effects: SmallVec<[Effect; 4]> = SmallVec::new();
         push_on_turn_end_enemy_side(state, &TurnSelfCtx::default(), &mut effects);
         apply_effects(state, &effects);
+        // Audit C-2: note the player's Plating this walk ticked a side turn
+        // ahead of C#'s `AfterSideTurnStart`, for the observation of a select
+        // opened before the player's next action.
+        if let Some((uid, before)) = plating_before {
+            let after = state.powers.get_by_id(uid).map_or(0, |p| p.amount);
+            if after < before {
+                state.combat_log.player_plating_early_tick = Some((uid, before, after));
+            }
+        }
     }
     // (Slumber and Asleep tick inside the walk above, at their listener
     // positions.)
+}
+
+/// The seated player's Plating `(uid, amount)`, if any.
+fn player_plating(state: &CombatState) -> Option<(std::num::NonZeroU32, i32)> {
+    if !power_kind_live(state, PowerKind::Plating) {
+        return None;
+    }
+    state.player_power_uids().iter().find_map(|u| {
+        state
+            .powers
+            .get_by_id(u.0)
+            .filter(|p| p.kind == PowerKind::Plating)
+            .map(|p| (p.id, p.amount))
+    })
 }
 
 /// Fire `on_turn_end_enemy_side` on every listener and apply any deferred
@@ -28161,6 +28339,32 @@ mod tests {
         assert!(!state.powers.iter().any(|p| p.id == uid.0));
     }
 
+    /// Audit C-1: v0.113.1+ `NoDrawPower` / `NoEnergyGainPower.AfterSideTurnEnd`
+    /// remove only when the owner participated. A player-owned one survives
+    /// the enemy turn end; the player's own turn end still removes it. Before
+    /// v0.113.0 the old unguarded `AfterTurnEnd` removal stays.
+    #[test]
+    fn after_turn_end_no_draw_and_no_energy_gain_need_the_owner_turn() {
+        for kind in [PowerKind::NoDraw, PowerKind::NoEnergyGain] {
+            let (mut state, uid) = state_with_player_power(kind, 1);
+            state.game_version = crate::GameVersion::V0_114_0;
+            dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+            assert!(
+                state.powers.iter().any(|p| p.id == uid.0),
+                "{kind:?} survives the enemy turn end"
+            );
+            dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Player });
+            assert!(
+                !state.powers.iter().any(|p| p.id == uid.0),
+                "{kind:?} removed at the player's turn end"
+            );
+            let (mut old, old_uid) = state_with_player_power(kind, 1);
+            old.game_version = crate::GameVersion::V0_107_1;
+            dispatch_after_turn_end(&mut old, &TurnSideCtx { side: Side::Enemy });
+            assert!(!old.powers.iter().any(|p| p.id == old_uid.0), "{kind:?} pre-v0.113 unguarded");
+        }
+    }
+
     /// NoBlock (PanicButton) — C# decrements only on the enemy turn end;
     /// survives the player turn end unchanged.
     #[test]
@@ -30025,6 +30229,49 @@ mod tests {
         state.combat_log.taking_extra_turn = true;
         dispatch_after_side_turn_start(&mut state, &TurnSideCtx { side: Side::Player });
         assert_eq!(amount(&state), 2);
+    }
+
+    /// Audit C-2: the enemy turn end's Plating tick runs a side turn ahead of
+    /// C#'s `PlatingPower.AfterSideTurnStart`, so it leaves the observation
+    /// latch `(uid, before, after)` for a select opened before the player's
+    /// next action; the player's first action clears it. A tick that removes
+    /// the last stack is recorded too, and a later enemy turn end without
+    /// Plating rewrites it to `None`.
+    #[test]
+    fn enemy_turn_end_plating_tick_leaves_the_early_tick_latch() {
+        let (mut state, uid) = state_with_player_power(PowerKind::Plating, 2);
+        let _ = state.init_player_creature();
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Player });
+        assert_eq!(state.combat_log.player_plating_early_tick, None, "player side: no tick");
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+        assert_eq!(state.combat_log.player_plating_early_tick, Some((uid.0, 2, 1)));
+        let mut ended = state.clone();
+        let _ = crate::combat_loop::end_player_turn_phase_one(&mut ended);
+        assert_eq!(ended.combat_log.player_plating_early_tick, None, "the end of turn clears it");
+
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+        assert_eq!(state.combat_log.player_plating_early_tick, Some((uid.0, 1, 0)), "last stack");
+        assert!(state.powers.get_by_id(uid.0).is_none(), "removed");
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+        assert_eq!(state.combat_log.player_plating_early_tick, None, "no Plating left");
+    }
+
+    /// Audit C-2, Colossus: C# `ColossusPower.AfterSideTurnEnd` decrements on
+    /// `side == CombatSide.Enemy` (ColossusPower.cs), the very walk Rust ticks
+    /// it in, so Colossus has no time shift to correct (unlike Plating) and
+    /// leaves no latch. The player side's turn end does not tick it.
+    #[test]
+    fn colossus_ticks_at_the_enemy_turn_end_like_csharp() {
+        let (mut state, uid) = state_with_player_power(PowerKind::Colossus, 2);
+        let _ = state.init_player_creature();
+        let amount = |s: &CombatState| s.powers.get_by_id(uid.0).map_or(0, |p| p.amount);
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Player });
+        assert_eq!(amount(&state), 2);
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+        assert_eq!(amount(&state), 1);
+        assert_eq!(state.combat_log.player_plating_early_tick, None);
+        dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
+        assert!(state.powers.get_by_id(uid.0).is_none(), "PowerCmd.Decrement removes at 0");
     }
 
     /// **`Rampart` side gate** (`sts2-rs-ybtmu`): fires only on the PLAYER's

@@ -661,9 +661,23 @@ fn hash_enemies_cards_items_pending_skipping<E: HashEncoding, H: Hasher>(
     // so far tell such states apart.
     if let Some(r) = state.enemy_side_replay.as_ref() {
         0xC2u8.hash(h);
-        if let Some(play) = r.play {
-            play.hash(h);
-            r.dying.hash(h);
+        match &r.play {
+            None => {}
+            Some(crate::CapturedAction::PlayCard { hand_index, target }) => {
+                (*hand_index, *target).hash(h);
+                r.dying.hash(h);
+            }
+            Some(crate::CapturedAction::DrinkPotion { potion_slot, target, ally }) => {
+                0xD1u8.hash(h);
+                (*potion_slot, *target, *ally).hash(h);
+                r.dying.hash(h);
+            }
+            Some(crate::CapturedAction::ResolveChoice { selection, atomic }) => {
+                0xD2u8.hash(h);
+                selection.hash(h);
+                atomic.hash(h);
+                r.dying.hash(h);
+            }
         }
         r.answers.hash(h);
     }

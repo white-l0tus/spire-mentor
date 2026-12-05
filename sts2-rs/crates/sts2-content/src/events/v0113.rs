@@ -478,7 +478,7 @@ pub const WUPPY_CAUTIOUS_HP: i32 = 30;
 /// `GetHpLoss`: `CurrentHp * 0.05`. `CreatureCmd.Damage` truncates the
 /// decimal (`(int)damageRemaining`), so the HP actually lost is the floor.
 fn wuppy_hp_loss(state: &RunState) -> i32 {
-    state.current_hp.max(0) * 5 / 100
+    super::entry_hp(state).max(0) / 20
 }
 
 /// `IsAllowed`: `CurrentHp > CurrentHp * 0.05` (any living player) and no

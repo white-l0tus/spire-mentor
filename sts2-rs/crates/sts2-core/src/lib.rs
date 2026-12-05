@@ -3923,6 +3923,13 @@ pub enum EndTurnResume {
         /// Turn-end-in-hand cards after the suspended one.
         remaining: u8,
     },
+    /// Later turn-end cards are already on Play behind the suspended effect.
+    QueuedTurnEndCards {
+        /// Card whose effect is waiting on a choice.
+        current: CardUid,
+        /// Number of queued effects after it.
+        remaining: u8,
+    },
 }
 
 /// Continuation that re-enters a re-selection auto-play loop for its
@@ -4044,9 +4051,10 @@ impl Eq for AutoPlayLoopCont {}
 /// and that state is what the player sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnemySideCapture {
-    /// For a hand play interrupted by a kill draw, replay that play and
-    /// keep the dying creature visible at the suspended choice.
-    pub play: Option<(u8, Option<u8>)>,
+    /// For a player action interrupted by a blocking listener draw (a kill's
+    /// Gremlin Horn, a hit's Centennial Puzzle), replay that action and keep
+    /// the dying creature visible at the suspended choice.
+    pub play: Option<CapturedAction>,
     pub dying: Option<CreatureUid>,
     /// The state as the enemy side began, with no capture or replay set.
     pub snapshot: Box<CombatState>,
@@ -4056,6 +4064,23 @@ pub struct EnemySideCapture {
     pub next: usize,
     /// The state at the first select with no answer, its choice open.
     pub captured: Option<Box<CombatState>>,
+}
+
+/// The player action an [`EnemySideCapture`] replays from its snapshot when a
+/// listener draw inside it opened a select (audit A-1, A-2). AlphaDefect's
+/// host opens that select where the listener awaits it, in the middle of the
+/// action; Rust runs the action to the end, so it captures the state at the
+/// select and replays the action with the answer given inline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedAction {
+    /// `Action::PlayCard` from the hand.
+    PlayCard { hand_index: u8, target: Option<u8> },
+    /// `Action::DrinkPotion` / `Action::DrinkPotionAtAlly`.
+    DrinkPotion { potion_slot: u8, target: Option<u8>, ally: Option<u8> },
+    /// The answer to an open select, whose resume (the rest of a card, a
+    /// parked Lost Lute walk) runs the listener. `atomic` is
+    /// [`resolve_choice_atomic_apply`]'s whole-set form.
+    ResolveChoice { selection: SmallVec<[u8; 4]>, atomic: bool },
 }
 
 impl CombatState {
@@ -4081,9 +4106,9 @@ impl CombatState {
 /// `answers` plus the new one. See [`EnemySideCapture`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnemySideReplay {
-    /// For a hand play interrupted by a kill draw, replay that play and
-    /// keep the dying creature visible at the suspended choice.
-    pub play: Option<(u8, Option<u8>)>,
+    /// For a player action interrupted by a blocking listener draw, replay
+    /// that action and keep the dying creature visible at the suspended choice.
+    pub play: Option<CapturedAction>,
     pub dying: Option<CreatureUid>,
     pub snapshot: Box<CombatState>,
     pub answers: SmallVec<[SmallVec<[u8; 4]>; 2]>,
@@ -4263,6 +4288,25 @@ pub struct TurnEvents {
     /// `combat_loop::spend_card_stars`, drained in
     /// `combat_loop::dispatch_after_card_played_buses`. Transient.
     pub black_hole_stars_spent_on_play: i32,
+    /// Engine-private scratch: per Monologue instance, how many begun plays it
+    /// armed in `BeforeCardPlayed` and has not yet granted for. C#
+    /// `MonologuePower.amountsForPlayedCards` keeps one entry per card, so a
+    /// card Lost Lute auto-plays inside another card's `AfterCardPlayed` arms
+    /// its own entry while the outer card's is still pending; a single flag
+    /// lost one of them (Monologue applied before the Lost Lute, nested select:
+    /// Strength +1 instead of C#'s +2). See [`CombatState::monologue_arm`].
+    pub monologue_armed: SmallVec<[(NonZeroU32, u16); 2]>,
+    /// Observation-only latch (audit C-2): the player's Plating this enemy
+    /// turn end ticked `(uid, amount before, amount after)`. C#
+    /// `PlatingPower.AfterSideTurnStart` decrements a player's Plating at the
+    /// player's next side turn start (PlatingPower.cs), which AlphaDefect's
+    /// host runs after the turn-start selects; Rust ticks it in the enemy's
+    /// `AfterSideTurnEnd` walk (`hooks::on_turn_end_enemy_side`). A select
+    /// open before the player's first action of the next turn therefore
+    /// shows the C# stack as `before`. Rewritten at every enemy turn end and
+    /// cleared by the player's first action (a play, a potion, the end of
+    /// turn); never read by the engine.
+    pub player_plating_early_tick: Option<(NonZeroU32, i32, i32)>,
     /// Engine-private scratch: the player's Osty landed a hit of the current
     /// attack command. `BoneFlute.AfterAttack` (BoneFlute.cs) grants its block
     /// once per Osty `AttackCommand`, after all of its hits; the per-hit damage
@@ -4758,6 +4802,8 @@ impl Clone for TurnEvents {
             osty_attack_command_open,
             player_attack_hit_open,
             black_hole_stars_spent_on_play,
+            monologue_armed,
+            player_plating_early_tick,
             bone_flute_latched,
             osty_powered_hits_by_target_this_turn,
             cards_exhausted_this_turn,
@@ -4826,6 +4872,8 @@ impl Clone for TurnEvents {
             osty_attack_command_open: *osty_attack_command_open,
             player_attack_hit_open: *player_attack_hit_open,
             black_hole_stars_spent_on_play: *black_hole_stars_spent_on_play,
+            monologue_armed: crate::clone_copy_sv(monologue_armed),
+            player_plating_early_tick: *player_plating_early_tick,
             bone_flute_latched: *bone_flute_latched,
             osty_powered_hits_by_target_this_turn: crate::clone_copy_sv(
                 osty_powered_hits_by_target_this_turn,
@@ -4923,6 +4971,7 @@ impl TurnEvents {
         self.doom_applied_by_player_this_turn = false;
         self.osty_attacks_this_turn = 0;
         self.black_hole_stars_spent_on_play = 0;
+        self.monologue_armed.clear();
         self.bone_flute_latched = false;
         self.fetch_played_this_turn.clear();
         self.osty_powered_hits_by_target_this_turn.clear();
@@ -6935,6 +6984,48 @@ impl CombatState {
     /// it without re-shaping the call chain.
     pub fn spend_stars(&mut self, amount: i32) -> i32 {
         self.spend_stars_inner(amount, false)
+    }
+
+    /// Monologue instance `uid`'s begun-but-ungranted plays
+    /// ([`TurnEvents::monologue_armed`]).
+    #[must_use]
+    pub fn monologue_armed(&self, uid: NonZeroU32) -> u16 {
+        self.combat_log
+            .monologue_armed
+            .iter()
+            .find(|e| e.0 == uid)
+            .map_or(0, |e| e.1)
+    }
+
+    /// Set Monologue instance `uid`'s armed count (a faulted nested play
+    /// restores the caller's).
+    pub fn set_monologue_armed(&mut self, uid: NonZeroU32, n: u16) {
+        let log = &mut self.combat_log.monologue_armed;
+        match log.iter().position(|e| e.0 == uid) {
+            Some(i) if n == 0 => {
+                log.remove(i);
+            }
+            Some(i) => log[i].1 = n,
+            None if n > 0 => log.push((uid, n)),
+            None => {}
+        }
+    }
+
+    /// C# `MonologuePower.BeforeCardPlayed`: record one more begun play.
+    pub fn monologue_arm(&mut self, uid: NonZeroU32) {
+        let n = self.monologue_armed(uid).saturating_add(1);
+        self.set_monologue_armed(uid, n);
+    }
+
+    /// C# `MonologuePower.AfterCardPlayed`'s `amountsForPlayedCards.Remove`:
+    /// spend one armed play, `false` when none is pending.
+    pub fn monologue_take_arm(&mut self, uid: NonZeroU32) -> bool {
+        let n = self.monologue_armed(uid);
+        if n == 0 {
+            return false;
+        }
+        self.set_monologue_armed(uid, n - 1);
+        true
     }
 
     /// [`Self::spend_stars`] for a card play's `SpendResources` star leg:
@@ -12110,9 +12201,9 @@ fn apply_action(state: &mut CombatState, action: Action) -> StepResult {
         Action::DrinkPotion {
             potion_slot,
             target,
-        } => drink_potion(state, potion_slot, target, None),
+        } => drink_potion_capturing(state, potion_slot, target, None),
         Action::DrinkPotionAtAlly { potion_slot, ally } => {
-            drink_potion(state, potion_slot, None, Some(ally))
+            drink_potion_capturing(state, potion_slot, None, Some(ally))
         }
         Action::Channel { orb, .. } => {
             // Bead sts2-rs-spy (P7-7). Direct channel for scripted-play
@@ -12138,8 +12229,70 @@ fn apply_action(state: &mut CombatState, action: Action) -> StepResult {
             if let Some(replay) = state.enemy_side_replay.take() {
                 return crate::combat_loop::replay_enemy_side(state, *replay, selection, false);
             }
+            if crate::combat_loop::begin_action_capture(state, || CapturedAction::ResolveChoice {
+                selection: selection.clone(),
+                atomic: false,
+            }) {
+                return run_captured_action(
+                    state,
+                    &CapturedAction::ResolveChoice { selection, atomic: false },
+                );
+            }
             let result = resolve_choice_action(state, &selection, /*flush_played=*/ true);
             end_combat_after_pick(state, result)
+        }
+    }
+}
+
+/// [`drink_potion`] under an action capture when one is possible (audit A-1:
+/// a potion kill's Gremlin Horn draw, or a potion's self-damage's Centennial
+/// Puzzle draw, opening Stratagem's grid).
+fn drink_potion_capturing(
+    state: &mut CombatState,
+    potion_slot: u8,
+    target: Option<u8>,
+    ally: Option<u8>,
+) -> StepResult {
+    state.combat_log.player_plating_early_tick = None;
+    let action = CapturedAction::DrinkPotion { potion_slot, target, ally };
+    if crate::combat_loop::begin_action_capture(state, || action.clone()) {
+        return run_captured_action(state, &action);
+    }
+    drink_potion(state, potion_slot, target, ally)
+}
+
+/// Run `action` with its dormant capture on
+/// [`TurnEvents::card_death_capture`] (set by
+/// `combat_loop::begin_action_capture`, or by an enemy-side replay rerunning
+/// it from its snapshot), then end the capture: a select a blocking listener
+/// draw opened inside the action becomes the state the player sees.
+pub(crate) fn run_captured_action(state: &mut CombatState, action: &CapturedAction) -> StepResult {
+    match action {
+        CapturedAction::PlayCard { hand_index, target } => {
+            crate::combat_loop::play_card_captured(state, *hand_index, *target)
+        }
+        CapturedAction::DrinkPotion { potion_slot, target, ally } => {
+            let result = drink_potion(state, *potion_slot, *target, *ally);
+            crate::combat_loop::finish_action_capture(state, result)
+        }
+        CapturedAction::ResolveChoice { selection, atomic: false } => {
+            let result = resolve_choice_action(state, selection, /*flush_played=*/ true);
+            let result = end_combat_after_pick(state, result);
+            crate::combat_loop::finish_action_capture(state, result)
+        }
+        CapturedAction::ResolveChoice { selection, atomic: true } => {
+            let result = match state.pending_choice.take() {
+                Some(pc) => {
+                    let result = resolve_choice_atomic(state, pc, selection, /*flush_played=*/ true);
+                    end_combat_after_pick(state, result)
+                }
+                None => StepResult::Advanced,
+            };
+            let result = crate::combat_loop::finish_action_capture(state, result);
+            if surface_parked_hook_choice(state) {
+                return StepResult::PendingChoice;
+            }
+            result
         }
     }
 }
@@ -12408,6 +12561,17 @@ pub fn resolve_choice_atomic_apply(state: &mut CombatState, selection: &[u8]) ->
             true,
         );
     }
+    if state.pending_choice.is_some()
+        && crate::combat_loop::begin_action_capture(state, || CapturedAction::ResolveChoice {
+            selection: selection.iter().copied().collect(),
+            atomic: true,
+        })
+    {
+        return run_captured_action(
+            state,
+            &CapturedAction::ResolveChoice { selection: selection.iter().copied().collect(), atomic: true },
+        );
+    }
     let Some(pc) = state.pending_choice.take() else {
         return StepResult::Advanced;
     };
@@ -12479,7 +12643,10 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         ),
         EndTurnResume::BeforeFlush => Some(crate::combat_loop::resume_end_turn_before_flush(state)),
         EndTurnResume::TurnEndInHand { remaining } => Some(
-            crate::combat_loop::resume_end_turn_in_hand(state, remaining),
+            crate::combat_loop::resume_end_turn_in_hand(state, remaining, None),
+        ),
+        EndTurnResume::QueuedTurnEndCards { current, remaining } => Some(
+            crate::combat_loop::resume_end_turn_in_hand(state, remaining, Some(current)),
         ),
     }
 }

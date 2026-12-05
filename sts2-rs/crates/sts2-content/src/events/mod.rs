@@ -426,6 +426,17 @@ pub fn relic_trader_allowed(state: &RunState) -> bool {
             >= 5
 }
 
+/// The player's HP when the event bound, before the room-entry hooks
+/// (Planisphere's heal on a `?` node). C# `EventModel.BeginEvent` runs
+/// `CalculateVars()` before `EventRoom` fires `Hook.AfterRoomEntered`
+/// (EventModel.cs:249-250, EventRoom.cs:85), so a var computed from the
+/// current HP reads this snapshot (audit E-1: Unrest Site's `Heal`; Wuppy in
+/// Trouble's HP loss). Falls back to the live HP outside a bound event.
+#[must_use]
+pub fn entry_hp(state: &RunState) -> i32 {
+    state.event_state.initial_hp.unwrap_or(state.current_hp)
+}
+
 /// Every localized-template value for one option: the static
 /// [`EventOptionSpec::default_vars`], plus whatever
 /// [`EventOptionSpec::vars_fn`] computes from the run. Dynamic

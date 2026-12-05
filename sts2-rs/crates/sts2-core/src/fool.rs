@@ -331,6 +331,7 @@ pub fn attack_skipped(state: &mut CombatState) {
     if fool(state).is_some_and(|f| f.attacked_card == Some(card)) {
         return;
     }
+    state.player.attack_command_suppressed_this_play = true;
     if state.player.vigor_latch_card == Some(card) {
         state.player.vigor_latch_card = None;
         let vigor: SmallVec<[crate::PowerUid; 2]> = state
@@ -455,13 +456,7 @@ pub fn shoot_arrow_at_target_with(
     target: CreatureUid,
     action: impl FnOnce(&mut CombatState),
 ) -> bool {
-    if !enabled(state) || !is_alive(state, target) {
-        attack_skipped(state);
-        return false;
-    }
-    let from_card = crate::card_effects::resolving_card_uid(state).is_some();
-    let Some(slot) = try_shoot_arrow(state, from_card) else {
-        attack_skipped(state);
+    let Some(slot) = try_shoot_at_living_target(state, target) else {
         return false;
     };
     action(state);
@@ -471,6 +466,20 @@ pub fn shoot_arrow_at_target_with(
     crate::hooks::grant_latched_skittish(state);
     impale(state, target, slot);
     true
+}
+
+/// Start a targeted shot and record a skipped attack when no shot can be made.
+pub fn try_shoot_at_living_target(state: &mut CombatState, target: CreatureUid) -> Option<usize> {
+    if !enabled(state) || !is_alive(state, target) {
+        attack_skipped(state);
+        return None;
+    }
+    let from_card = crate::card_effects::resolving_card_uid(state).is_some();
+    let slot = try_shoot_arrow(state, from_card);
+    if slot.is_none() {
+        attack_skipped(state);
+    }
+    slot
 }
 
 /// The tail of `ArrowCmd.ImpaleTarget` after the attack: ensure the
@@ -1226,14 +1235,98 @@ pub struct DeferredWalk {
     pub is_attack: bool,
     /// The played card (Stretch's latch).
     pub card: Option<CardUid>,
+    /// The played card's type: Storm / Subroutine fire for a Power, Master
+    /// Planner for a Skill.
+    pub card_type: Option<crate::cards::CardType>,
+    /// Whether the played card is a Soul (Haunt, Devour Life).
+    pub is_soul: bool,
+    /// The per-play amounts the deferred listeners own, taken from their
+    /// arming when the walk parked ([`take_walk_snapshots`]). C# keys these
+    /// by card (`amountsForPlayedCards`), so the auto-played card that
+    /// surfaced the select re-arms and spends its own entry first.
+    pub snapshots: SmallVec<[(std::num::NonZeroU32, i32); 2]>,
 }
 
-/// The listeners a surfaced Lost Lute auto-play holds back: the Fool powers,
-/// Calamity and Stretch. Other kinds in the walk are not deferred yet.
+/// The listeners a surfaced Lost Lute / Motif select holds back. C#
+/// `Hook.AfterCardPlayed` awaits each listener in `IterateHookListeners`
+/// order, so every seated-player power after the one that opened the select
+/// waits for the answer: the Fool powers, Calamity, Stretch, Serpent Form,
+/// Panache, and (audit A-3) Storm, Haunt, Juggling, Black Hole, Tender and
+/// the player lanes' Rage, Afterimage, Monologue, Devour Life, Subroutine,
+/// Pale Blue Dot and Master Planner (each `AfterCardPlayed` in v0.114.0).
 #[must_use]
 pub fn walk_defers(kind: PowerKind) -> bool {
-    AFTER_CARD_PLAYED_KINDS.contains(&kind)
-        || matches!(kind, PowerKind::Calamity | PowerKind::Stretch | PowerKind::SerpentForm)
+    AFTER_CARD_PLAYED_KINDS.contains(&kind) || walk_defers_extra(kind) || lane_defers(kind)
+}
+
+fn walk_defers_extra(kind: PowerKind) -> bool {
+    matches!(
+        kind,
+        PowerKind::Calamity
+            | PowerKind::Stretch
+            | PowerKind::SerpentForm
+            | PowerKind::Panache
+            | PowerKind::Storm
+            | PowerKind::Haunt
+            | PowerKind::Juggling
+            | PowerKind::BlackHole
+            | PowerKind::Tender
+    )
+}
+
+/// The player-lane kinds ([`crate::hooks::dispatch_after_card_played_player_lanes`])
+/// a parked walk holds back. Vigor / Gigantification (`AfterAttack`), Rupture's
+/// Strength flush and Smoggy stay in their lanes.
+#[must_use]
+pub fn lane_defers(kind: PowerKind) -> bool {
+    matches!(
+        kind,
+        PowerKind::Rage
+            | PowerKind::Afterimage
+            | PowerKind::Monologue
+            | PowerKind::DevourLifePower
+            | PowerKind::Subroutine
+            | PowerKind::PaleBlueDot
+            | PowerKind::MasterPlanner
+    )
+}
+
+/// Take the per-play amounts the deferred listeners `uids` own out of their
+/// arming, as their lanes would have spent them now: Storm's and Subroutine's
+/// `BeforeCardPlayed` stack snapshot (a Power card's only), Afterimage's share
+/// of the summed snapshots, one of Monologue's armed plays (as 1) and the
+/// Black Hole stars this play spent. C# keys these by card
+/// (`amountsForPlayedCards`); the auto-played card that surfaced the select
+/// keeps its own entry: Afterimage leaves its share in the sum, and Monologue's
+/// armed count keeps that card's play for its own lanes.
+pub fn take_walk_snapshots(
+    state: &mut CombatState,
+    uids: &[std::num::NonZeroU32],
+    is_power: bool,
+) -> SmallVec<[(std::num::NonZeroU32, i32); 2]> {
+    let mut out = SmallVec::new();
+    for &uid in uids {
+        if state.powers.get_by_id(uid).is_some_and(|p| p.kind == PowerKind::Monologue) {
+            let owned = i32::from(state.monologue_take_arm(uid));
+            out.push((uid, owned));
+            continue;
+        }
+        let Some(p) = state.powers.get_mut_by_id(uid) else {
+            continue;
+        };
+        let owned = match p.kind {
+            PowerKind::Storm | PowerKind::Subroutine if is_power => std::mem::take(&mut p.counter),
+            PowerKind::Afterimage if p.counter > 0 => {
+                let grant = if p.counter > p.amount.max(1) { p.amount.max(1) } else { p.counter };
+                p.counter -= grant;
+                grant
+            }
+            PowerKind::BlackHole => std::mem::take(&mut state.combat_log.black_hole_stars_spent_on_play),
+            _ => continue,
+        };
+        out.push((uid, owned));
+    }
+    out
 }
 
 /// Whether `kind`'s `AfterCardPlayed` just surfaced an auto-played card's
@@ -1287,7 +1380,11 @@ fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
         seq,
         is_attack,
         card,
+        card_type,
+        is_soul,
+        snapshots,
     } = frame;
+    let owned = |uid| snapshots.iter().find(|(u, _)| *u == uid).map_or(0, |(_, v)| *v);
     for (i, &uid) in uids.iter().enumerate() {
         let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
             continue;
@@ -1297,15 +1394,25 @@ fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
             PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, is_attack),
             PowerKind::Stretch => release_stretch(state, card),
             PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
+            PowerKind::Panache => crate::hooks::panache_after_card_played(state, uid),
+            k if walk_defers_extra(k) || lane_defers(k) => crate::hooks::deferred_after_card_played(
+                state,
+                crate::hooks::DeferredListener { uid, kind: k, amount, owned: owned(uid), is_attack, is_soul, card, card_type },
+            ),
             _ => after_card_played_power_for(state, kind, amount, tags, seq),
         }
         if walk_suspended(state, kind, before) {
+            let rest: SmallVec<[std::num::NonZeroU32; 4]> = uids[i + 1..].iter().copied().collect();
+            let snapshots = snapshots.iter().copied().filter(|(u, _)| rest.contains(u)).collect();
             fool_mut(state).deferred_walks.push(DeferredWalk {
-                uids: uids[i + 1..].iter().copied().collect(),
+                uids: rest,
                 tags,
                 seq,
                 is_attack,
                 card,
+                card_type,
+                is_soul,
+                snapshots,
             });
             return true;
         }

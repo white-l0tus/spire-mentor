@@ -1920,3 +1920,109 @@ fn echoed_cho_ki_relatches_stretch_on_second_play() {
     assert_eq!(state.player.block, 110);
     assert_eq!(player_power(&state, PowerKind::Stretch), 44);
 }
+
+/// Audit A-3: a Lost Lute auto-play's select holds back every seated-player
+/// `AfterCardPlayed` listener after the Lost Lute (C# `Hook.AfterCardPlayed`
+/// awaits each listener), including the player lanes: Afterimage and
+/// Monologue applied after the Lost Lute grant nothing for the outer card
+/// until the select is answered, then one grant each for Begone and Cho Firm.
+#[test]
+fn lost_lute_select_defers_afterimage_and_monologue_after_it() {
+    let run = |lute_first: bool| {
+        let mut s = fresh(V113, CharacterId::Fool);
+        let p = s.player.creature_uid.unwrap();
+        let mut kinds = vec![(PowerKind::Afterimage, 1), (PowerKind::Monologue, 1)];
+        if lute_first {
+            kinds.insert(0, (PowerKind::LostLute, 1));
+        } else {
+            kinds.push((PowerKind::LostLute, 1));
+        }
+        for (kind, amount) in kinds {
+            sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, amount);
+        }
+        push_draw(&mut s, CardId::Begone);
+        for id in [CardId::StrikeFool, CardId::DefendFool, CardId::Jest] {
+            push_hand(&mut s, id, false);
+        }
+        s.player.block = 0;
+        play(&mut s, CardId::ChoFirm, false, None);
+        assert!(s.pending_choice.is_some(), "Begone's select");
+        let before = (s.player.block, player_power(&s, PowerKind::Strength));
+        while s.pending_choice.is_some() {
+            let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[0]);
+        }
+        let after = (s.player.block, player_power(&s, PowerKind::Strength));
+        (before, after)
+    };
+    let (ctl_before, ctl_after) = run(false);
+    let (def_before, def_after) = run(true);
+    assert_eq!(def_before.0, ctl_before.0 - 1, "Afterimage after the Lute waits");
+    assert_eq!(def_before.1, ctl_before.1 - 1, "Monologue after the Lute waits");
+    assert_eq!(def_after.0, ctl_after.0, "same Afterimage block once answered");
+    // C# keeps one Monologue entry per card. The parked listener keeps Cho
+    // Firm's while Begone spends its own.
+    assert_eq!(def_after.1, 2, "one Monologue Strength per card");
+    // With Monologue BEFORE the Lute it is not held back: Cho Firm's lane
+    // spends Cho Firm's entry while Begone's stays armed for Begone's own lane
+    // once the select is answered (a single armed flag lost Begone's).
+    assert_eq!(ctl_before.1, 1, "Cho Firm's Monologue Strength before the answer");
+    assert_eq!(ctl_after.1, 2, "Monologue before the Lute: one Strength per card");
+}
+
+/// Monologue applied before the Lost Lute, no select: the Lute's nested
+/// auto-play arms its own Monologue entry inside Cho Firm's `AfterCardPlayed`,
+/// so both cards grant Strength (C# `MonologuePower.amountsForPlayedCards`).
+#[test]
+fn monologue_before_lost_lute_counts_nested_auto_play() {
+    for monologue_first in [true, false] {
+        let mut s = fresh(V113, CharacterId::Fool);
+        let p = s.player.creature_uid.unwrap();
+        let mut kinds = vec![(PowerKind::LostLute, 1)];
+        if monologue_first {
+            kinds.insert(0, (PowerKind::Monologue, 1));
+        } else {
+            kinds.push((PowerKind::Monologue, 1));
+        }
+        for (kind, amount) in kinds {
+            sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, amount);
+        }
+        push_draw(&mut s, CardId::StrikeFool);
+        play(&mut s, CardId::ChoFirm, false, None);
+        assert!(s.pending_choice.is_none());
+        assert_eq!(
+            player_power(&s, PowerKind::Strength),
+            2,
+            "monologue_first={monologue_first}: Cho Firm and the auto-played Strike"
+        );
+        assert!(s.combat_log.monologue_armed.is_empty(), "no armed play dangles");
+        // The next card grants exactly one more.
+        push_hand(&mut s, CardId::DefendFool, false);
+        let before = player_power(&s, PowerKind::Strength);
+        play(&mut s, CardId::DefendFool, false, None);
+        assert_eq!(player_power(&s, PowerKind::Strength), before + 1);
+    }
+}
+
+/// Audit A-3: Tender after the Lost Lute walks with the parked listeners too;
+/// its play count for Cho Firm lands only once the select is answered.
+#[test]
+fn lost_lute_select_defers_tender_after_it() {
+    let mut s = fresh(V113, CharacterId::Fool);
+    let p = s.player.creature_uid.unwrap();
+    for kind in [PowerKind::LostLute, PowerKind::Tender] {
+        sts2_core::card_effects::apply_power_to_creature(&mut s, p, kind, 1);
+    }
+    push_draw(&mut s, CardId::Begone);
+    for id in [CardId::StrikeFool, CardId::DefendFool, CardId::Jest] {
+        push_hand(&mut s, id, false);
+    }
+    play(&mut s, CardId::ChoFirm, false, None);
+    assert!(s.pending_choice.is_some());
+    assert_eq!(player_power_counter(&s, PowerKind::Tender), 0, "Tender waits");
+    assert_eq!(player_power(&s, PowerKind::Strength), 0);
+    while s.pending_choice.is_some() {
+        let _ = sts2_core::resolve_choice_atomic_apply(&mut s, &[0]);
+    }
+    assert_eq!(player_power_counter(&s, PowerKind::Tender), 2, "Begone and Cho Firm");
+    assert_eq!(player_power(&s, PowerKind::Strength), -2);
+}

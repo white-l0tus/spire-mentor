@@ -2308,11 +2308,18 @@ fn unrest_site_allowed(state: &RunState) -> bool {
     state.current_hp <= state.max_hp * 70 / 100
 }
 
+/// `UnrestSite.CalculateVars`: `Heal = MaxHp - CurrentHp`, on the HP before
+/// the room-entry hooks (a Planisphere heal on the `?` node comes after).
+fn unrest_site_heal(state: &RunState) -> i32 {
+    (state.max_hp - super::entry_hp(state)).max(0)
+}
+
 fn unrest_site_rest(state: &mut RunState) -> EventOutcome {
-    // C# Rest: heal the missing HP (`DynamicVars.Heal` = max - current,
-    // set by CalculateVars), then `CardPileCmd.AddCursesToDeck(PoorSleep)`
-    // — a raw deck append, no reward screen.
-    let missing = state.max_hp - state.current_hp;
+    // C# Rest: heal `DynamicVars.Heal` (max - current, set by CalculateVars
+    // BEFORE the room-entry hooks: audit E-1, `super::entry_hp`), then
+    // `CardPileCmd.AddCursesToDeck(PoorSleep)` — a raw deck append, no reward
+    // screen. The heal caps at max HP either way.
+    let missing = unrest_site_heal(state);
     let healed = state.heal(missing);
     if let Some(curse) = crate::cards::spec_index::card_pod_from_id(CardId::PoorSleep, false) {
         state.add_card_to_deck_with_hooks(curse, sts2_core::relic_effects::AddSource::EventGain);
@@ -2350,7 +2357,7 @@ const UNREST_SITE_OPTIONS: &[EventOptionSpec] = &[
         default_description: "Heal to full, gain Poor Sleep curse.",
         default_vars: &[],
         // `UnrestSite.CalculateVars`: `Heal = MaxHp - CurrentHp` (LS10887).
-        vars_fn: Some(|s| vec![("Heal", (s.max_hp - s.current_hp).max(0).into())]),
+        vars_fn: Some(|s| vec![("Heal", unrest_site_heal(s).into())]),
         title_vars_fn: None,
         handler: unrest_site_rest,
     },
@@ -2365,7 +2372,7 @@ const UNREST_SITE_OPTIONS: &[EventOptionSpec] = &[
         )],
         vars_fn: Some(|s| {
             vec![
-                ("Heal", (s.max_hp - s.current_hp).max(0).into()),
+                ("Heal", unrest_site_heal(s).into()),
                 ("MaxHpLoss", i64::from(UNREST_SITE_KILL_MAX_HP_LOSS).into()),
             ]
         }),

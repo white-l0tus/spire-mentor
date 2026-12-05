@@ -3124,6 +3124,7 @@ pub(crate) fn run_stampede_auto_post_play(state: &mut CombatState) -> bool {
 }
 
 pub fn end_player_turn_phase_one(state: &mut CombatState) -> StepResult {
+    state.combat_log.player_plating_early_tick = None;
     // Co-op: the teammates' remaining plays land between ours and the side's
     // end of turn (`crate::coop`). Here rather than in `apply(EndTurn)` so
     // every way a turn ends (the search's phase-by-phase end turn, a card or
@@ -4065,16 +4066,12 @@ fn run_turn_end_in_hand_cards(
         // (e.g., BECKON's after_damage_received -> some hypothetical
         // discard reaction). Mirrors Python's `if card not in self.hand`
         // guard at `combat.py:1002-1003`.
-        if !state.player.hand.contains(&uid) {
+        if state.player.hand.contains(&uid) {
+            cards::move_card(&mut state.player, uid, cards::PileKind::Hand, cards::PileKind::Play)
+                .expect("turn-end card is in hand");
+        } else if !state.player.play.contains(&uid) {
             continue;
         }
-        cards::move_card(
-            &mut state.player,
-            uid,
-            cards::PileKind::Hand,
-            cards::PileKind::Play,
-        )
-        .expect("uid was just observed in hand pile");
 
         // The pre-loop filter already restricted to UIDs that resolve in
         // `state.cards`; the index lookup is safe.
@@ -4120,7 +4117,7 @@ fn run_turn_end_in_hand_cards(
                 // Debt's gold loss is observable.
                 for &later in &turn_end_cards[i + 1..] {
                     let later_id = state.cards[later.0.get() as usize - 1].card_id;
-                    if later_id == cards::CardId::Debt && state.player.hand.contains(&later) {
+                    if later_id == cards::CardId::Debt && (state.player.hand.contains(&later) || state.player.play.contains(&later)) {
                         let _ = execute_turn_end_in_hand_effect(state, later, later_id, hand_count);
                     }
                 }
@@ -4138,7 +4135,15 @@ fn run_turn_end_in_hand_cards(
         // v0.111.0 5574). Rust ran on and flushed the hand under the pick.
         if state.pending_choice.is_some() && state.coop.seat_run.is_none() {
             let remaining = u8::try_from(turn_end_cards.len() - i - 1).unwrap_or(u8::MAX);
-            state.pending_end_turn_resume = Some(crate::EndTurnResume::TurnEndInHand { remaining });
+            state.pending_end_turn_resume = Some(if state.game_version >= crate::GameVersion::V0_114_0 {
+                // DoTurnEndCards queues later cards on Play while their effects await this choice.
+                for &next in &turn_end_cards[i + 1..] {
+                    let _ = cards::move_card(&mut state.player, next, cards::PileKind::Hand, cards::PileKind::Play);
+                }
+                crate::EndTurnResume::QueuedTurnEndCards { current: uid, remaining }
+            } else {
+                crate::EndTurnResume::TurnEndInHand { remaining }
+            });
             return StepResult::PendingChoice;
         }
 
@@ -4150,22 +4155,15 @@ fn run_turn_end_in_hand_cards(
 /// Resume [`end_player_turn_phase_two`] parked on a select a turn-end-in-hand
 /// effect opened: dispose that card (still on Play), run the `remaining`
 /// later turn-end cards, then the rest of the end-turn chain.
-pub(crate) fn resume_end_turn_in_hand(state: &mut CombatState, remaining: u8) -> StepResult {
-    if let Some(&uid) = state.player.play.last() {
-        if state
-            .cards
-            .get(uid.0.get() as usize - 1)
-            .is_some_and(|c| has_turn_end_in_hand_effect(c.card_id))
-        {
-            dispose_turn_end_in_hand_card(state, uid);
-        }
-    }
+pub(crate) fn resume_end_turn_in_hand(state: &mut CombatState, remaining: u8, queued: Option<crate::CardUid>) -> StepResult {
+    let queued_start = queued.and_then(|uid| state.player.play.iter().position(|&c| c == uid));
     // The later cards of C#'s `turnEndCards` snapshot: still in hand, ahead of
     // anything the select's draw appended.
-    let rest: smallvec::SmallVec<[crate::CardUid; 8]> = state
-        .player
-        .hand
-        .iter()
+    let pending = match queued_start {
+        Some(i) => &state.player.play[i + 1..],
+        None => state.player.hand.as_slice(),
+    };
+    let rest: smallvec::SmallVec<[crate::CardUid; 8]> = pending.iter()
         .copied()
         .filter(|uid| {
             state
@@ -4175,6 +4173,15 @@ pub(crate) fn resume_end_turn_in_hand(state: &mut CombatState, remaining: u8) ->
         })
         .take(usize::from(remaining))
         .collect();
+    if let Some(uid) = queued.or_else(|| state.player.play.last().copied()) {
+        if state
+            .cards
+            .get(uid.0.get() as usize - 1)
+            .is_some_and(|c| has_turn_end_in_hand_effect(c.card_id))
+        {
+            dispose_turn_end_in_hand_card(state, uid);
+        }
+    }
     let cards_in_hand = i32::try_from(state.player.hand.len()).unwrap_or(i32::MAX);
     let tail = run_turn_end_in_hand_cards(state, &rest, true, cards_in_hand);
     if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
@@ -8714,14 +8721,14 @@ pub(crate) fn replay_enemy_side(
     answers.push(selection);
     *state = (*snapshot).clone();
     let capture = Box::new(crate::EnemySideCapture {
-        snapshot, play, dying: None,
+        snapshot, play: play.clone(), dying: None,
         answers,
         next: 0,
         captured: None,
     });
-    if let Some((hand_index, target)) = play {
+    if let Some(action) = play {
         state.combat_log.card_death_capture = Some(capture);
-        return play_card_with_death_capture(state, hand_index, target);
+        return crate::run_captured_action(state, &action);
     }
     state.enemy_side_capture = Some(capture);
     end_turn_dispatch_from(state, ENEMY_SIDE_FIRST)
@@ -9053,11 +9060,12 @@ fn after_card_played_buses_from(
     let autoplay_was_parked = state.pending_autoplay_resume.is_some();
     let collect_was_parked = state.pending_collect_resume.is_some();
     let walk_seq = crate::fool::fool(state).map_or(0, |f| f.last_finished_seq);
-    hooks::dispatch_after_card_played_ordered_enemy_hits(state, hook_ctx);
+    let parked = hooks::dispatch_after_card_played_ordered_enemy_hits(state, hook_ctx);
     // Nothing owns the spend without a Black Hole; drop it — unless a later
     // iteration of the hand play still owns it.
     state.combat_log.black_hole_stars_spent_on_play = held;
-    hooks::dispatch_after_card_played_player_lanes(state, hook_ctx);
+    // Listeners after a Lost Lute / Motif select wait for its answer (audit A-3).
+    hooks::dispatch_after_card_played_player_lanes_deferring(state, hook_ctx, &parked);
     // `RupturePower.AfterCardPlayed` is a player power too, so the Strength
     // owed to THIS card lands with the player's powers, before the relics.
     if let Some(card_uid) = hook_ctx.card_uid {
@@ -9423,29 +9431,93 @@ pub fn dispatch_relic_before_card_played_replay(
 /// [`play_card_at_ally`] names one (`Action::PlayCardAtAlly`). `target` is
 /// an enemy slot and means nothing to such a card.
 pub fn play_card(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
-    if state.game_version >= crate::GameVersion::V0_114_0
-        && state.player.fool.is_some()
-        && state.relics.owns(crate::RelicKind::GremlinHorn)
-        && state.after_shuffle_choice_listener_active()
-        && state.enemy_side_capture.is_none() && state.combat_log.card_death_capture.is_none()
-    {
-        let snapshot = Box::new(state.clone());
-        state.combat_log.card_death_capture = Some(Box::new(crate::EnemySideCapture {
-            snapshot, play: Some((hand_index, target)), dying: None,
-            answers: smallvec::SmallVec::new(), next: 0, captured: None,
-        }));
-        return play_card_with_death_capture(state, hand_index, target);
+    state.combat_log.player_plating_early_tick = None;
+    if begin_action_capture(state, || crate::CapturedAction::PlayCard { hand_index, target }) {
+        return crate::run_captured_action(
+            state,
+            &crate::CapturedAction::PlayCard { hand_index, target },
+        );
     }
     let result = play_card_unsurfaced(state, hand_index, target);
     surface_after_play(state, result)
 }
 
-/// The pre-play snapshot stays dormant until the kill listener opens a
-/// reshuffle grid. An answer replays the play with that pick at the draw.
-fn play_card_with_death_capture(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
-    let result = play_card_unsurfaced(state, hand_index, target);
+/// Can a listener draw inside one player action open a select that
+/// AlphaDefect's host shows where the listener awaits it (audit A-1, A-2)?
+/// The draw reshuffles into Stratagem's grid, and the listener is Gremlin
+/// Horn's `AfterDeath` (a kill by a card, a potion, or the rest of a card or
+/// a parked Lost Lute walk resumed by an answer) or Centennial Puzzle's first
+/// `AfterDamageReceived` of the combat.
+#[inline]
+fn action_capture_possible(state: &CombatState) -> bool {
+    state.game_version >= crate::GameVersion::V0_114_0
+        && state.player.fool.is_some()
+        && state.enemy_side_capture.is_none()
+        && state.combat_log.card_death_capture.is_none()
+        && state.enemy_side_replay.is_none()
+        && (state.relics.owns(crate::RelicKind::GremlinHorn) || centennial_puzzle_ready(state))
+        && state.after_shuffle_choice_listener_active()
+}
+
+/// Centennial Puzzle has not drawn yet this combat (`Relic.counter == 0`).
+fn centennial_puzzle_ready(state: &CombatState) -> bool {
+    state.relics.owns(crate::RelicKind::CentennialPuzzle)
+        && state
+            .relics
+            .iter()
+            .any(|r| !r.is_melted && r.kind == crate::RelicKind::CentennialPuzzle && r.counter == 0)
+}
+
+/// Snapshot the state before a player action when [`action_capture_possible`].
+/// The snapshot stays dormant on [`crate::TurnEvents::card_death_capture`]
+/// until a listener draw opens a reshuffle grid; an answer replays the action
+/// with that pick at the draw ([`replay_enemy_side`]).
+pub(crate) fn begin_action_capture(
+    state: &mut CombatState,
+    action: impl FnOnce() -> crate::CapturedAction,
+) -> bool {
+    if !action_capture_possible(state) {
+        return false;
+    }
+    let snapshot = Box::new(state.clone());
+    state.combat_log.card_death_capture = Some(Box::new(crate::EnemySideCapture {
+        snapshot,
+        play: Some(action()),
+        dying: None,
+        answers: smallvec::SmallVec::new(),
+        next: 0,
+        captured: None,
+    }));
+    true
+}
+
+/// End a player action's capture: a select a listener draw opened inside it
+/// replaces the state with the one captured there.
+pub(crate) fn finish_action_capture(state: &mut CombatState, result: StepResult) -> StepResult {
     state.enemy_side_capture = state.combat_log.card_death_capture.take();
-    let result = finish_enemy_side_capture_slow(state, result);
+    finish_enemy_side_capture_slow(state, result)
+}
+
+/// Run `body` (a blocking listener's draws) with the action's dormant capture
+/// active, so a reshuffle grid it opens resolves inline where C# awaits it, or
+/// is captured with the state as it stands (Centennial Puzzle, audit A-2).
+pub(crate) fn with_action_capture_active<R>(
+    state: &mut CombatState,
+    body: impl FnOnce(&mut CombatState) -> R,
+) -> R {
+    if state.combat_log.card_death_capture.is_none() || state.enemy_side_capture.is_some() {
+        return body(state);
+    }
+    state.enemy_side_capture = state.combat_log.card_death_capture.take();
+    let out = body(state);
+    state.combat_log.card_death_capture = state.enemy_side_capture.take();
+    out
+}
+
+/// [`play_card`] under an action capture: the play, then the capture's end.
+pub(crate) fn play_card_captured(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
+    let result = play_card_unsurfaced(state, hand_index, target);
+    let result = finish_action_capture(state, result);
     surface_after_play(state, result)
 }
 
@@ -9485,6 +9557,7 @@ fn play_card_unsurfaced(state: &mut CombatState, hand_index: u8, target: Option<
 /// ([`crate::coop::CoopState::card_target`]). `InvalidTarget`, changing
 /// nothing, for a dead or absent teammate or a card that is not `AnyAlly`.
 pub fn play_card_at_ally(state: &mut CombatState, hand_index: u8, ally: u8) -> StepResult {
+    state.combat_log.player_plating_early_tick = None;
     let any_ally = state
         .player
         .hand
@@ -13332,7 +13405,7 @@ fn resolve_auto_played_card_inner(
     // before-play snapshot per CardModel (`amountsForPlayedCards[card]`), so a
     // PARENT card's pending snapshot SURVIVES the nested cards its `OnPlay`
     // auto-plays. RS stores that snapshot in a single per-power transient
-    // (`counter`, or `skip_next_tick` for Monologue), which this nested
+    // (`counter`, or Monologue's armed count), which this nested
     // auto-play is about to arm — and whose symmetric `after_card_played` grant
     // ZEROES — clobbering the caller's still-pending snapshot before ITS
     // after-play grant fires. CATASTROPHE auto-plays 2 cards under Afterimage:
@@ -13346,8 +13419,9 @@ fn resolve_auto_played_card_inner(
     // arm fields now (after the caller armed them, before THIS play re-arms),
     // and restore them at function exit so the caller's after-play grant reads
     // the value it armed. Monologue's `counter` holds its persistent
-    // StrengthApplied accumulator (only `skip_next_tick` is its arm), so it is
-    // restored by flag, not counter.
+    // StrengthApplied accumulator; its arm is a count of begun plays
+    // (`TurnEvents::monologue_armed`), which nests on its own and is restored
+    // only when the nested play faults.
     let saved_play_snapshots: smallvec::SmallVec<
         [(std::num::NonZeroU32, crate::PowerKind, i32, bool); 8],
     > = state
@@ -13366,7 +13440,16 @@ fn resolve_auto_played_card_inner(
                     | crate::PowerKind::Calamity
             )
         })
-        .map(|p| (p.id, p.kind, p.counter, p.skip_next_tick))
+        .map(|p| {
+            // Monologue's arm is its count of begun plays
+            // (`TurnEvents::monologue_armed`), carried in the counter slot.
+            let counter = if p.kind == crate::PowerKind::Monologue {
+                i32::from(state.monologue_armed(p.id))
+            } else {
+                p.counter
+            };
+            (p.id, p.kind, counter, p.skip_next_tick)
+        })
         .collect();
 
     // Relic-side `Hook.BeforeCardPlayed`: C# `CardCmd.AutoPlay` reaches the
@@ -13763,11 +13846,17 @@ pub(crate) fn finish_auto_played_card(state: &mut CombatState, fin: AutoPlayFini
         if let Some(pos) = state.player.play.iter().position(|&u| u == fin.top_uid) {
             state.player.play.remove(pos);
         }
-        for &(id, kind, counter, skip) in &fin.saved_play_snapshots {
-            if let Some(p) = state.powers.get_mut_by_id(id) {
-                match kind {
-                    crate::PowerKind::Monologue => p.skip_next_tick = skip,
-                    _ => p.counter = counter,
+        for &(id, kind, counter, _skip) in &fin.saved_play_snapshots {
+            match kind {
+                // The faulted play's `AfterCardPlayed` never spends the entry
+                // its `BeforeCardPlayed` armed: drop it.
+                crate::PowerKind::Monologue => {
+                    state.set_monologue_armed(id, u16::try_from(counter.max(0)).unwrap_or(u16::MAX));
+                }
+                _ => {
+                    if let Some(p) = state.powers.get_mut_by_id(id) {
+                        p.counter = counter;
+                    }
                 }
             }
         }
@@ -14327,12 +14416,15 @@ fn finish_auto_played_card_tail(state: &mut CombatState, fin: AutoPlayFinish) ->
     // `saved_play_snapshots` capture above. Mirrors C#'s per-card
     // `amountsForPlayedCards` keying: the caller's pending tick is intact when
     // its own `after_card_played` grant fires after this nested play returns.
-    for (id, kind, counter, skip) in saved_play_snapshots {
+    // Monologue needs no restore: its arm counts begun plays, and this play's
+    // `AfterCardPlayed` spent exactly the one it armed (restoring would
+    // re-arm an outer play whose lane already ran while this one was parked).
+    for (id, kind, counter, _skip) in saved_play_snapshots {
+        if kind == crate::PowerKind::Monologue {
+            continue;
+        }
         if let Some(p) = state.powers.get_mut_by_id(id) {
-            match kind {
-                crate::PowerKind::Monologue => p.skip_next_tick = skip,
-                _ => p.counter = counter,
-            }
+            p.counter = counter;
         }
     }
     false

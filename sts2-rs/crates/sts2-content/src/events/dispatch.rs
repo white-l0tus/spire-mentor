@@ -766,9 +766,9 @@ mod tests {
     #[test]
     fn unrest_site_options_carry_the_missing_hp_as_heal() {
         let mut rs = RunState::new();
-        rs.enter_event_room(EventId::UnrestSite);
         rs.max_hp = 80;
         rs.current_hp = 55;
+        rs.enter_event_room(EventId::UnrestSite);
         let opts = present(&rs).expect("bound");
         for o in &opts {
             assert!(
@@ -779,6 +779,28 @@ mod tests {
                 o.vars
             );
         }
+    }
+
+    /// Audit E-1: Unrest Site's `Heal` var is computed by `CalculateVars`
+    /// before `AfterRoomEntered`, so a Planisphere heal on the `?` node does
+    /// not shrink it (C# 30 here, not 25); Rest still heals to full.
+    #[test]
+    fn unrest_site_heal_reads_the_hp_before_room_entry_heals() {
+        let mut rs = RunState::new();
+        rs.max_hp = 80;
+        rs.current_hp = 50;
+        rs.enter_event_room(EventId::UnrestSite);
+        assert_eq!(rs.event_state.initial_hp, Some(50));
+        // Planisphere's room-entry heal (5) after the bind.
+        rs.current_hp = 55;
+        let opts = present(&rs).expect("bound");
+        for o in &opts {
+            let heal = o.vars.iter().find(|(k, _)| *k == "Heal").map(|(_, v)| format!("{v:?}"));
+            assert!(heal.as_deref().is_some_and(|v| v.contains("30")), "{:?}", o.vars);
+        }
+        let rest = opts.iter().position(|o| o.option_id == "rest").expect("rest");
+        let _ = resolve_by_index(&mut rs, rest);
+        assert_eq!(rs.current_hp, 80, "Rest heals to full");
     }
 
     /// The first page reads the gold from when the map move bound the event,

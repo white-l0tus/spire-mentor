@@ -1425,9 +1425,12 @@ fn kill_before_death(state: &mut CombatState, target: CreatureUid) {
 }
 
 fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
-    // A hand-play kill that reshuffles during Gremlin Horn's draw can
-    // expose the dying target before its powers and move are retired.
+    // A player action's kill (a hand play, a potion, or a card or parked
+    // Lost Lute walk resumed by an answer) that reshuffles during Gremlin
+    // Horn's draw can expose the dying target before its powers and move are
+    // retired (audit A-1).
     if state.combat_log.card_death_capture.is_some()
+        && state.relics.owns(crate::RelicKind::GremlinHorn)
         && state.player.draw.is_empty()
         && !state.player.discard.is_empty()
     {

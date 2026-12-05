@@ -828,6 +828,8 @@ pub struct MultiPageEventState {
     /// gate on that page reads this, not the gold after the hooks
     /// (LS07380: Waterlogged Scriptorium's Prickly Sponge at 118 + 12).
     pub initial_gold: Option<i32>,
+    /// HP used by WuppyInTrouble.CalculateVars before room-entry healing.
+    pub initial_hp: Option<i32>,
 }
 
 // ── EventEffect ────────────────────────────────────────────────────────

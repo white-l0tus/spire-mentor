@@ -38,8 +38,23 @@ pub(crate) fn on_after_damage_received_centennial_puzzle(
     // one, so the remaining single draws run only after the pick.
     // `draw_suspending` folds them into the suspended draw's resume (loadout
     // Ironclad v0.111.0 2006: Rust ended the turn-4 hand one card short).
-    for _ in 0..3 {
-        let _ = state.draw_into_hand_card_effect(1);
+    //
+    // Inside a player action (a card's self-damage, a potion) AlphaDefect's
+    // host opens that grid where this listener awaits it, in the middle of the
+    // card's effects; Rust's card body cannot stop there. When the action took
+    // a capture snapshot and a reshuffle can happen, the draws run with it
+    // active: the grid is captured with the state as it stands and answered
+    // inline when the action replays (audit A-2).
+    let reshuffle_possible = state.player.draw.len() < 3 && !state.player.discard.is_empty();
+    let draws = |state: &mut CombatState| {
+        for _ in 0..3 {
+            let _ = state.draw_into_hand_card_effect(1);
+        }
+    };
+    if reshuffle_possible {
+        crate::combat_loop::with_action_capture_active(state, draws);
+    } else {
+        draws(state);
     }
     EffectResult::Resolved
 }
