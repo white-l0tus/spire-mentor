@@ -937,6 +937,14 @@ fn apply_damage_with_final_impl(
             i32::from(state.round),
         );
     }
+    #[cfg(feature = "hook-trace")]
+    crate::hook_trace::record(|| crate::hook_trace::Event::Cmd {
+        kind: "damage",
+        label: describe_dealer(state, dealer),
+        a: i64::from(target.0.get()),
+        b: i64::from(final_damage),
+        c: i64::from(hp_loss),
+    });
     // Game-style event log (C# `DamageReceivedEntry`), recorded at the same
     // pin and for the same reason: this row is THIS hit, before any death
     // teardown or AfterDeath sibling reaction appends its own.

@@ -975,6 +975,8 @@ fn power_hook_dispatch(
         shadow_dead_power_hook(state, hook, body);
         return;
     }
+    #[cfg(feature = "hook-trace")]
+    let _trace = crate::hook_trace::enter("power", || format!("{hook:?}"));
     body(state);
 }
 
@@ -990,6 +992,8 @@ fn power_hook_fold<R: PartialEq + core::fmt::Debug>(
     body: impl FnOnce(&CombatState) -> R,
 ) -> R {
     if power_hook_live(state, hook) {
+        #[cfg(feature = "hook-trace")]
+        let _trace = crate::hook_trace::enter("power", || format!("{hook:?}"));
         return body(state);
     }
     #[cfg(debug_assertions)]

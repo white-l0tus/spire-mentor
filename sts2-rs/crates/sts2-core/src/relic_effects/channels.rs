@@ -1869,6 +1869,7 @@ pub(crate) fn relic_guarded_channel_live(state: &CombatState, channel: GuardedCh
 /// path, a guard declared on the wrong kind and a gate on the wrong channel
 /// included.
 #[inline]
+#[cfg_attr(feature = "hook-trace", track_caller)]
 pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
     state: &mut CombatState,
     live: bool,
@@ -1876,6 +1877,11 @@ pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
     dispatch: impl FnOnce(&mut CombatState) -> R,
 ) -> R {
     if live {
+        #[cfg(feature = "hook-trace")]
+        let _trace = {
+            let at = std::panic::Location::caller();
+            crate::hook_trace::enter("relic", || format!("{}:{}", at.file(), at.line()))
+        };
         return dispatch(state);
     }
     #[cfg(debug_assertions)]
@@ -1906,6 +1912,7 @@ pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
 /// [`dispatch_if_live`] for read-only dispatches (the folds). Debug builds
 /// run a skipped `dispatch` and assert it answers `identity`.
 #[inline]
+#[cfg_attr(feature = "hook-trace", track_caller)]
 pub(crate) fn fold_if_live<R: PartialEq + std::fmt::Debug>(
     state: &CombatState,
     live: bool,
@@ -1913,6 +1920,11 @@ pub(crate) fn fold_if_live<R: PartialEq + std::fmt::Debug>(
     dispatch: impl FnOnce(&CombatState) -> R,
 ) -> R {
     if live {
+        #[cfg(feature = "hook-trace")]
+        let _trace = {
+            let at = std::panic::Location::caller();
+            crate::hook_trace::enter("relic", || format!("{}:{}", at.file(), at.line()))
+        };
         return dispatch(state);
     }
     #[cfg(debug_assertions)]

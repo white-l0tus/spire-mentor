@@ -4974,6 +4974,14 @@ pub fn dispatch_for_card(
     target: Option<CreatureUid>,
 ) -> EffectResult {
     let prev = state.resolving_card.replace(card_uid);
+    #[cfg(feature = "hook-trace")]
+    crate::hook_trace::record(|| crate::hook_trace::Event::Cmd {
+        kind: "play",
+        label: format!("{card_id:?}"),
+        a: i64::from(card_uid.0.get()),
+        b: target.map_or(-1, |t| i64::from(t.0.get())),
+        c: 0,
+    });
     let out = dispatch(state, card_id, target);
     state.resolving_card = prev;
     out

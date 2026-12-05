@@ -24,6 +24,10 @@ mimalloc = ["dep:mimalloc"]
 # failures and must not run in `ci-fast`. See `tests/parity/README.md`
 # §Failure-shrinking-loop for the workflow.
 shrink = []
+# Phase 0.5 (parity-safe refactoring plan §5.2): opt-in hook execution trace.
+# Default OFF: every trace call site is compiled out. With it on, a
+# thread-local flag (`hook_trace::set_armed`) arms recording.
+hook-trace = []
 
 [dependencies]
 smallvec = { workspace = true, features = ["const_generics", "union"] }

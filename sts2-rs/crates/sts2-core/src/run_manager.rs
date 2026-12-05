@@ -2938,6 +2938,12 @@ impl RunManager {
         while self.take_forced_deck_picks() {
             self.resume_lords_parasol_if_settled();
         }
+        #[cfg(feature = "hook-trace")]
+        if let Some(pc) = self.combat.as_ref().and_then(|c| c.pending_choice.as_ref()) {
+            crate::hook_trace::record(|| crate::hook_trace::Event::Select {
+                label: format!("{:?}", pc.kind),
+            });
+        }
         result
     }
 

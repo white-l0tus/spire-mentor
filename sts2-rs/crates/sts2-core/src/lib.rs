@@ -103,6 +103,10 @@ pub mod suspender_sets_generated;
 // potential). Behaviour-neutral; see the module docs.
 pub mod parity_counters;
 
+// Opt-in hook execution trace (plan §5.2): compiled out unless the
+// `hook-trace` feature is on, and then a thread-local flag arms it.
+pub mod hook_trace;
+
 // The game's own combat log, ported: an opt-in, STATE-RESIDENT list of every
 // hit / block / power / play, with the card or move that caused it. Unlike
 // `damage_trace` above it is neither thread-local nor damage-only, so it can
