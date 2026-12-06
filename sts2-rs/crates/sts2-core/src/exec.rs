@@ -91,7 +91,10 @@ pub enum Frame {
     },
 }
 
-const _: () = assert!(core::mem::size_of::<Frame>() <= 32, "Frame must stay <= 32 bytes");
+const _: () = assert!(
+    core::mem::size_of::<Frame>() <= 32,
+    "Frame must stay <= 32 bytes"
+);
 
 /// Inline frame capacity: the deepest frame nesting the engine reaches
 /// without a heap spill (a draw inside a rider's draw inside an auto-play's
@@ -259,7 +262,12 @@ pub mod fuzz {
             return;
         }
         let (da, db) = (format!("{a:#?}"), format!("{b:#?}"));
-        if let Some((i, (la, lb))) = da.lines().zip(db.lines()).enumerate().find(|(_, (x, y))| x != y) {
+        if let Some((i, (la, lb))) = da
+            .lines()
+            .zip(db.lines())
+            .enumerate()
+            .find(|(_, (x, y))| x != y)
+        {
             eprintln!("{what}: first diff at line {i}: {la:?} vs {lb:?}");
         }
     }
@@ -286,7 +294,11 @@ pub mod fuzz {
                 let mb = b.draw_suspending(n, from_hand);
                 b.host.drive = ExecDrive::Inline;
                 if ma != mb || a != b || !b.exec.is_empty() {
-                    report_diff(&format!("z6 n={n} hand={from_hand} moved {ma}/{mb}"), &a, &b);
+                    report_diff(
+                        &format!("z6 n={n} hand={from_hand} moved {ma}/{mb}"),
+                        &a,
+                        &b,
+                    );
                     bad += 1;
                 }
             }
