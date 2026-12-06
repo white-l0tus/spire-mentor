@@ -92,8 +92,12 @@ pub(crate) fn play_heirloom_hammer(
                 1,
                 1,
                 false,
-                // pre-fix legacy attribution, removed by the next fix commit: the sourceless generated-card screen the adapter inferred.
-                sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
+                // `HeirloomHammer.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::HeirloomHammer,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
             );
             EffectResult::Resolved
         }

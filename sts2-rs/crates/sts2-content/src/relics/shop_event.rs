@@ -1814,23 +1814,14 @@ fn listener_toasty_mittens_v0111(state: &mut CombatState) -> EffectResult {
             })
         })
         .collect();
-    // pre-fix legacy attribution, removed by the next fix commit: with Tyranny also up, the adapter named Tyranny.
-    let origin = if state.player_power_amount(sts2_core::PowerKind::Tyranny) > 0 {
-        sts2_core::ChoiceOrigin::power(
-            sts2_core::PowerKind::Tyranny,
-            sts2_core::SelectMode::FromHand,
-            sts2_core::PromptKey::ToExhaust,
-        )
-    } else {
-        sts2_core::ChoiceOrigin::relic(
+    state.open_hand_choice(sts2_core::PendingChoice {
+        kind: sts2_core::ChoiceKind::ExhaustFromHand,
+        // `ToastyMittens.cs`: `FromHand(prefs(ExhaustSelectionPrompt), null, this)`.
+        origin: sts2_core::ChoiceOrigin::relic(
             sts2_core::RelicKind::ToastyMittens,
             sts2_core::SelectMode::FromHand,
             sts2_core::PromptKey::ToExhaust,
-        )
-    };
-    state.open_hand_choice(sts2_core::PendingChoice {
-        kind: sts2_core::ChoiceKind::ExhaustFromHand,
-        origin,
+        ),
         options,
         min_select: 1,
         max_select: 1,

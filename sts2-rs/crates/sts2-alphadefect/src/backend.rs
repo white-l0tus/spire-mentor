@@ -2780,20 +2780,6 @@ impl AlphaDefect {
         };
         let max_select = count("max_select", 1).max(1);
         let min_select = count("min_select", 1).min(max_select);
-        // pre-fix legacy attribution, removed by the next fix commit: with
-        // Tyranny also up, the adapter named Tyranny for Toasty Mittens' select.
-        let origin = if origin.model
-            == sts2_core::OriginModel::Relic(sts2_core::RelicKind::ToastyMittens)
-            && fight.player_power_amount(sts2_core::PowerKind::Tyranny) > 0
-        {
-            sts2_core::ChoiceOrigin::power(
-                sts2_core::PowerKind::Tyranny,
-                origin.mode,
-                origin.prompt,
-            )
-        } else {
-            origin
-        };
         fight.pending_choice = Some(sts2_core::PendingChoice {
             kind,
             origin,
