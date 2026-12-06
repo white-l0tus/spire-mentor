@@ -4031,6 +4031,32 @@ pub enum EndTurnResume {
         /// Number of queued effects after it.
         remaining: u8,
     },
+    /// The player's turn start (`TurnPhase::PlayerTurnStart`) paused on a
+    /// select a `BeforeSideTurnStart` listener opened
+    /// ([`CombatState::pending_turn_setup_resume`]): the rest of the setup
+    /// (`combat_loop::continue_player_turn_setup`) is owed.
+    TurnSetup,
+    /// The turn start's hand draw paused on a Foregone Conclusion
+    /// `BeforeHandDraw` select ([`CombatState::pending_hand_draw_resume`]):
+    /// the deferred `BeforeHandDraw` power arms, then the rest of the setup
+    /// from the relic `BeforeHandDraw` walk on
+    /// (`combat_loop::resume_after_foregone_select`), are owed.
+    HandDraw {
+        /// The hand draw's card count.
+        draw_count: i32,
+        /// The `BeforeHandDraw` power arms deferred behind the select.
+        deferred_arms: u16,
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
+    },
+    /// The turn start's hand draw suspended on a reshuffle select and has
+    /// now finished ([`PendingDrawResume::resume_turn_setup`]): the setup
+    /// steps after the draw (`combat_loop::finish_player_turn_setup`) are
+    /// owed.
+    FinishSetup {
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
+    },
 }
 
 /// Continuation that re-enters a re-selection auto-play loop for its
@@ -9987,14 +10013,12 @@ impl CombatState {
         // Likewise Escape Plan's Skill test reads the card its draw returned
         // (`None` when the pick left nothing to draw).
         if pdr.then_escape_plan_block > 0 {
-            let drawn_skill = returned.is_some_and(|uid| {
-                self.cards
-                    .get(uid.0.get() as usize - 1)
-                    .is_some_and(|c| c.card_type == crate::cards::CardType::Skill)
-            });
-            if drawn_skill {
-                crate::card_effects::gain_block_player(self, i32::from(pdr.then_escape_plan_block));
-            }
+            crate::exec::card_body(
+                self,
+                crate::exec::BodySeg::EscapePlanBlock,
+                i32::from(pdr.then_escape_plan_block),
+                returned.map_or(0, |uid| i32::try_from(uid.0.get()).unwrap_or(0)),
+            );
         }
         // The rest of the drawing card's `OnPlay` (Big Bang's stars, energy
         // and Forge), awaited behind its draw. A tail behind an exhaust loop
@@ -10066,12 +10090,12 @@ impl CombatState {
         } else {
             pdr
         };
-        if pdr.then_gain_strength != 0 {
-            apply_post_choice_effect(
+        if pdr.then_gain_strength > 0 {
+            crate::exec::card_body(
                 self,
-                Some(PostChoiceEffect::GainStrength(i32::from(
-                    pdr.then_gain_strength,
-                ))),
+                crate::exec::BodySeg::ToastyMittensStrength,
+                i32::from(pdr.then_gain_strength),
+                1,
             );
         }
         if pdr.then_pillage_loop {
@@ -10096,13 +10120,12 @@ impl CombatState {
             }
         }
         if pdr.then_lose_max_hp_from_card > 0 {
-            if let Some(player_uid) = self.player.creature_uid {
-                let _ = self.creature_lose_max_hp_from(
-                    player_uid,
-                    i32::from(pdr.then_lose_max_hp_from_card),
-                    true,
-                );
-            }
+            crate::exec::card_body(
+                self,
+                crate::exec::BodySeg::BrightestFlameMaxHp,
+                i32::from(pdr.then_lose_max_hp_from_card),
+                0,
+            );
         }
         if let Some(card) = pdr.then_put_back_from_hand {
             self.open_put_back_from_hand(card);
@@ -10143,9 +10166,11 @@ impl CombatState {
         if pdr.resume_turn_setup {
             // The suspended draw was the turn-start hand draw: run the
             // remaining setup steps (after-energy hooks, side-turn-start, …).
-            return Some(crate::combat_loop::finish_player_turn_setup(
+            return Some(crate::combat_loop::resume_player_turn_start(
                 self,
-                pdr.turn_setup_side_fired,
+                EndTurnResume::FinishSetup {
+                    side_fired: pdr.turn_setup_side_fired,
+                },
             ));
         }
         if self.pending_snecko_cost_randomize {
@@ -12731,6 +12756,13 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         | EndTurnResume::QueuedTurnEndCards { .. }) => {
             Some(crate::combat_loop::resume_end_turn_phase_two(state, at))
         }
+        // The turn start's pause points have their own slots and are never
+        // parked here; route them like those slots do.
+        at @ (EndTurnResume::TurnSetup
+        | EndTurnResume::HandDraw { .. }
+        | EndTurnResume::FinishSetup { .. }) => {
+            Some(crate::combat_loop::resume_player_turn_start(state, at))
+        }
     }
 }
 
@@ -13157,10 +13189,15 @@ fn resolve_choice_atomic(
                 state.pending_hand_draw_resume = Some((draw_count, deferred_arms, side_fired));
                 return StepResult::PendingChoice;
             }
-            if deferred_arms != 0 {
-                crate::hooks::dispatch_deferred_before_hand_draw_powers(state, deferred_arms);
-            }
-            return crate::combat_loop::resume_after_foregone_select(state, draw_count, side_fired);
+            // The rest of the turn start (`Frame::Turn` under the frame drive).
+            return crate::combat_loop::resume_player_turn_start(
+                state,
+                EndTurnResume::HandDraw {
+                    draw_count,
+                    deferred_arms,
+                    side_fired,
+                },
+            );
         }
         // GH #369: the same suspension one stage later — a relic's
         // `before_hand_draw` select (Toolbox). The chosen card has just been
@@ -13293,7 +13330,7 @@ fn resolve_choice_atomic(
     // resolution.
     if state.pending_turn_setup_resume && state.pending_choice.is_none() {
         state.pending_turn_setup_resume = false;
-        return crate::combat_loop::continue_player_turn_setup(state);
+        return crate::combat_loop::resume_player_turn_start(state, EndTurnResume::TurnSetup);
     }
     // Deferred `Hook.AfterPotionUsed` (C# `PotionModel.OnUseWrapper`,
     // PotionModel.cs:291-342): the potion whose `OnUse` surfaced this choice

@@ -3089,9 +3089,21 @@ fn deferred_side_turn_start_waits_for_the_foregone_conclusion_pick() {
         StepResult::PendingChoice
     );
     assert_eq!(player_has_power(&state, PowerKind::Strength), None);
+    assert!(state.pending_hand_draw_resume.is_some());
+    // Phase 3 slice 4: the rest of the turn start re-enters as
+    // `Frame::Turn { PlayerTurnStart, Some(HandDraw) }` under the frame drive;
+    // the inline drive must reach the same state.
+    let mut inline = state.clone();
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Inline);
     let mut sel: SmallVec<[u8; 4]> = SmallVec::new();
     sel.push(0);
-    let _ = apply(&mut state, Action::ResolveChoice { selection: sel });
+    let rf = apply(&mut state, Action::ResolveChoice { selection: sel.clone() });
+    let ri = apply(&mut inline, Action::ResolveChoice { selection: sel });
+    assert_eq!(rf, ri);
+    assert!(state.exec.is_idle());
+    assert!(state.pending_hand_draw_resume.is_none());
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Frames);
+    assert!(state == inline, "the two drives diverged after the resume");
     assert_eq!(player_has_power(&state, PowerKind::Strength), Some(2));
 }
 

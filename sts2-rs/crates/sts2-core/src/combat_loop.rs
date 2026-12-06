@@ -4710,13 +4710,31 @@ pub(crate) fn resume_end_turn_phase_two(state: &mut CombatState, at: crate::EndT
     }
 }
 
+/// Re-enter the player's turn start (the chain's last phase) at `at`, one of
+/// its pause points (a `BeforeSideTurnStart` select, Foregone Conclusion's
+/// `BeforeHandDraw` select, the hand draw's reshuffle select): the rest of
+/// the setup. The frame drive runs it as
+/// `Frame::Turn { phase: PlayerTurnStart, resume: Some(at) }`; no phase
+/// follows, so the result is the body's.
+pub(crate) fn resume_player_turn_start(
+    state: &mut CombatState,
+    at: crate::EndTurnResume,
+) -> StepResult {
+    if state.host.drive.frames() {
+        return crate::exec::turn_framed_at(state, crate::TurnPhase::PlayerTurnStart, Some(at));
+    }
+    turn_resume_step(state, at).unwrap_or(StepResult::Advanced)
+}
+
 /// One step of a turn phase re-entered mid-body at `at` (both drives): the
 /// rest of that phase's body; `Some` when the chain stops there with that
 /// result (a teammate's stage also stops at its end, `crate::coop::SeatRun`).
-/// Only phase two's pause points re-enter here: phase one's resume
-/// ([`resume_end_turn_after_before_turn_end`],
+/// Phase two's pause points and the player turn start's re-enter here: phase
+/// one's resume ([`resume_end_turn_after_before_turn_end`],
 /// [`resume_end_turn_after_auto_post_play`]) runs the rest of the chain
-/// itself, without the enemy side's capture.
+/// itself, without the enemy side's capture. The turn start's resume does
+/// not surface a parked hook choice afterwards (the chain's last step does,
+/// `run_end_turn_step`): its slots never did.
 pub(crate) fn turn_resume_step(state: &mut CombatState, at: crate::EndTurnResume) -> Option<StepResult> {
     use crate::EndTurnResume as R;
     let tail = match at {
@@ -4729,6 +4747,18 @@ pub(crate) fn turn_resume_step(state: &mut CombatState, at: crate::EndTurnResume
         R::QueuedTurnEndCards { current, remaining } => {
             end_turn_in_hand_rest(state, remaining, Some(current))
         }
+        R::TurnSetup => continue_player_turn_setup(state),
+        R::HandDraw {
+            draw_count,
+            deferred_arms,
+            side_fired,
+        } => {
+            if deferred_arms != 0 {
+                hooks::dispatch_deferred_before_hand_draw_powers(state, deferred_arms);
+            }
+            resume_after_foregone_select(state, draw_count, side_fired)
+        }
+        R::FinishSetup { side_fired } => finish_player_turn_setup(state, side_fired),
         R::AutoPostPlay { .. } | R::AutoPostPlaySimpleton { .. } | R::AfterBeforeTurnEnd => {
             unreachable!("phase one's resume runs the rest of the chain itself")
         }
@@ -19581,6 +19611,108 @@ mod tests {
         assert!(framed.pending_end_turn_resume.is_none());
         crate::exec::fuzz::set_drive(&mut inline, crate::ExecDrive::Frames);
         assert!(framed == inline, "the two drives diverged after the resume");
+    }
+
+    /// Answer `state`'s open select with `selection` under both drives:
+    /// the same result and state, and an idle frame stack. Returns the
+    /// frame drive's result and state.
+    fn answer_under_both_drives(
+        state: CombatState,
+        selection: smallvec::SmallVec<[u8; 4]>,
+    ) -> (StepResult, CombatState) {
+        let mut framed = state.clone();
+        crate::exec::fuzz::set_drive(&mut framed, crate::ExecDrive::Frames);
+        let mut inline = state;
+        crate::exec::fuzz::set_drive(&mut inline, crate::ExecDrive::Inline);
+        let pick = crate::Action::ResolveChoice { selection };
+        let rf = crate::apply(&mut framed, pick.clone());
+        let ri = crate::apply(&mut inline, pick);
+        assert_eq!(rf, ri);
+        assert!(framed.exec.is_idle());
+        assert!(inline.exec.is_idle());
+        crate::exec::fuzz::set_drive(&mut inline, crate::ExecDrive::Frames);
+        assert!(framed == inline, "the two drives diverged after the resume");
+        (rf, framed)
+    }
+
+    /// Phase 3 slice 4: a turn start paused before its setup (a select open
+    /// at `BeforeSideTurnStart`, `pending_turn_setup_resume`) re-enters as
+    /// `Frame::Turn { PlayerTurnStart, Some(TurnSetup) }` under the frame
+    /// drive and through `turn_resume_step` inline: the same setup either way.
+    #[test]
+    fn a_turn_setup_resume_is_the_same_under_both_drives() {
+        let mut state = state_for_turn_start(1, 0);
+        state.pending_choice = Some(crate::PendingChoice {
+            kind: crate::ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
+            options: Vec::new(),
+            min_select: 0,
+            max_select: 0,
+            can_skip: true,
+            post_effect: None,
+            picked: smallvec::SmallVec::new(),
+        });
+        assert_eq!(start_player_turn(&mut state), StepResult::PendingChoice);
+        assert!(state.pending_turn_setup_resume);
+        let (r, after) = answer_under_both_drives(state, smallvec::SmallVec::new());
+        assert_eq!(r, StepResult::Advanced);
+        assert!(!after.pending_turn_setup_resume);
+        assert_eq!(after.phase, CombatPhase::PlayerPlayPhase);
+    }
+
+    /// Phase 3 slice 4: the turn start's hand draw suspended on Stratagem's
+    /// reshuffle pick (`PendingDrawResume::resume_turn_setup`): once the
+    /// resumed draw finishes, the setup's tail re-enters as
+    /// `Frame::Turn { PlayerTurnStart, Some(FinishSetup) }` under the frame
+    /// drive. Both drives reach the same state.
+    #[test]
+    #[serial_test::serial(global_registry)]
+    fn a_turn_start_draw_resume_is_the_same_under_both_drives() {
+        use std::num::NonZeroU32;
+        crate::relic_effects::ensure_installed();
+
+        let mut state = state_for_turn_start(2, 0);
+        // A living player: the reshuffle is skipped once combat is ending.
+        state.player.current_hp = 80;
+        state.player.max_hp = 80;
+        let pid = NonZeroU32::new(1).expect("nz");
+        state.powers.push(crate::Power {
+            id: pid,
+            kind: crate::PowerKind::Stratagem,
+            amount: 1,
+            counter: 0,
+            applier: None,
+            skip_next_tick: false,
+        });
+        state.player.powers.push(crate::PowerUid(pid));
+        for raw in 1..=7 {
+            let uid = CardUid::new(raw).expect("nz");
+            state.cards.push(crate::cards::Card {
+                uid,
+                card_id: crate::cards::CardId::StrikeIronclad,
+                cost: crate::CardEnergyCost::new(1),
+                card_type: crate::cards::CardType::Attack,
+                ..crate::cards::Card::pod_defaults()
+            });
+            state.player.discard.push(uid);
+        }
+        assert_eq!(start_player_turn(&mut state), StepResult::PendingChoice);
+        assert!(state
+            .pending_draw_resume
+            .is_some_and(|p| p.resume_turn_setup));
+        let (r, after) = answer_under_both_drives(state, smallvec::smallvec![0]);
+        assert_eq!(r, StepResult::Advanced);
+        assert!(after.pending_draw_resume.is_none());
+        assert_eq!(after.phase, CombatPhase::PlayerPlayPhase);
+        assert_eq!(after.player.hand.len(), 6, "the pick, then the five-card draw");
+    }
+
+    /// The card-body segment registry is indexed by the segment's value.
+    #[test]
+    fn body_segments_index_the_registry_in_order() {
+        for (i, seg) in crate::exec::BodySeg::ALL.into_iter().enumerate() {
+            assert_eq!(seg as usize, i);
+        }
     }
 
     /// C# `FlushPlayerHand` runs Bookmark's `AfterFlush` before

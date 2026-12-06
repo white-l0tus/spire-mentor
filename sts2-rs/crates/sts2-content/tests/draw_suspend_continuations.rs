@@ -83,6 +83,22 @@ fn resolve(state: &mut CombatState, idx: u8) {
     );
 }
 
+/// [`resolve`] under the frame drive (`state`) and the inline drive (a
+/// clone): the same state, with the frame stack idle (Phase 3 slice 4: the
+/// owed card-body segments run as `Frame::CardBody` under the frame drive).
+fn resolve_under_both_drives(state: &mut CombatState, idx: u8) {
+    use sts2_core::exec::fuzz::set_drive;
+    use sts2_core::ExecDrive;
+    let mut inline = state.clone();
+    set_drive(&mut inline, ExecDrive::Inline);
+    set_drive(state, ExecDrive::Frames);
+    resolve(state, idx);
+    resolve(&mut inline, idx);
+    assert!(state.exec.is_idle());
+    set_drive(&mut inline, ExecDrive::Frames);
+    assert!(*state == inline, "the two drives diverged after the resume");
+}
+
 // ── Burning Pact after a suspended Dark Embrace draw ─────────────────────
 
 /// Burning Pact with Havoc as the only other hand card: the forced exhaust
@@ -277,7 +293,7 @@ fn brightest_flame_after_suspended_draw(version: GameVersion, loss: i32) {
         "max HP is lost only after the awaited draw"
     );
 
-    resolve(&mut state, 0);
+    resolve_under_both_drives(&mut state, 0);
     assert!(state.pending_choice.is_none());
     assert!(state.pending_draw_resume.is_none());
     assert_eq!(state.player.hand.len(), 3, "the pick + Brightest Flame's 2");
@@ -664,7 +680,7 @@ fn escape_plan_after_suspended_draw(version: GameVersion, pick: CardId) -> i32 {
         .iter()
         .position(|o| o.card_id == pick)
         .expect("pick offered");
-    resolve(&mut state, u8::try_from(idx).expect("u8"));
+    resolve_under_both_drives(&mut state, u8::try_from(idx).expect("u8"));
     assert!(state.pending_choice.is_none());
     assert!(state.pending_draw_resume.is_none());
     assert_eq!(state.player.hand.len(), 2, "the pick + the drawn card");

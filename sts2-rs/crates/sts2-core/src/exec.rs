@@ -62,6 +62,16 @@
 //! [`TurnPhase`] per step, the phases a table of values
 //! ([`TurnPhase::END_TURN`]) instead of function pointers.
 //!
+//! `CardBody` (Phase 3, plan §3.1.4) is one segment of a card's `OnPlay`
+//! that C# awaits behind a command that can suspend (a `CardPileCmd.Draw`
+//! whose reshuffle opens a Stratagem pick): a [`BodySeg`] index into the
+//! segment registry plus two integers. The card runs it right after the
+//! command when nothing suspended, and the suspended draw's resume
+//! (`CombatState::resume_suspended_draw`) runs it at its fixed place in the
+//! resume order otherwise; both through [`card_body`], so the segment's code
+//! exists once. While frames still unwind, the owed amount waits on the
+//! legacy `PendingDrawResume` field and its merge rule.
+//!
 //! `ReplayScope` (Phase 2.5, plan §3.1.4) is the fallback for a body not
 //! yet in segments: a player action run under its dormant capture
 //! (`lib::run_captured_action`), the action whole in a `Body` step and the
@@ -329,6 +339,110 @@ pub struct AttackHits {
     pub card: HitCard,
 }
 
+/// A card-body segment (plan §3.1.4 `CardBody`): the code a card's `OnPlay`
+/// runs after an awaited command that can suspend. The value is an index
+/// into the segment registry ([`BodySeg::REGISTRY`]), never a function
+/// pointer, so a `Frame::CardBody` hashes and compares as data.
+///
+/// Each segment reads its operands from the frame's two integers `a` and
+/// `b`; their meaning is per segment (below).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BodySeg {
+    /// Escape Plan after its `Draw(1)` (EscapePlan.cs:24-29, both builds):
+    /// gain `a` block if the card the draw RETURNED (`b`, a [`CardUid`]'s raw
+    /// value, `0` for none) is a Skill. `a == `[`BodySeg::LIVE_BLOCK`] reads
+    /// the resolving card's block only once the test passed (the unsuspended
+    /// play, whose block read is a card-source lookup).
+    EscapePlanBlock,
+    /// Brightest Flame after its `Draw` (BrightestFlame.cs:29-31, both
+    /// builds): the player loses `a` max HP (`isFromCard: true`).
+    BrightestFlameMaxHp,
+    /// v0.107.1 Toasty Mittens after its awaited `CardCmd.Exhaust`
+    /// (ToastyMittens.cs:48-50): the player gains `a` Strength. `b != 0`:
+    /// without a player creature, fall back to the legacy player power (the
+    /// `PostChoiceEffect::GainStrength` form the resume used).
+    ToastyMittensStrength,
+}
+
+/// One registered segment body: `(state, a, b)`.
+type SegFn = fn(&mut CombatState, i32, i32);
+
+impl BodySeg {
+    /// Every segment, in registry order.
+    pub const ALL: [Self; 3] = [
+        Self::EscapePlanBlock,
+        Self::BrightestFlameMaxHp,
+        Self::ToastyMittensStrength,
+    ];
+
+    /// [`Self::EscapePlanBlock`]'s `a` for "the resolving card's block, read
+    /// after the Skill test".
+    pub const LIVE_BLOCK: i32 = i32::MIN;
+
+    /// The segment registry: entry `seg as usize` runs `seg`.
+    const REGISTRY: [SegFn; 3] = [
+        seg_escape_plan_block,
+        seg_brightest_flame_max_hp,
+        seg_toasty_mittens_strength,
+    ];
+
+    /// Run this segment (both drives).
+    #[inline]
+    pub fn run(self, st: &mut CombatState, a: i32, b: i32) {
+        Self::REGISTRY[self as usize](st, a, b);
+    }
+}
+
+fn seg_escape_plan_block(st: &mut CombatState, a: i32, b: i32) {
+    let skill = u32::try_from(b)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .and_then(|uid| st.cards.get(uid.get() as usize - 1))
+        .is_some_and(|c| c.card_type == CardType::Skill);
+    if skill {
+        let block = if a == BodySeg::LIVE_BLOCK {
+            crate::card_effects::resolving_card_base_block(st)
+        } else {
+            a
+        };
+        crate::card_effects::gain_block_player(st, block);
+    }
+}
+
+fn seg_brightest_flame_max_hp(st: &mut CombatState, a: i32, _b: i32) {
+    if let Some(player_uid) = st.player.creature_uid {
+        let _ = st.creature_lose_max_hp_from(player_uid, a, true);
+    }
+}
+
+fn seg_toasty_mittens_strength(st: &mut CombatState, a: i32, b: i32) {
+    if let Some(player_uid) = st.player.creature_uid {
+        crate::card_effects::apply_power_to_creature(
+            st,
+            player_uid,
+            crate::powers::PowerKind::Strength,
+            a,
+        );
+    } else if b != 0 {
+        crate::apply_player_power_legacy(st, crate::powers::PowerKind::Strength, a);
+    }
+}
+
+/// Run card-body segment `seg` with operands `a`, `b`: under the frame drive
+/// as a `Frame::CardBody`, under the inline drive by a direct call. The
+/// segment cannot suspend, so the frame pops in its one step.
+pub fn card_body(st: &mut CombatState, seg: BodySeg, a: i32, b: i32) {
+    if !st.host.drive.frames() {
+        seg.run(st, a, b);
+        return;
+    }
+    let base = st.exec.depth();
+    st.exec.push(Frame::CardBody { seg, a, b });
+    run_to(st, base);
+    st.exec.take_ret();
+}
+
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
 /// pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -403,6 +517,9 @@ pub enum Frame {
         phase: TurnPhase,
         resume: Option<crate::EndTurnResume>,
     },
+    /// One segment of a card's `OnPlay` after an awaited command
+    /// ([`card_body`]): registry entry `seg` with its operands. Returns `0`.
+    CardBody { seg: BodySeg, a: i32, b: i32 },
     /// A player action under its dormant capture
     /// (`lib::run_captured_action`, plan §3.1.4 replay fallback): the action
     /// is the topmost of `ExecStack` `scopes`. `Body` runs the unconverted
@@ -1100,6 +1217,10 @@ pub fn step(st: &mut CombatState) {
                     .pop_returning(step_result_code(StepResult::Advanced)),
             },
         },
+        Frame::CardBody { seg, a, b } => {
+            seg.run(st, a, b);
+            st.exec.pop_returning(0);
+        }
         Frame::Kill(mut k) => {
             if crate::damage::kill_step(st, &mut k) {
                 st.exec.set_top(Frame::Kill(k));
