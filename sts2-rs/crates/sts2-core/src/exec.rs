@@ -713,6 +713,14 @@ impl ExecStack {
         self.frames.is_empty()
     }
 
+    /// No frame, no parked walk, no buffer and no return value: equal to
+    /// [`ExecStack::new`]. Every rest state's stack is idle (I-A2).
+    #[inline]
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.frames.is_empty() && self.ret == 0 && self.live_aux().is_none()
+    }
+
     /// The frames, bottom first.
     #[inline]
     #[must_use]
