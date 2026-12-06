@@ -326,8 +326,11 @@ fn rest_slots(state: &CombatState) -> [(&'static str, bool); 22] {
     let log = &state.combat_log;
     [
         // Phase 2.1: the frame stack is empty whenever control is back with
-        // the caller ([`crate::exec`], transition rule).
-        ("exec_frames", !state.exec.is_empty()),
+        // the caller ([`crate::exec`], transition rule). Phase 3: the whole
+        // stack is idle at rest — no frame, buffer, return value or parked
+        // walk ([`crate::exec::ExecStack::is_idle`]; a parked walk also
+        // shows under `deferred_walks`).
+        ("exec_frames", !state.exec.is_idle()),
         ("pending_play", state.pending_play.is_some()),
         ("pending_turn_setup_resume", state.pending_turn_setup_resume),
         ("pending_curse_choice", state.pending_curse_choice.is_some()),
