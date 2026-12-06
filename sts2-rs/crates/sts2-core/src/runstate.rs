@@ -3408,6 +3408,9 @@ impl RunState {
     /// Bead `sts2-rs-6ynt.4.1` (P7 events framework).
     pub fn enter_event_room(&mut self, event_id: crate::events::EventId) {
         self.bind_event(event_id);
+        // No gold snapshot on this path, as before Phase 2.8 slice 5 (see
+        // `RoomEntrySnap`: ledger candidate).
+        self.event_state.entry.gold = None;
         self.enter_current_event_room();
     }
 
@@ -3423,7 +3426,7 @@ impl RunState {
         // Fresh event → fresh multi-page scratch (page 0, no RNG, no
         // slots). Single-page events never read it. Bead `sts2-rs-2guyj`.
         self.event_state = crate::events::MultiPageEventState::default();
-        self.event_state.entry.hp = Some(self.current_hp);
+        self.event_state.entry = crate::events::RoomEntrySnap::capture(self);
         // A Combat-layout event builds its fight's creatures on entry, rolling
         // each one's HP off `Rng.Niche` before `AfterRoomEntered`
         // (EventRoom.cs:70-72 → EventModel.cs:383-402), even if the player

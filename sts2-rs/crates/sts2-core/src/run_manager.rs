@@ -3453,8 +3453,9 @@ impl RunManager {
             self.phase = Phase::Event;
             if self.run_state.current_event.is_none() {
                 if let Some(bind) = self.callbacks.bind_pending_event {
+                    // `bind_event` takes the room-entry snapshot (HP and
+                    // gold) before the room-entry hooks below.
                     bind(&mut self.run_state);
-                    self.run_state.event_state.entry.gold = Some(self.run_state.gold);
                 }
             }
         }

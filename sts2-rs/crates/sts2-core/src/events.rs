@@ -833,11 +833,18 @@ pub struct MultiPageEventState {
 /// `EventRoom` fires `Hook.AfterRoomEntered` (EventModel.cs:249-250,
 /// EventRoom.cs:85), so Planisphere's heal and Maw Bank's gold land after.
 ///
-/// Each field is `None` until its capture point ran; [`EventBuildCx`] falls
-/// back to the live value then. The two capture points are the ones the
-/// engine had before this type existed (behaviour-preserving):
-/// * `hp` when the event binds ([`crate::RunState::bind_event`]);
-/// * `gold` when a map move binds it, before the room is entered.
+/// Each field is `None` until the capture ran; [`EventBuildCx`] falls back to
+/// the live value then. One capture point, [`Self::capture`], when the event
+/// binds ([`crate::RunState::bind_event`]). Before Phase 2.8 slice 5 the
+/// gold half was taken by the map move right after the bind; nothing in
+/// between moves gold (`pick_event`, `BeforeEventStarted` of Fake Merchant
+/// and Endless Conveyor), so the values are the same.
+///
+/// [`crate::RunState::enter_event_room`] (Neow, `force_event`, fixtures)
+/// binds and enters the room in one call; it drops the gold half, as the
+/// engine never took it there (ledger candidate: C# builds the first page
+/// before `AfterRoomEntered` in every event room, so Maw Bank's +12 should
+/// not show there either).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoomEntrySnap {
     /// HP before the room-entry heals (Wuppy in Trouble's vars, audit E-1
@@ -846,6 +853,17 @@ pub struct RoomEntrySnap {
     /// Gold before the room-entry hooks (Maw Bank's +12; LS07380:
     /// Waterlogged Scriptorium's Prickly Sponge at 118 + 12).
     pub gold: Option<i32>,
+}
+
+impl RoomEntrySnap {
+    /// The run's HP and gold now (the room-entry hooks have not run yet).
+    #[must_use]
+    pub fn capture(rs: &crate::RunState) -> Self {
+        Self {
+            hp: Some(rs.current_hp),
+            gold: Some(rs.gold),
+        }
+    }
 }
 
 /// What an event's first page and variables may read (plan §3.4): the
