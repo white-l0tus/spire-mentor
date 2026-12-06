@@ -1785,14 +1785,19 @@ pub mod fuzz {
     /// frame drive keeps its own copy of the profile (Z-1's enemy-side
     /// capture of a select a play opened).
     fn inline_drive(st: &mut CombatState) {
-        st.host.drive = ExecDrive::Inline;
-        st.for_each_enemy_side_snapshot(inline_drive);
+        set_drive(st, ExecDrive::Inline);
+    }
+
+    /// Put `st` and every capture snapshot it carries on `drive`.
+    pub fn set_drive(st: &mut CombatState, drive: ExecDrive) {
+        st.host.drive = drive;
+        st.for_each_enemy_side_snapshot(|s| set_drive(s, drive));
         if let Some(c) = st
             .enemy_side_capture
             .as_mut()
             .and_then(|c| c.captured.as_deref_mut())
         {
-            inline_drive(c);
+            set_drive(c, drive);
         }
         if let Some(c) = st
             .combat_log
@@ -1800,13 +1805,17 @@ pub mod fuzz {
             .as_mut()
             .and_then(|c| c.captured.as_deref_mut())
         {
-            inline_drive(c);
+            set_drive(c, drive);
         }
     }
 
+    /// A copy of `st` (its capture snapshots included) on `drive`: since
+    /// Phase 3 the frame drive is the default, so a state handed in usually
+    /// carries `Frames` down to its snapshots, and the inline side of a
+    /// comparison must not replay them on the frame drive.
     fn with_drive(st: &CombatState, drive: ExecDrive) -> CombatState {
         let mut c = st.clone();
-        c.host.drive = drive;
+        set_drive(&mut c, drive);
         c
     }
 

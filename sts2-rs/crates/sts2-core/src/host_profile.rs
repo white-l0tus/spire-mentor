@@ -66,14 +66,18 @@ pub enum SelectionOrder {
 /// How the engine drives the commands that have a frame form (plan §3.1.3,
 /// §6.1 rule 4). Not a host semantic: both drives must produce the same
 /// state (I-X1, the Z-6 fuzzer), so it is a migration switch carried next
-/// to the profile until Phase 3 makes the frame drive the only one for
-/// suspendable states.
+/// to the profile.
+///
+/// Phase 3 made `Frames` the default (both profiles) after the Phase 2
+/// shadow soak. `Inline` stays as a debug fallback (the adapter's
+/// `STS2_EXEC_FRAMES=0`) and as the reference side of the I-X1 fuzzers
+/// until the inline loops are removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExecDrive {
-    /// The native call stack (the pre-Phase-2 code).
-    #[default]
+    /// The native call stack (the pre-Phase-2 code); the debug fallback.
     Inline,
     /// [`crate::exec`] frames, one step per frame boundary.
+    #[default]
     Frames,
 }
 
@@ -121,7 +125,7 @@ pub struct HostProfile {
     /// `RunState::host` is ignored. Combat-only states built outside a run
     /// set it directly.
     pub interactive_turn_start_picks: bool,
-    /// Frame or inline drive ([`ExecDrive`]); `Inline` in both profiles.
+    /// Frame or inline drive ([`ExecDrive`]); `Frames` in both profiles.
     pub drive: ExecDrive,
 }
 
@@ -134,7 +138,7 @@ impl HostProfile {
         selection_order: SelectionOrder::Offer,
         test_mode: false,
         interactive_turn_start_picks: false,
-        drive: ExecDrive::Inline,
+        drive: ExecDrive::Frames,
     };
 
     /// The AlphaDefect headless C# host (the `rust-adapter`'s reference
@@ -148,7 +152,7 @@ impl HostProfile {
         selection_order: SelectionOrder::Pick,
         test_mode: true,
         interactive_turn_start_picks: true,
-        drive: ExecDrive::Inline,
+        drive: ExecDrive::Frames,
     };
 
     /// The side turn start waits for a turn-start setup pick
@@ -167,13 +171,14 @@ impl HostProfile {
         matches!(self.selection_order, SelectionOrder::Pick)
     }
 
-    /// This profile with `interactive_turn_start_picks` replaced.
+    /// This profile with `drive` replaced.
     #[inline]
     #[must_use]
     pub const fn with_drive(self, drive: ExecDrive) -> Self {
         Self { drive, ..self }
     }
 
+    /// This profile with `interactive_turn_start_picks` replaced.
     #[inline]
     #[must_use]
     pub const fn with_interactive_turn_start_picks(self, on: bool) -> Self {
@@ -231,6 +236,9 @@ mod tests {
         assert!(!g.selections_in_pick_order());
         assert!(!g.test_mode);
         assert!(!g.interactive_turn_start_picks);
+        // Phase 3: the frame drive is the default in both profiles.
+        assert_eq!(g.drive, ExecDrive::Frames);
+        assert_eq!(HostProfile::ALPHADEFECT_HOST.drive, ExecDrive::Frames);
     }
 
     #[test]
