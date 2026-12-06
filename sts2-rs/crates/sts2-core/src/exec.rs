@@ -70,7 +70,9 @@
 //! (`CombatState::resume_suspended_draw`) runs it at its fixed place in the
 //! resume order otherwise; both through [`card_body`], so the segment's code
 //! exists once. While frames still unwind, the owed amount waits on the
-//! legacy `PendingDrawResume` field and its merge rule.
+//! legacy `PendingDrawResume` field and its merge rule. The resume's stage
+//! order, each stage's field, segment, merge rule and stop policy are one
+//! declarative table, [`crate::draw_resume::DRAW_TAILS`] (Phase 3 slice 7).
 //!
 //! A segment may *suspend*: open a player choice that the rest of the body
 //! waits on (Phase 3 slice 5, [`BodySeg::PutBackFromHand`]). The convention:
