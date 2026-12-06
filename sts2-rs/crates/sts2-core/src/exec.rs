@@ -40,7 +40,8 @@
 //! (`Turn`, `PlayCard`, `Attack`, `Damage`, `Kill`, …), each added with its
 //! driver step. `Draw` is the first vertical slice (Phase 2.1): C#
 //! `CardPileCmd.Draw`'s per-card loop. `HookWalk` (Phase 2.2) is a resumed
-//! `Hook.AfterCardPlayed` listener walk.
+//! `Hook.AfterCardPlayed` listener walk, and `AutoPlay` (Phase 2.3) is the
+//! per-card loop that awaits each collected `CardCmd.AutoPlay`.
 //!
 //! # Parked walks (Phase 2.2)
 //!
@@ -156,6 +157,52 @@ impl HookWalk {
     }
 }
 
+/// `Frame::AutoPlay` options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AutoPlayFlags(u8);
+
+impl AutoPlayFlags {
+    const EXHAUST: u8 = 1;
+    const TOP_LEVEL: u8 = 2;
+
+    #[inline]
+    #[must_use]
+    pub const fn new(force_exhaust: bool, top_level: bool) -> Self {
+        Self(
+            if force_exhaust { Self::EXHAUST } else { 0 }
+                | if top_level { Self::TOP_LEVEL } else { 0 },
+        )
+    }
+
+    /// `card.ExhaustOnNextPlay` for every collected card.
+    #[inline]
+    #[must_use]
+    pub const fn force_exhaust(self) -> bool {
+        self.0 & Self::EXHAUST != 0
+    }
+
+    /// A batch outside any card or potion (turn-start Mayhem): each play
+    /// ends with `CheckForEmptyHand`.
+    #[inline]
+    #[must_use]
+    pub const fn top_level(self) -> bool {
+        self.0 & Self::TOP_LEVEL != 0
+    }
+}
+
+/// What one step of the collected auto-play loop did
+/// ([`crate::combat_loop::auto_play_loop_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPlayStep {
+    /// The card was played and nothing parked: the loop goes on.
+    Next,
+    /// Combat is over or ending: the rest stay on Play unplayed.
+    Stop,
+    /// The card surfaced a select; the not-yet-played siblings are parked
+    /// on [`CombatState::pending_autoplay_resume`].
+    Suspended,
+}
+
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
 /// pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -171,6 +218,16 @@ pub enum Frame {
     /// snapshot. Returns `1` when a listener surfaced a select again (the
     /// rest parked), else `0`.
     HookWalk { walk: HookWalk, next: u8 },
+    /// The collected auto-play loop (`play_collected_auto_plays`: C#
+    /// `await CardCmd.AutoPlay` per card): `len` cards from
+    /// [`ExecStack::card_buf`]`[start..]`, `next` the cursor. Returns `1`
+    /// when a card surfaced a select (the rest parked), else `0`.
+    AutoPlay {
+        start: u8,
+        len: u8,
+        next: u8,
+        flags: AutoPlayFlags,
+    },
 }
 
 const _: () = assert!(
@@ -200,6 +257,9 @@ pub struct ExecStack {
     /// Walks parked behind a surfaced select, in park order (see the module
     /// docs). Resumed innermost play first.
     parked: SmallVec<[HookWalk; 1]>,
+    /// The collected cards of the `AutoPlay` frames, each a range; a stack
+    /// (a frame's range is always the topmost one while it runs).
+    card_buf: SmallVec<[CardUid; 4]>,
 }
 
 impl Clone for ExecStack {
@@ -211,6 +271,7 @@ impl Clone for ExecStack {
             ret: self.ret,
             walk_buf: SmallVec::from_slice(&self.walk_buf),
             parked: SmallVec::from_slice(&self.parked),
+            card_buf: SmallVec::from_slice(&self.card_buf),
         }
     }
 }
@@ -228,6 +289,7 @@ impl ExecStack {
             ret: 0,
             walk_buf: SmallVec::new(),
             parked: SmallVec::new(),
+            card_buf: SmallVec::new(),
         }
     }
 
@@ -240,6 +302,7 @@ impl ExecStack {
                 self.remove_walk_range(walk.start, walk.len);
             }
         }
+        self.card_buf.clear();
         self.ret = 0;
     }
 
@@ -375,6 +438,7 @@ impl ExecStack {
     fn pop_returning(&mut self, ret: u32) {
         match self.frames.pop() {
             Some(Frame::HookWalk { walk, .. }) => self.remove_walk_range(walk.start, walk.len),
+            Some(Frame::AutoPlay { start, .. }) => self.card_buf.truncate(start as usize),
             _ => {}
         }
         self.ret = ret;
@@ -440,6 +504,42 @@ pub fn step(st: &mut CombatState) {
                 });
             }
         }
+        Frame::AutoPlay {
+            start,
+            len,
+            next,
+            flags,
+        } => {
+            if next >= len {
+                st.exec.pop_returning(0);
+                return;
+            }
+            let uid = st.exec.card_buf[start as usize + next as usize];
+            match crate::combat_loop::auto_play_loop_step(
+                st,
+                uid,
+                flags.force_exhaust(),
+                flags.top_level(),
+            ) {
+                AutoPlayStep::Next => st.exec.set_top(Frame::AutoPlay {
+                    start,
+                    len,
+                    next: next + 1,
+                    flags,
+                }),
+                AutoPlayStep::Stop => st.exec.pop_returning(0),
+                AutoPlayStep::Suspended => {
+                    let (s, e) = (
+                        start as usize + next as usize + 1,
+                        start as usize + len as usize,
+                    );
+                    let rest: SmallVec<[CardUid; 8]> =
+                        SmallVec::from_slice(&st.exec.card_buf[s..e]);
+                    st.exec.pop_returning(1);
+                    crate::combat_loop::park_auto_play_rest(st, &rest, flags.force_exhaust());
+                }
+            }
+        }
     }
 }
 
@@ -481,20 +581,139 @@ fn push_walk(st: &mut CombatState, walk: HookWalk, slots: &[ListenerRef]) -> usi
     base
 }
 
+/// Frame drive of `combat_loop::play_collected_auto_plays`: returns whether
+/// a collected card surfaced a select.
+pub(crate) fn auto_play_framed(
+    st: &mut CombatState,
+    collected: &[CardUid],
+    force_exhaust: bool,
+    top_level: bool,
+) -> bool {
+    let base = push_auto_play(st, collected, force_exhaust, top_level);
+    run_to(st, base);
+    st.exec.take_ret() != 0
+}
+
+/// Push an `AutoPlay` frame over `collected`; returns the stack base.
+fn push_auto_play(
+    st: &mut CombatState,
+    collected: &[CardUid],
+    force_exhaust: bool,
+    top_level: bool,
+) -> usize {
+    let base = st.exec.depth();
+    let start = u8::try_from(st.exec.card_buf.len()).expect("card_buf overflow");
+    let len = u8::try_from(collected.len()).expect("auto-play batch overflow");
+    st.exec.card_buf.extend_from_slice(collected);
+    st.exec.push(Frame::AutoPlay {
+        start,
+        len,
+        next: 0,
+        flags: AutoPlayFlags::new(force_exhaust, top_level),
+    });
+    base
+}
+
 /// Rust-only fuzzers over the frame drive (plan §5.3 Z-2, Z-6). They clone
 /// the state they are given and leave the caller's state and this thread's
 /// [`crate::parity_counters`] untouched, except for bumping the mismatch
 /// counters ([`crate::parity_counters::Counter::ExecResumeMismatch`],
 /// [`crate::parity_counters::Counter::ExecPathMismatch`]).
 pub mod fuzz {
-    use super::{draw_framed, push_walk, run_to, step, DrawFlags, Frame};
+    use super::{
+        auto_play_framed, draw_framed, push_auto_play, push_walk, run_to, step, DrawFlags, Frame,
+    };
     use crate::parity_counters::{self, Counter};
     use crate::{CombatState, ExecDrive};
+
+    /// Auto-play batch sizes the Phase 2.3 fuzzers collect from the draw top.
+    pub const AUTO_PLAY_SIZES: [i32; 2] = [1, 3];
+
+    /// Whether the auto-play fuzzers may start from `st`: a live combat at
+    /// rest between commands (no open select, nothing parked).
+    fn auto_play_fuzzable(st: &CombatState) -> bool {
+        !st.is_over
+            && st.pending_choice.is_none()
+            && st.pending_autoplay_resume.is_none()
+            && st.pending_collect_resume.is_none()
+            && st.pending_draw_resume.is_none()
+            && !st.player.draw.is_empty()
+    }
 
     fn bump_n(c: Counter, n: u32) {
         for _ in 0..n {
             parity_counters::bump(c);
         }
+    }
+
+    /// Z-6 / I-X1 for the collected auto-play loop (Phase 2.3): Havoc-style
+    /// `auto_play_n_from_draw_top` under the inline loop and under
+    /// `Frame::AutoPlay` reach equal states. Returns the mismatches.
+    pub fn z6_auto_play(st: &CombatState) -> u32 {
+        if !auto_play_fuzzable(st) {
+            return 0;
+        }
+        let saved = parity_counters::save();
+        let mut bad = 0;
+        for &n in &AUTO_PLAY_SIZES {
+            for force_exhaust in [false, true] {
+                let mut a = with_drive(st, ExecDrive::Inline);
+                crate::combat_loop::auto_play_n_from_draw_top(&mut a, n, force_exhaust);
+                let mut b = with_drive(st, ExecDrive::Frames);
+                crate::combat_loop::auto_play_n_from_draw_top(&mut b, n, force_exhaust);
+                b.host.drive = ExecDrive::Inline;
+                if a != b || !b.exec.is_empty() {
+                    report_diff(
+                        &format!("z6 autoplay n={n} exhaust={force_exhaust}"),
+                        &a,
+                        &b,
+                    );
+                    bad += 1;
+                }
+            }
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecPathMismatch, bad);
+        bad
+    }
+
+    /// Z-2 / I-A4 for `Frame::AutoPlay`: collect a batch, stop the frame
+    /// drive at every boundary, resume on a clone and compare with the
+    /// uninterrupted drive. Returns the mismatching boundaries.
+    pub fn z2_auto_play(st: &CombatState) -> u32 {
+        if !auto_play_fuzzable(st) {
+            return 0;
+        }
+        let saved = parity_counters::save();
+        let mut bad = 0;
+        for &n in &AUTO_PLAY_SIZES {
+            let mut start = with_drive(st, ExecDrive::Frames);
+            let Some(collected) = crate::combat_loop::collect_for_fuzz(&mut start, n) else {
+                continue;
+            };
+            let mut want = start.clone();
+            let want_ret = auto_play_framed(&mut want, &collected, false, false);
+            for k in 1..=collected.len() + 1 {
+                let mut b = start.clone();
+                let base = push_auto_play(&mut b, &collected, false, false);
+                for _ in 0..k {
+                    if b.exec.depth() <= base {
+                        break;
+                    }
+                    step(&mut b);
+                }
+                let mut c = b.clone();
+                drop(b);
+                run_to(&mut c, base);
+                if (c.exec.take_ret() != 0) != want_ret || c != want {
+                    report_diff(&format!("z2 autoplay n={n} k={k}"), &want, &c);
+                    bad += 1;
+                }
+            }
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
+        bad
     }
 
     /// Z-6 / I-X1 for a parked walk (Phase 2.2): resuming the parked
@@ -733,6 +952,16 @@ mod tests {
         assert_eq!((w2.ev.seq, &l2[..]), (2, &slots(&[3, 4, 5])[..]));
         assert!(!s.has_parked_walks() && s.walk_buf.is_empty());
         assert_eq!(s, ExecStack::new());
+    }
+
+    #[test]
+    fn auto_play_flags_round_trip() {
+        for fe in [false, true] {
+            for tl in [false, true] {
+                let f = AutoPlayFlags::new(fe, tl);
+                assert_eq!((f.force_exhaust(), f.top_level()), (fe, tl));
+            }
+        }
     }
 
     #[test]

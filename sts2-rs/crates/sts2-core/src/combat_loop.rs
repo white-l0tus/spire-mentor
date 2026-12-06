@@ -12589,6 +12589,28 @@ fn collect_from_draw_top(
     false
 }
 
+/// Phase 1 of [`auto_play_n_from_draw_top`] for the exec fuzzers
+/// ([`crate::exec::fuzz::z2_auto_play`]): collect up to `count` top cards to
+/// Play. `None` when the collect parked on a select or took nothing.
+pub(crate) fn collect_for_fuzz(
+    state: &mut CombatState,
+    count: i32,
+) -> Option<smallvec::SmallVec<[crate::CardUid; 8]>> {
+    let mut collect = crate::PendingCollectResume {
+        ap: crate::PendingAutoplay {
+            remaining: count,
+            collected: smallvec::SmallVec::new(),
+            force_exhaust: false,
+        },
+        batch: true,
+        upgrade: false,
+    };
+    if collect_from_draw_top(state, &mut collect) || collect.ap.collected.is_empty() {
+        return None;
+    }
+    Some(collect.ap.collected.iter().copied().collect())
+}
+
 /// Finish a draw-pile auto-play parked on its reshuffle select, once the pick
 /// is in: collect the rest, then play everything collected. GH #1131.
 ///
@@ -12654,50 +12676,89 @@ fn nest_outer_resume(state: &mut CombatState, outer: Box<crate::PendingAutoplayR
 /// Await each collected auto-play in order. Returns `true` when one surfaced a
 /// select, after stashing the not-yet-played siblings on the frame that owns
 /// them.
+///
+/// One step function, two drivers (plan §3.1.3, Phase 2.3): the inline loop
+/// below, or `Frame::AutoPlay` under the frame drive
+/// ([`crate::exec::auto_play_framed`]).
 pub(crate) fn play_collected_auto_plays(
     state: &mut CombatState,
     collected: &[crate::CardUid],
     force_exhaust: bool,
     top_level: bool,
 ) -> bool {
+    if state.host.drive.frames() && !collected.is_empty() {
+        return crate::exec::auto_play_framed(state, collected, force_exhaust, top_level);
+    }
     for (index, uid) in collected.iter().copied().enumerate() {
-        // C# `CardCmd.AutoPlay` returns at once when combat `IsOverOrEnding`
-        // (CardCmd.cs:54): once a gathered card kills the last enemy, the
-        // rest stay in the Play pile unplayed and no `AfterCardPlayed`
-        // listener counts them (act23 Ironclad:1012: a lethal Cascade Bash
-        // left Twin Strike unplayed; Rust's Iron Club counted it).
-        if state.is_over || (!state.enemy_uids.is_empty() && combat_is_ending(state)) {
-            break;
-        }
-        resolve_auto_played_card(state, uid, force_exhaust);
-        if let Some(resume) = state.pending_autoplay_resume.as_mut() {
-            // The card WE just resolved (`uid`) is the one that suspended. If it
-            // surfaced directly its finish is the resume's top-level `finish`;
-            // but if it auto-played a nested card that surfaced FIRST, `uid`'s
-            // finish is the LAST parent-chain frame instead (seed 2752 HAVOC).
-            // Either way, OUR not-yet-played siblings belong with `uid`'s frame
-            // — they must replay only after `uid`'s tail runs — so attach them
-            // to the parent frame when present, else the top-level slot.
-            let rest = collected[index + 1..].iter().copied().collect();
-            if let Some(parent) = resume.parent_chain.last_mut() {
-                parent.remaining = rest;
-                parent.force_exhaust = force_exhaust;
-            } else {
-                resume.remaining = rest;
-                resume.force_exhaust = force_exhaust;
+        match auto_play_loop_step(state, uid, force_exhaust, top_level) {
+            crate::exec::AutoPlayStep::Next => {}
+            crate::exec::AutoPlayStep::Stop => break,
+            crate::exec::AutoPlayStep::Suspended => {
+                park_auto_play_rest(state, &collected[index + 1..], force_exhaust);
+                return true;
             }
-            return true;
-        }
-        // `OnPlayWrapper` ends with `CheckForEmptyHand` (CardModel.cs:1993
-        // v0.107.1, :2006 v0.111.0), which `IsExecutingCardOrPotionEffect`
-        // mutes inside a card or potion. A turn-start Mayhem batch is outside
-        // both, so a Shadow Step it plays that empties the hand lets Unceasing
-        // Top draw (loadout Silent 1095 v0.111.0: C# drew Gold Axe).
-        if top_level && !state.is_over && state.pending_choice.is_none() {
-            check_for_empty_hand(state);
         }
     }
     false
+}
+
+/// One iteration of [`play_collected_auto_plays`]: auto-play `uid`. On
+/// [`crate::exec::AutoPlayStep::Suspended`] the caller parks the siblings
+/// after it ([`park_auto_play_rest`]).
+pub(crate) fn auto_play_loop_step(
+    state: &mut CombatState,
+    uid: crate::CardUid,
+    force_exhaust: bool,
+    top_level: bool,
+) -> crate::exec::AutoPlayStep {
+    // C# `CardCmd.AutoPlay` returns at once when combat `IsOverOrEnding`
+    // (CardCmd.cs:54): once a gathered card kills the last enemy, the
+    // rest stay in the Play pile unplayed and no `AfterCardPlayed`
+    // listener counts them (act23 Ironclad:1012: a lethal Cascade Bash
+    // left Twin Strike unplayed; Rust's Iron Club counted it).
+    if state.is_over || (!state.enemy_uids.is_empty() && combat_is_ending(state)) {
+        return crate::exec::AutoPlayStep::Stop;
+    }
+    resolve_auto_played_card(state, uid, force_exhaust);
+    if state.pending_autoplay_resume.is_some() {
+        return crate::exec::AutoPlayStep::Suspended;
+    }
+    // `OnPlayWrapper` ends with `CheckForEmptyHand` (CardModel.cs:1993
+    // v0.107.1, :2006 v0.111.0), which `IsExecutingCardOrPotionEffect`
+    // mutes inside a card or potion. A turn-start Mayhem batch is outside
+    // both, so a Shadow Step it plays that empties the hand lets Unceasing
+    // Top draw (loadout Silent 1095 v0.111.0: C# drew Gold Axe).
+    if top_level && !state.is_over && state.pending_choice.is_none() {
+        check_for_empty_hand(state);
+    }
+    crate::exec::AutoPlayStep::Next
+}
+
+/// Stash the not-yet-played siblings `rest` of the collected card that just
+/// surfaced a select on the resume frame that owns them.
+pub(crate) fn park_auto_play_rest(
+    state: &mut CombatState,
+    rest: &[crate::CardUid],
+    force_exhaust: bool,
+) {
+    let Some(resume) = state.pending_autoplay_resume.as_mut() else {
+        return;
+    };
+    // The card we just resolved is the one that suspended. If it surfaced
+    // directly its finish is the resume's top-level `finish`; but if it
+    // auto-played a nested card that surfaced FIRST, its finish is the LAST
+    // parent-chain frame instead (seed 2752 HAVOC). Either way, its
+    // not-yet-played siblings belong with its frame -- they must replay only
+    // after its tail runs -- so attach them to the parent frame when present,
+    // else the top-level slot.
+    let rest = rest.iter().copied().collect();
+    if let Some(parent) = resume.parent_chain.last_mut() {
+        parent.remaining = rest;
+        parent.force_exhaust = force_exhaust;
+    } else {
+        resume.remaining = rest;
+        resume.force_exhaust = force_exhaust;
+    }
 }
 
 /// C# `ChainsOfBindingPower.BeforeCardPlayed` (ChainsOfBindingPower.cs,
