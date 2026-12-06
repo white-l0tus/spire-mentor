@@ -822,14 +822,58 @@ pub struct MultiPageEventState {
     /// manager moves it onto the shop page
     /// (`RunManager::open_fake_merchant_if_bound`) on the event's first page.
     pub fake_merchant: Option<crate::shop::ShopInventory>,
-    /// Gold when a map move bound the event, before the room-entry hooks
-    /// (Maw Bank's +12). C# builds the first page's options then
-    /// (`GenerateInitialOptions` runs before `AfterRoomEntered`), so a gold
-    /// gate on that page reads this, not the gold after the hooks
-    /// (LS07380: Waterlogged Scriptorium's Prickly Sponge at 118 + 12).
-    pub initial_gold: Option<i32>,
-    /// HP used by WuppyInTrouble.CalculateVars before room-entry healing.
-    pub initial_hp: Option<i32>,
+    /// The run as the event room's entry found it, before the room-entry
+    /// hooks ([`RoomEntrySnap`]). Read through [`EventBuildCx`].
+    pub entry: RoomEntrySnap,
+}
+
+/// The run as C# sees it while it builds an event room (refactoring plan
+/// §3.4 "방 진입 스냅샷", Phase 2.8): `EventModel.BeginEvent` runs
+/// `CalculateVars()` and the first page's `GenerateInitialOptions` before
+/// `EventRoom` fires `Hook.AfterRoomEntered` (EventModel.cs:249-250,
+/// EventRoom.cs:85), so Planisphere's heal and Maw Bank's gold land after.
+///
+/// Each field is `None` until its capture point ran; [`EventBuildCx`] falls
+/// back to the live value then. The two capture points are the ones the
+/// engine had before this type existed (behaviour-preserving):
+/// * `hp` when the event binds ([`crate::RunState::bind_event`]);
+/// * `gold` when a map move binds it, before the room is entered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomEntrySnap {
+    /// HP before the room-entry heals (Wuppy in Trouble's vars, audit E-1
+    /// Unrest Site's `Heal`, 003917).
+    pub hp: Option<i32>,
+    /// Gold before the room-entry hooks (Maw Bank's +12; LS07380:
+    /// Waterlogged Scriptorium's Prickly Sponge at 118 + 12).
+    pub gold: Option<i32>,
+}
+
+/// What an event's first page and variables may read (plan §3.4): the
+/// room-entry snapshot, with the live run only as the fallback outside a
+/// bound event. Code that builds a page through this view cannot read a
+/// value the room-entry hooks already changed.
+#[derive(Clone, Copy, Debug)]
+pub struct EventBuildCx<'a> {
+    rs: &'a crate::RunState,
+}
+
+impl<'a> EventBuildCx<'a> {
+    #[must_use]
+    pub fn new(rs: &'a crate::RunState) -> Self {
+        Self { rs }
+    }
+
+    /// HP at room entry (the live HP outside a bound event).
+    #[must_use]
+    pub fn hp(self) -> i32 {
+        self.rs.event_state.entry.hp.unwrap_or(self.rs.current_hp)
+    }
+
+    /// Gold at room entry, when a map move bound the event.
+    #[must_use]
+    pub fn entry_gold(self) -> Option<i32> {
+        self.rs.event_state.entry.gold
+    }
 }
 
 // ── EventEffect ────────────────────────────────────────────────────────

@@ -434,7 +434,7 @@ pub fn relic_trader_allowed(state: &RunState) -> bool {
 /// Trouble's HP loss). Falls back to the live HP outside a bound event.
 #[must_use]
 pub fn entry_hp(state: &RunState) -> i32 {
-    state.event_state.initial_hp.unwrap_or(state.current_hp)
+    sts2_core::events::EventBuildCx::new(state).hp()
 }
 
 /// Every localized-template value for one option: the static
