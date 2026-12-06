@@ -4174,10 +4174,10 @@ fn run_turn_end_in_hand_cards(
     end_player_turn_phase_two_after_turn_end_cards(state)
 }
 
-/// Resume [`end_player_turn_phase_two`] parked on a select a turn-end-in-hand
-/// effect opened: dispose that card (still on Play), run the `remaining`
-/// later turn-end cards, then the rest of the end-turn chain.
-pub(crate) fn resume_end_turn_in_hand(state: &mut CombatState, remaining: u8, queued: Option<crate::CardUid>) -> StepResult {
+/// The rest of [`end_player_turn_phase_two`] parked on a select a
+/// turn-end-in-hand effect opened: dispose that card (still on Play), then run
+/// the `remaining` later turn-end cards and the rest of phase two.
+fn end_turn_in_hand_rest(state: &mut CombatState, remaining: u8, queued: Option<crate::CardUid>) -> StepResult {
     let queued_start = queued.and_then(|uid| state.player.play.iter().position(|&c| c == uid));
     // The later cards of C#'s `turnEndCards` snapshot: still in hand, ahead of
     // anything the select's draw appended.
@@ -4205,11 +4205,7 @@ pub(crate) fn resume_end_turn_in_hand(state: &mut CombatState, remaining: u8, qu
         }
     }
     let cards_in_hand = i32::try_from(state.player.hand.len()).unwrap_or(i32::MAX);
-    let tail = run_turn_end_in_hand_cards(state, &rest, true, cards_in_hand);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
-    }
-    end_turn_dispatch_from(state, 2)
+    run_turn_end_in_hand_cards(state, &rest, true, cards_in_hand)
 }
 
 /// Dispose a resolved turn-end-in-hand card from Play.
@@ -4292,20 +4288,15 @@ fn end_player_turn_phase_two_after_turn_end_cards(state: &mut CombatState) -> St
     end_player_turn_phase_two_before_flush_late(state)
 }
 
-/// Resume the end-turn chain parked before the hand flush (see
-/// [`crate::EndTurnResume::BeforeFlush`]): the rest of phase two, then the
-/// enemy turn and the next player turn.
-pub(crate) fn resume_end_turn_before_flush(state: &mut CombatState) -> StepResult {
+/// The rest of phase two parked before the hand flush (see
+/// [`crate::EndTurnResume::BeforeFlush`]).
+fn end_turn_before_flush_rest(state: &mut CombatState) -> StepResult {
     // Another parked select is the next queued hook action.
     if crate::surface_parked_hook_choice(state) {
         state.pending_end_turn_resume = Some(crate::EndTurnResume::BeforeFlush);
         return StepResult::PendingChoice;
     }
-    let tail = end_player_turn_phase_two_before_flush_late(state);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
-    }
-    end_turn_dispatch_from(state, 2)
+    end_player_turn_phase_two_before_flush_late(state)
 }
 
 /// [`end_player_turn_phase_two`] from `BeforeFlushLate` (Well-Laid Plans'
@@ -4695,7 +4686,7 @@ fn end_player_turn_phase_two_flush_tail(state: &mut CombatState) -> StepResult {
     // auto-play) blocks: the relics' turn end, the late powers and the side
     // switch all wait for it (DarkEmbracePower.cs:52-57, both builds). The
     // rest of the draw resumes first, then
-    // [`resume_end_turn_after_turn_end_powers`].
+    // [`resume_end_turn_phase_two`].
     if !had_choice && state.pending_choice.is_some() && state.coop.seat_run.is_none() {
         state.pending_end_turn_resume = Some(crate::EndTurnResume::AfterTurnEndPowers);
         return StepResult::PendingChoice;
@@ -4703,26 +4694,46 @@ fn end_player_turn_phase_two_flush_tail(state: &mut CombatState) -> StepResult {
     finish_phase_two_after_turn_end_powers(state)
 }
 
-/// Resume the end-turn chain parked inside the player's `AfterSideTurnEnd`
-/// power walk (see the suspend in [`end_player_turn_phase_two_flush_tail`]):
-/// the relic turn end, the late powers, the combat-end and extra-turn checks,
-/// then the enemy turn and the next player turn-start.
-pub(crate) fn resume_end_turn_after_turn_end_powers(state: &mut CombatState) -> StepResult {
-    let tail = finish_phase_two_after_turn_end_powers(state);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
+/// Re-enter the end-turn chain inside phase two's body at `at`, one of its
+/// pause points (the player's `AfterSideTurnEnd` power walk, its relic walk,
+/// the whole walk's or the late walk's `WhenAll`, the hand flush, the
+/// turn-end-in-hand cards): the rest of phase two, then the enemy turn and
+/// the next player turn-start. The frame drive runs it as
+/// `Frame::Turn { phase: PlayerTurnEndTwo, resume: Some(at) }`.
+pub(crate) fn resume_end_turn_phase_two(state: &mut CombatState, at: crate::EndTurnResume) -> StepResult {
+    if state.host.drive.frames() {
+        return crate::exec::turn_framed_at(state, crate::TurnPhase::PlayerTurnEndTwo, Some(at));
     }
-    end_turn_dispatch_from(state, 2)
+    match turn_resume_step(state, at) {
+        Some(stop) => stop,
+        None => end_turn_dispatch_from(state, 2),
+    }
 }
 
-/// Resume the end-turn chain parked after the player's `AfterSideTurnEnd`
-/// relic walk (see [`finish_phase_two_after_turn_end_powers`]).
-pub(crate) fn resume_end_turn_after_turn_end_relics(state: &mut CombatState) -> StepResult {
-    let tail = finish_phase_two_after_turn_end_relics(state);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
-    }
-    end_turn_dispatch_from(state, 2)
+/// One step of a turn phase re-entered mid-body at `at` (both drives): the
+/// rest of that phase's body; `Some` when the chain stops there with that
+/// result (a teammate's stage also stops at its end, `crate::coop::SeatRun`).
+/// Only phase two's pause points re-enter here: phase one's resume
+/// ([`resume_end_turn_after_before_turn_end`],
+/// [`resume_end_turn_after_auto_post_play`]) runs the rest of the chain
+/// itself, without the enemy side's capture.
+pub(crate) fn turn_resume_step(state: &mut CombatState, at: crate::EndTurnResume) -> Option<StepResult> {
+    use crate::EndTurnResume as R;
+    let tail = match at {
+        R::AfterTurnEndPowers => finish_phase_two_after_turn_end_powers(state),
+        R::AfterTurnEndRelics => finish_phase_two_after_turn_end_relics(state),
+        R::AfterTurnEndWalk => finish_phase_two_after_turn_end_walk(state),
+        R::AfterTurnEndLate => finish_phase_two_after_turn_end_late(state),
+        R::BeforeFlush => end_turn_before_flush_rest(state),
+        R::TurnEndInHand { remaining } => end_turn_in_hand_rest(state, remaining, None),
+        R::QueuedTurnEndCards { current, remaining } => {
+            end_turn_in_hand_rest(state, remaining, Some(current))
+        }
+        R::AutoPostPlay { .. } | R::AutoPostPlaySimpleton { .. } | R::AfterBeforeTurnEnd => {
+            unreachable!("phase one's resume runs the rest of the chain itself")
+        }
+    };
+    (!matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some()).then_some(tail)
 }
 
 /// [`end_player_turn_phase_two_flush_tail`] after the player's own
@@ -4750,16 +4761,6 @@ fn finish_phase_two_after_turn_end_relics(state: &mut CombatState) -> StepResult
     finish_phase_two_after_turn_end_walk(state)
 }
 
-/// Resume the end-turn chain after a select parked in the player's
-/// `AfterSideTurnEnd` walk (see [`finish_phase_two_after_turn_end_walk`]).
-pub(crate) fn resume_end_turn_after_turn_end_walk(state: &mut CombatState) -> StepResult {
-    let tail = finish_phase_two_after_turn_end_walk(state);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
-    }
-    end_turn_dispatch_from(state, 2)
-}
-
 /// Phase two after the whole `AfterSideTurnEnd` walk: C#'s `Task.WhenAll`
 /// over the listeners that paused on a pick (Hook.cs:1438 v0.111.0, :1426
 /// v0.107.1), one parked select at a time, then the late powers and the
@@ -4777,16 +4778,6 @@ fn finish_phase_two_after_turn_end_walk(state: &mut CombatState) -> StepResult {
         hooks::dispatch_after_turn_end_late(state, &TurnSideCtx { side: Side::Player });
     });
     finish_phase_two_after_turn_end_late(state)
-}
-
-/// Resume the end-turn chain after a select parked in the player's
-/// `AfterSideTurnEndLate` walk (see [`finish_phase_two_after_turn_end_late`]).
-pub(crate) fn resume_end_turn_after_turn_end_late(state: &mut CombatState) -> StepResult {
-    let tail = finish_phase_two_after_turn_end_late(state);
-    if !matches!(tail, StepResult::Advanced) || state.coop.seat_run.is_some() {
-        return tail;
-    }
-    end_turn_dispatch_from(state, 2)
 }
 
 /// Phase two after the `AfterSideTurnEndLate` walk: its `Task.WhenAll`, one
@@ -19524,6 +19515,72 @@ mod tests {
             assert!(state.pending_choice.is_none(), "{version:?}");
             assert!(state.pending_end_turn_resume.is_none(), "{version:?}");
         }
+    }
+
+    /// Phase 3 slice 3: the frame drive re-enters phase two at its pause
+    /// point as one `Frame::Turn { resume }` (`turn_resume_step`) instead of
+    /// running the rest of the body natively and pushing a fresh chain. Both
+    /// drives must answer the late-walk pick into the same state, with the
+    /// stack idle afterwards.
+    #[test]
+    #[serial_test::serial(global_registry)]
+    fn a_phase_two_resume_is_the_same_under_both_drives() {
+        use std::num::NonZeroU32;
+        crate::relic_effects::ensure_installed();
+
+        let mut state = state_for_end_turn_phase_two(0);
+        state.relics.push(crate::Relic {
+            id: NonZeroU32::new(100).expect("nz"),
+            kind: crate::RelicKind::CentennialPuzzle,
+            counter: 0,
+            is_wax: false,
+            is_melted: false,
+        });
+        for (raw, kind, amount) in [
+            (1, crate::PowerKind::Disintegration, 3),
+            (2, crate::PowerKind::Stratagem, 1),
+        ] {
+            let pid = NonZeroU32::new(raw).expect("nz");
+            state.powers.push(crate::Power {
+                id: pid,
+                kind,
+                amount,
+                counter: 0,
+                applier: None,
+                skip_next_tick: false,
+            });
+            state.player.powers.push(crate::PowerUid(pid));
+        }
+        for raw in 1..=5 {
+            let uid = CardUid::new(raw).expect("nz");
+            state.cards.push(crate::cards::Card {
+                uid,
+                card_id: crate::cards::CardId::StrikeIronclad,
+                cost: crate::CardEnergyCost::new(1),
+                card_type: crate::cards::CardType::Attack,
+                ..crate::cards::Card::pod_defaults()
+            });
+            state.player.discard.push(uid);
+        }
+        assert_eq!(end_player_turn_phase_two(&mut state), StepResult::PendingChoice);
+        assert_eq!(
+            state.pending_end_turn_resume,
+            Some(crate::EndTurnResume::AfterTurnEndLate)
+        );
+        let mut framed = state.clone();
+        crate::exec::fuzz::set_drive(&mut framed, crate::ExecDrive::Frames);
+        let mut inline = state;
+        crate::exec::fuzz::set_drive(&mut inline, crate::ExecDrive::Inline);
+        let pick = crate::Action::ResolveChoice {
+            selection: smallvec::smallvec![0],
+        };
+        let rf = crate::apply(&mut framed, pick.clone());
+        let ri = crate::apply(&mut inline, pick);
+        assert_eq!(rf, ri);
+        assert!(framed.exec.is_idle());
+        assert!(framed.pending_end_turn_resume.is_none());
+        crate::exec::fuzz::set_drive(&mut inline, crate::ExecDrive::Frames);
+        assert!(framed == inline, "the two drives diverged after the resume");
     }
 
     /// C# `FlushPlayerHand` runs Bookmark's `AfterFlush` before

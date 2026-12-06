@@ -395,8 +395,14 @@ pub enum Frame {
     /// C# `CreatureCmd.Kill` for one felled creature (`damage::kill_step`).
     Kill(KillCursor),
     /// The turn-boundary chain (`combat_loop::end_turn_dispatch_from`): the
-    /// phase to run next. Returns the chain's `StepResult`.
-    Turn { phase: TurnPhase },
+    /// phase to run next. `resume` is where in `phase`'s body to re-enter:
+    /// `None` runs the whole phase, `Some` the rest of a body that paused on
+    /// a select at that point (`combat_loop::turn_resume_step`). Returns the
+    /// chain's `StepResult`.
+    Turn {
+        phase: TurnPhase,
+        resume: Option<crate::EndTurnResume>,
+    },
     /// A player action under its dormant capture
     /// (`lib::run_captured_action`, plan §3.1.4 replay fallback): the action
     /// is the topmost of `ExecStack` `scopes`. `Body` runs the unconverted
@@ -1077,12 +1083,18 @@ pub fn step(st: &mut CombatState) {
             // this pops nothing.
             st.exec.pop_returning(step_result_code(r));
         }
-        Frame::Turn { phase } => match crate::combat_loop::turn_phase_step(st, phase) {
+        Frame::Turn { phase, resume } => match match resume {
+            None => crate::combat_loop::turn_phase_step(st, phase),
+            Some(at) => crate::combat_loop::turn_resume_step(st, at),
+        } {
             // A stop, including an enemy-side capture that replaced the
             // state (its stack is empty then, so this pops nothing).
             Some(r) => st.exec.pop_returning(step_result_code(r)),
             None => match phase.next() {
-                Some(phase) => st.exec.set_top(Frame::Turn { phase }),
+                Some(phase) => st.exec.set_top(Frame::Turn {
+                    phase,
+                    resume: None,
+                }),
                 None => st
                     .exec
                     .pop_returning(step_result_code(StepResult::Advanced)),
@@ -1296,8 +1308,19 @@ pub(crate) fn damage_framed(st: &mut CombatState, rec: DamageRec) -> DamageOutco
 /// Frame drive of the turn-boundary chain from `first`
 /// (`combat_loop::end_turn_dispatch_from`).
 pub(crate) fn turn_framed(st: &mut CombatState, first: TurnPhase) -> StepResult {
+    turn_framed_at(st, first, None)
+}
+
+/// Frame drive of the turn-boundary chain re-entered inside `phase`'s body
+/// at `resume` (`combat_loop::resume_end_turn_framed`): the rest of that
+/// body, then the chain's later phases.
+pub(crate) fn turn_framed_at(
+    st: &mut CombatState,
+    phase: TurnPhase,
+    resume: Option<crate::EndTurnResume>,
+) -> StepResult {
     let base = st.exec.depth();
-    st.exec.push(Frame::Turn { phase: first });
+    st.exec.push(Frame::Turn { phase, resume });
     fuzz::note_push(st, base, fuzz::Kind::Turn);
     run_to(st, base);
     step_result_of(st.exec.take_ret())

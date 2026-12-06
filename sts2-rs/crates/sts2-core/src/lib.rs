@@ -3955,7 +3955,7 @@ pub struct PendingAutoplayResume {
 /// the flush, the enemy turn — runs only once the selector returns. The Rust
 /// port has to unwind to the caller and come back, so it records the resume
 /// point explicitly. Bead `sts2-rs-eirvo`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EndTurnResume {
     /// Suspended INSIDE `AutoPostPlay`, mid-Stampede-batch. `stampede_remaining`
     /// iterations of C# `StampedePower`'s `for (i < Amount)` loop are still
@@ -12720,25 +12720,17 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         EndTurnResume::AfterBeforeTurnEnd => Some(
             crate::combat_loop::resume_end_turn_after_before_turn_end(state),
         ),
-        EndTurnResume::AfterTurnEndPowers => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_powers(state),
-        ),
-        EndTurnResume::AfterTurnEndRelics => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_relics(state),
-        ),
-        EndTurnResume::AfterTurnEndWalk => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_walk(state),
-        ),
-        EndTurnResume::AfterTurnEndLate => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_late(state),
-        ),
-        EndTurnResume::BeforeFlush => Some(crate::combat_loop::resume_end_turn_before_flush(state)),
-        EndTurnResume::TurnEndInHand { remaining } => Some(
-            crate::combat_loop::resume_end_turn_in_hand(state, remaining, None),
-        ),
-        EndTurnResume::QueuedTurnEndCards { current, remaining } => Some(
-            crate::combat_loop::resume_end_turn_in_hand(state, remaining, Some(current)),
-        ),
+        // Phase two's pause points: the rest of its body, then the chain on
+        // from the enemy side (`Frame::Turn { resume }` under the frame drive).
+        at @ (EndTurnResume::AfterTurnEndPowers
+        | EndTurnResume::AfterTurnEndRelics
+        | EndTurnResume::AfterTurnEndWalk
+        | EndTurnResume::AfterTurnEndLate
+        | EndTurnResume::BeforeFlush
+        | EndTurnResume::TurnEndInHand { .. }
+        | EndTurnResume::QueuedTurnEndCards { .. }) => {
+            Some(crate::combat_loop::resume_end_turn_phase_two(state, at))
+        }
     }
 }
 
