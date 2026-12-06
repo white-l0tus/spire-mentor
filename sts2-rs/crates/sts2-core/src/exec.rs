@@ -48,7 +48,7 @@
 //! A walk whose listener surfaced a select is the one continuation that
 //! already outlives an [`apply`](crate::apply) return as a *value*: a
 //! [`HookWalk`] cursor (event and listener range, `Copy`) parked on the
-//! stack with its listener snapshot in the shared [`ExecStack::walk_buf`].
+//! stack with its listener snapshot in the shared `ExecStack` `walk_buf`.
 //! Parked walks are not frames (the driver never steps them); resuming one
 //! moves it onto the frame stack as [`Frame::HookWalk`]. Phase 3 merges the
 //! two once frames stop unwinding.
@@ -132,7 +132,7 @@ pub struct CardPlayEv {
 }
 
 /// A hook walk's cursor state (plan §3.1.2 `HookWalk`): the hook, its event
-/// and the walk's listener snapshot, a range of [`ExecStack::walk_buf`].
+/// and the walk's listener snapshot, a range of `ExecStack` `walk_buf`.
 /// `Copy` and at most 20 bytes, so it rides in a [`Frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HookWalk {
@@ -220,7 +220,7 @@ pub enum Frame {
     HookWalk { walk: HookWalk, next: u8 },
     /// The collected auto-play loop (`play_collected_auto_plays`: C#
     /// `await CardCmd.AutoPlay` per card): `len` cards from
-    /// [`ExecStack::card_buf`]`[start..]`, `next` the cursor. Returns `1`
+    /// `ExecStack` `card_buf[start..]`, `next` the cursor. Returns `1`
     /// when a card surfaced a select (the rest parked), else `0`.
     AutoPlay {
         start: u8,
@@ -251,8 +251,20 @@ pub struct ExecStack {
     /// The return value of the frame that popped last (a frame's result is
     /// read by the code that pushed it, right after [`run_to`]).
     ret: u32,
+    /// The walk and auto-play buffers. `None` whenever all of them are
+    /// empty (always at rest without a parked walk, and always under the
+    /// inline drive without one), so a resting state pays one pointer of
+    /// size and nothing to clone; two equal stacks never differ by an empty
+    /// box ([`Self::trim`]).
+    aux: Option<Box<ExecAux>>,
+}
+
+/// [`ExecStack`]'s buffers (plan §3.1.2 `walk_buf`), boxed off the hot
+/// clone path.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct ExecAux {
     /// Listener snapshots of the parked walks and the `HookWalk` frames,
-    /// each a range (plan §3.1.2 `walk_buf`).
+    /// each a range.
     walk_buf: SmallVec<[ListenerRef; 4]>,
     /// Walks parked behind a surfaced select, in park order (see the module
     /// docs). Resumed innermost play first.
@@ -262,22 +274,26 @@ pub struct ExecStack {
     card_buf: SmallVec<[CardUid; 4]>,
 }
 
+impl ExecAux {
+    fn is_empty(&self) -> bool {
+        self.walk_buf.is_empty() && self.parked.is_empty() && self.card_buf.is_empty()
+    }
+}
+
 impl Clone for ExecStack {
     #[inline]
     fn clone(&self) -> Self {
-        // Every element is `Copy`: memcpys, and nothing at all at rest.
+        // `Frame: Copy`: one memcpy, and nothing at all at rest.
         Self {
             frames: SmallVec::from_slice(&self.frames),
             ret: self.ret,
-            walk_buf: SmallVec::from_slice(&self.walk_buf),
-            parked: SmallVec::from_slice(&self.parked),
-            card_buf: SmallVec::from_slice(&self.card_buf),
+            aux: self.aux.clone(),
         }
     }
 }
 
 const _: () = assert!(
-    core::mem::size_of::<ExecStack>() <= 32 * INLINE_FRAMES + 96,
+    core::mem::size_of::<ExecStack>() <= 32 * INLINE_FRAMES + 24,
     "ExecStack grew past its inline budget"
 );
 
@@ -287,10 +303,42 @@ impl ExecStack {
         Self {
             frames: SmallVec::new(),
             ret: 0,
-            walk_buf: SmallVec::new(),
-            parked: SmallVec::new(),
-            card_buf: SmallVec::new(),
+            aux: None,
         }
+    }
+
+    #[inline]
+    fn aux_mut(&mut self) -> &mut ExecAux {
+        self.aux.get_or_insert_with(Box::default)
+    }
+
+    /// Drop the buffers once they are all empty.
+    #[inline]
+    fn trim(&mut self) {
+        if self.aux.as_deref().is_some_and(ExecAux::is_empty) {
+            self.aux = None;
+        }
+    }
+
+    #[inline]
+    fn walk_slot(&self, i: usize) -> ListenerRef {
+        self.aux
+            .as_deref()
+            .expect("walk range without buffers")
+            .walk_buf[i]
+    }
+
+    #[inline]
+    fn card_slot(&self, i: usize) -> CardUid {
+        self.aux
+            .as_deref()
+            .expect("auto-play range without buffers")
+            .card_buf[i]
+    }
+
+    #[inline]
+    fn card_range(&self, s: usize, e: usize) -> &[CardUid] {
+        self.aux.as_deref().map_or(&[], |a| &a.card_buf[s..e])
     }
 
     /// Drop every frame and its buffers, keeping the parked walks: a state
@@ -302,7 +350,10 @@ impl ExecStack {
                 self.remove_walk_range(walk.start, walk.len);
             }
         }
-        self.card_buf.clear();
+        if let Some(a) = self.aux.as_deref_mut() {
+            a.card_buf.clear();
+        }
+        self.trim();
         self.ret = 0;
     }
 
@@ -312,14 +363,14 @@ impl ExecStack {
     #[inline]
     #[must_use]
     pub fn has_parked_walks(&self) -> bool {
-        !self.parked.is_empty()
+        self.aux.as_deref().is_some_and(|a| !a.parked.is_empty())
     }
 
     /// The parked walks, in park order.
     #[inline]
     #[must_use]
     pub fn parked_walks(&self) -> &[HookWalk] {
-        &self.parked
+        self.aux.as_deref().map_or(&[], |a| &a.parked)
     }
 
     /// The listener snapshot of `walk` (a parked walk or a frame's).
@@ -327,14 +378,16 @@ impl ExecStack {
     #[must_use]
     pub fn listeners(&self, walk: &HookWalk) -> &[ListenerRef] {
         let s = walk.start as usize;
-        &self.walk_buf[s..s + walk.len as usize]
+        let n = walk.len as usize;
+        self.aux.as_deref().map_or(&[], |a| &a.walk_buf[s..s + n])
     }
 
     /// Append `slots` to the snapshot buffer as a new walk's range.
     fn alloc_walk(&mut self, hook: HookId, ev: CardPlayEv, slots: &[ListenerRef]) -> HookWalk {
-        let start = u8::try_from(self.walk_buf.len()).expect("walk_buf overflow");
+        let buf = &mut self.aux_mut().walk_buf;
+        let start = u8::try_from(buf.len()).expect("walk_buf overflow");
         let len = u8::try_from(slots.len()).expect("walk listener overflow");
-        self.walk_buf.extend_from_slice(slots);
+        buf.extend_from_slice(slots);
         HookWalk {
             hook,
             ev,
@@ -347,28 +400,30 @@ impl ExecStack {
     /// pre-2.2 `deferred_walks.push`).
     pub fn park_walk(&mut self, hook: HookId, ev: CardPlayEv, slots: &[ListenerRef]) {
         let w = self.alloc_walk(hook, ev, slots);
-        self.parked.push(w);
+        self.aux_mut().parked.push(w);
     }
 
     /// Remove the parked walk at `i` and its snapshot range, returning the
     /// cursor and a copy of its listeners.
     fn unpark_at(&mut self, i: usize) -> (HookWalk, SmallVec<[ListenerRef; 4]>) {
-        let w = self.parked.remove(i);
+        let w = self.aux_mut().parked.remove(i);
         let slots = SmallVec::from_slice(self.listeners(&w));
         self.remove_walk_range(w.start, w.len);
+        self.trim();
         (w, slots)
     }
 
     /// Take the parked walk of the innermost play (the largest `seq`; the
     /// last of equals, as `Iterator::max_by_key`).
     pub fn take_innermost_walk(&mut self) -> Option<(HookWalk, SmallVec<[ListenerRef; 4]>)> {
-        let i = (0..self.parked.len()).max_by_key(|&i| self.parked[i].ev.seq)?;
+        let parked = self.parked_walks();
+        let i = (0..parked.len()).max_by_key(|&i| parked[i].ev.seq)?;
         Some(self.unpark_at(i))
     }
 
     /// Take the first parked walk of the play with sequence `seq`.
     pub fn take_walk_of(&mut self, seq: u32) -> Option<(HookWalk, SmallVec<[ListenerRef; 4]>)> {
-        let i = self.parked.iter().position(|w| w.ev.seq == seq)?;
+        let i = self.parked_walks().iter().position(|w| w.ev.seq == seq)?;
         Some(self.unpark_at(i))
     }
 
@@ -379,13 +434,14 @@ impl ExecStack {
             return;
         }
         let (s, n) = (start as usize, len as usize);
-        self.walk_buf.drain(s..s + n);
         let fix = |w: &mut HookWalk| {
             if w.start > start {
                 w.start -= len;
             }
         };
-        self.parked.iter_mut().for_each(fix);
+        let aux = self.aux_mut();
+        aux.walk_buf.drain(s..s + n);
+        aux.parked.iter_mut().for_each(fix);
         for f in &mut self.frames {
             if let Frame::HookWalk { walk, .. } = f {
                 fix(walk);
@@ -437,8 +493,14 @@ impl ExecStack {
     #[inline]
     fn pop_returning(&mut self, ret: u32) {
         match self.frames.pop() {
-            Some(Frame::HookWalk { walk, .. }) => self.remove_walk_range(walk.start, walk.len),
-            Some(Frame::AutoPlay { start, .. }) => self.card_buf.truncate(start as usize),
+            Some(Frame::HookWalk { walk, .. }) => {
+                self.remove_walk_range(walk.start, walk.len);
+                self.trim();
+            }
+            Some(Frame::AutoPlay { start, .. }) => {
+                self.aux_mut().card_buf.truncate(start as usize);
+                self.trim();
+            }
             _ => {}
         }
         self.ret = ret;
@@ -484,7 +546,7 @@ pub fn step(st: &mut CombatState) {
                 st.exec.pop_returning(0);
                 return;
             }
-            let slot = st.exec.walk_buf[walk.start as usize + next as usize];
+            let slot = st.exec.walk_slot(walk.start as usize + next as usize);
             let suspended = crate::fool::walk_listener_step(st, &walk.ev, slot);
             // Re-read the cursor: a nested walk that finished below this
             // one shifted its range.
@@ -514,7 +576,7 @@ pub fn step(st: &mut CombatState) {
                 st.exec.pop_returning(0);
                 return;
             }
-            let uid = st.exec.card_buf[start as usize + next as usize];
+            let uid = st.exec.card_slot(start as usize + next as usize);
             match crate::combat_loop::auto_play_loop_step(
                 st,
                 uid,
@@ -534,7 +596,7 @@ pub fn step(st: &mut CombatState) {
                         start as usize + len as usize,
                     );
                     let rest: SmallVec<[CardUid; 8]> =
-                        SmallVec::from_slice(&st.exec.card_buf[s..e]);
+                        SmallVec::from_slice(st.exec.card_range(s, e));
                     st.exec.pop_returning(1);
                     crate::combat_loop::park_auto_play_rest(st, &rest, flags.force_exhaust());
                 }
@@ -602,9 +664,10 @@ fn push_auto_play(
     top_level: bool,
 ) -> usize {
     let base = st.exec.depth();
-    let start = u8::try_from(st.exec.card_buf.len()).expect("card_buf overflow");
+    let buf = &mut st.exec.aux_mut().card_buf;
+    let start = u8::try_from(buf.len()).expect("card_buf overflow");
     let len = u8::try_from(collected.len()).expect("auto-play batch overflow");
-    st.exec.card_buf.extend_from_slice(collected);
+    buf.extend_from_slice(collected);
     st.exec.push(Frame::AutoPlay {
         start,
         len,
@@ -945,12 +1008,12 @@ mod tests {
         // Dropping the frames keeps the parked walk and its range only.
         s.clear_frames();
         assert!(s.is_empty());
-        assert_eq!(s.walk_buf.len(), 3);
+        assert_eq!(s.aux.as_ref().unwrap().walk_buf.len(), 3);
         let c = s.clone();
         assert_eq!(c, s);
         let (w2, l2) = s.take_innermost_walk().unwrap();
         assert_eq!((w2.ev.seq, &l2[..]), (2, &slots(&[3, 4, 5])[..]));
-        assert!(!s.has_parked_walks() && s.walk_buf.is_empty());
+        assert!(!s.has_parked_walks() && s.aux.is_none());
         assert_eq!(s, ExecStack::new());
     }
 
