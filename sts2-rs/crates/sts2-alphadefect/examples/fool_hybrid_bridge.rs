@@ -3,7 +3,8 @@
 //! --rooms boss,elite` on `fool_v36500.onnx`), the out-of-combat (OOC)
 //! decisions by an outside agent over JSON lines on stdio.
 //!
-//! One run per process (the encoder's per-run state is process-wide).
+//! One run per process (the run starts from fresh encoder latches, as the
+//! first run of a process).
 //!
 //! The decision loop is `run_eval::play_run`'s greedy path, unchanged in
 //! everything that touches the run: the same [`Host`] config, a model eval

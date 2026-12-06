@@ -34,7 +34,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::{base64, Globals};
+use fool_alphadefect_adapter::obs::base64;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::hdr;
@@ -493,9 +493,7 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, out: &mut impl std::
             let floor = f.frame.header[hdr::FLOOR];
             let base = json!({"idx": idx, "seed": seed, "fight": fight, "act": act, "floor": floor});
             let key0 = splitmix64((idx as u64) << 24 ^ (fight as u64) << 12);
-            let g = Globals::save();
             for w in 0..args.worlds {
-                g.restore();
                 let mut meta = base.clone();
                 meta["var"] = json!("world");
                 meta["w"] = json!(w);
@@ -509,7 +507,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, out: &mut impl std::
             for s in 0..args.swaps {
                 let (sw, st, sa) = draw_swap(&rm, &mut rng, args);
                 for w in 0..args.swap_worlds {
-                    g.restore();
                     let mut meta = base.clone();
                     meta["var"] = json!("swap");
                     meta["s"] = json!(s);
@@ -529,7 +526,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, out: &mut impl std::
                     emit(v, out);
                 }
             }
-            g.restore();
             if args.real {
                 let mut meta = base.clone();
                 meta["var"] = json!("real");

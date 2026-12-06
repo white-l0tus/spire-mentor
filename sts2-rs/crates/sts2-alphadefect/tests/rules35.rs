@@ -192,7 +192,6 @@ fn the_boards_read_as_they_did_live() {
 /// The model's greedy moves on the host from the read's position until it
 /// ends the turn (or the fight ends), as combat-form actions.
 fn greedy_line(r: &Read) -> Vec<Value> {
-    let saved = fool_alphadefect_adapter::obs::Globals::save();
     let mut h = r.host.clone();
     let mut sim = r.rm.clone();
     let mut out = Vec::new();
@@ -215,7 +214,6 @@ fn greedy_line(r: &Read) -> Vec<Value> {
         }
         choice = r.model.eval(&f.frame).expect("eval").argmax();
     }
-    saved.restore();
     out
 }
 

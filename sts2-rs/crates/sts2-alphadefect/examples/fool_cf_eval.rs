@@ -10,8 +10,8 @@
 //!    search in the `--rooms` fights, rule 1b), the same step counter; OOC
 //!    decisions come from the spec's `ooc_actions` (`step -> index`), the
 //!    model's argmax when a step is missing (counted as `prefix_fallbacks`).
-//! 2. At the override's step, fork the run (`Host`, `RunManager`, loop state,
-//!    the encoder globals) and play `N` paired rollouts. Rollout `k` reseeds
+//! 2. At the override's step, fork the run (`Host` with its encoder latches,
+//!    `RunManager`, loop state) and play `N` paired rollouts. Rollout `k` reseeds
 //!    the fork's RNG streams with `rollout_seed(k)` BEFORE the branch action,
 //!    then steps `llm_index` (LLM branch) or `rl_index` (RL branch) and plays
 //!    to the end with the pure model policy (`--ooc-mode model` parity:
@@ -46,7 +46,6 @@ use std::time::Instant;
 
 use fool_alphadefect_adapter::decision::Choice;
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::run::RunChoice;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
@@ -513,10 +512,9 @@ fn panic_msg(p: &(dyn std::any::Any + Send)) -> String {
     format!("panic: {}", why.chars().take(200).collect::<String>())
 }
 
-/// One branch of one rollout: from the fork `base` (globals `g`), reseed
+/// One branch of one rollout: from the fork `base` (its host carries the encoder latches), reseed
 /// (unless `rs` is `None`: the actual run), take `idx`, play to the end.
-fn branch(ctx: &Ctx, base: &Sim, g: &Globals, rs: Option<u64>, idx: usize) -> (Outcome, Option<String>) {
-    g.restore();
+fn branch(ctx: &Ctx, base: &Sim, rs: Option<u64>, idx: usize) -> (Outcome, Option<String>) {
     let mut b = base.clone();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(s) = rs {
@@ -544,7 +542,6 @@ fn branch(ctx: &Ctx, base: &Sim, g: &Globals, rs: Option<u64>, idx: usize) -> (O
 fn eval_override(
     ctx: &Ctx,
     base: &Sim,
-    g: &Globals,
     s: &Seen,
     ov: &Override,
     base_hash: u64,
@@ -580,8 +577,8 @@ fn eval_override(
         } else {
             Some(rollout_seed(base_hash, ov.step, k))
         };
-        let (lo, le) = branch(ctx, base, g, rs, ov.llm_index);
-        let (ro, re) = branch(ctx, base, g, rs, ov.rl_index);
+        let (lo, le) = branch(ctx, base, rs, ov.llm_index);
+        let (ro, re) = branch(ctx, base, rs, ov.rl_index);
         for e in [le, re].into_iter().flatten() {
             *errs.entry(e.chars().take(80).collect()).or_default() += 1;
         }
@@ -604,7 +601,6 @@ fn eval_override(
             "llm_steps": lo.steps, "rl_steps": ro.steps,
         }));
     }
-    g.restore();
     let nf = n as f64;
     let obj = rec.as_object_mut().expect("object");
     for (k, v) in [
@@ -665,12 +661,10 @@ fn run_seed(ctx: &Ctx, sp: &SeedSpec, mine: &[Override], emit: &mut dyn FnMut(Va
             if s.ooc && nc > 1 {
                 let mapped = sp.ooc.get(&step).copied();
                 if let Some(ovs) = &here {
-                    let g = Globals::save();
                     for ov in ovs {
                         eprintln!("fool_cf_eval: {} step {step} ({} cands) x{}", ov.id, nc, ctx.args.rollouts);
-                        emit(eval_override(ctx, &sim, &g, &s, ov, base_hash, fallbacks, mapped));
+                        emit(eval_override(ctx, &sim, &s, ov, base_hash, fallbacks, mapped));
                     }
-                    g.restore();
                 }
                 let act = match mapped.filter(|&i| i < nc) {
                     Some(i) => i,

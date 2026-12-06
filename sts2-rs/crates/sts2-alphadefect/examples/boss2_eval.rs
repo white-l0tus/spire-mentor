@@ -38,7 +38,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{first_index, frame_keys, gated, hdr, Cfg as AdCfg};
@@ -219,12 +218,10 @@ fn fight(model: &Model, net: &Net, mut h: Host, mut r: RunManager, pol: char, ar
                         let probs = o.probs();
                         let keys = frame_keys(&f.frame);
                         if gated(&probs, &AdCfg::default()) && first_index(&keys).len() > 1 {
-                            let g = Globals::save();
                             let dec = (splitmix64(seed ^ (steps as u64).wrapping_mul(0x9E37)) as u32) & 0x3FFF_FFFF;
                             let ts = Instant::now();
                             let got = segment::search_net(&h, &r, &probs, model, net, dec, &cfg);
                             search_ms += ts.elapsed().as_secs_f64() * 1e3;
-                            g.restore();
                             searches += 1;
                             if let Ok((so, _)) = got {
                                 if so.changed {
@@ -291,7 +288,6 @@ fn run_task(t: &Value, idx: usize, args: &Args, model: &Model, net: &Net) -> Val
         Err(e) => return json!({"id": id, "err": e}),
     };
     let hp0 = rm.combat.as_ref().map_or(0, |c| c.player.current_hp);
-    let g = Globals::save();
     let mut outs = serde_json::Map::new();
     let mut ms = serde_json::Map::new();
     let mut calls = serde_json::Map::new();
@@ -301,7 +297,6 @@ fn run_task(t: &Value, idx: usize, args: &Args, model: &Model, net: &Net) -> Val
         let c0 = model.calls();
         let mut o = Vec::new();
         for w in 0..args.worlds {
-            g.restore();
             let mut r = rm.clone();
             let ws = (splitmix64((idx as u64) << 16 ^ u64::from(w)) as u32) & 0x3FFF_FFFF;
             reseed(&mut r, ws);
@@ -313,7 +308,6 @@ fn run_task(t: &Value, idx: usize, args: &Args, model: &Model, net: &Net) -> Val
         ms.insert(pol.to_string(), json!(tp.elapsed().as_secs_f64() * 1e3));
         calls.insert(pol.to_string(), json!(model.calls() - c0));
     }
-    g.restore();
     json!({"id": id, "boss": boss, "won_real": t["won"], "hp0": hp0, "mhp0": rm.run_state.max_hp,
            "boundary": args.boundary.name(), "pessimism_pot": args.pessimism_pot,
            "out": outs, "ms": ms, "calls": calls, "traj_err": n_err, "unmapped": un.0, "secs": t0.elapsed().as_secs_f64()})

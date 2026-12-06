@@ -177,7 +177,6 @@ use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::Host;
 use sts2_core::dotnet_rng::Rng;
 use sts2_core::run_manager::{RunAction, RunManager};
@@ -387,11 +386,9 @@ fn np<T>(why: impl Into<String>) -> Res<T> {
 pub fn dominates(ctx: &Ctx<'_>, line_a: &[Taken], line_b: &[Taken], opts: &Opts) -> Check {
     let t0 = Instant::now();
     let mut stats = Stats::default();
-    let saved = Globals::save();
     let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
         check(ctx, line_a, line_b, opts, &mut stats)
     }));
-    saved.restore();
     let verdict = match got {
         Ok(Ok(margin)) => margin,
         Ok(Err(Fail::NotDominant(reason))) => Verdict::NotDominant { reason },
@@ -2313,7 +2310,6 @@ pub fn greedy_moves(
     max: usize,
     deadline: Option<Instant>,
 ) -> Result<Vec<Taken>, String> {
-    let saved = Globals::save();
     let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Res<Vec<Taken>> {
         let mut sim = m.rm.clone();
         let mut h = m.host.clone();
@@ -2352,7 +2348,6 @@ pub fn greedy_moves(
         }
         Ok(out)
     }));
-    saved.restore();
     match got {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(Fail::NotDominant(r) | Fail::NotProven(r))) => Err(r),

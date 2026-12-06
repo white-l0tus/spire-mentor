@@ -645,14 +645,21 @@ fn search_pick(
 }
 
 #[allow(clippy::too_many_lines)]
-fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net>) -> Value {
+fn play_run(
+    seed: &str,
+    idx: usize,
+    args: &Args,
+    model: &Model,
+    net: Option<&Net>,
+    carry: &mut fool_alphadefect_adapter::obs::ObsState,
+) -> Value {
     let t0 = Instant::now();
     let calls0 = model.calls();
     let trips0 = model.trips();
     let hits0 = model.cache_hits();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let mut fights: Vec<Fight> = Vec::new();
-    let (mut host, mut rm) = match Host::new_run(&RunConfig {
+    let (mut host, mut rm) = match Host::new_run_after(carry.clone(), &RunConfig {
         seed: seed.to_string(),
         ascension: 10,
         stall_turns: 20,
@@ -966,10 +973,8 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
                             cfg.boundary = None;
                         }
                         let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
-                        let globals = fool_alphadefect_adapter::obs::Globals::save();
                         let ts = Instant::now();
                         let result = segment::search_net(&host, &rm, &probs, model, net, dec, &cfg);
-                        globals.restore();
                         let ms = ts.elapsed().as_secs_f64() * 1000.0;
                         search_ms += ms;
                         searched.push(ms);
@@ -1222,6 +1227,9 @@ fn play_run(seed: &str, idx: usize, args: &Args, model: &Model, net: Option<&Net
             json!((searched[i] * 10.0).round() / 10.0)
         }
     };
+    // The next run of this process continues from this one's encoder latches
+    // (the won-combat count of header 12 is process-wide, as in the reference host).
+    *carry = host.obs_state().clone();
     json!({
         "seed": seed,
         "idx": idx,
@@ -1549,6 +1557,7 @@ fn main() {
         }
     }
     let end = (args.start + args.count).min(seeds.len());
+    let mut carry = fool_alphadefect_adapter::obs::ObsState::default();
     for (idx, seed) in seeds.iter().enumerate().take(end).skip(args.start) {
         if idx % args.shard.1 != args.shard.0 {
             continue;
@@ -1557,7 +1566,7 @@ fn main() {
             continue;
         }
         let mut rec = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            play_run(seed, idx, &args, &model, net.as_ref())
+            play_run(seed, idx, &args, &model, net.as_ref(), &mut carry)
         }))
         .unwrap_or_else(|p| {
             let why = p

@@ -39,7 +39,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{decision_seed, first_index, frame_keys, hdr, Cfg as AdCfg, FightCtx};
@@ -266,7 +265,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                     let key = (idx as u64) << 24 ^ steps as u64;
                     if (splitmix64(key ^ 0x5A) >> 11) as f64 / (1u64 << 53) as f64 <= args.p_dec {
                         let dec = decision_seed(seed, steps);
-                        let g = Globals::save();
                         // The searches.
                         let mut segs = Vec::new();
                         // The final fight: the act-3 boss after the first act-3 boss.
@@ -285,7 +283,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                                 ..args.cfg.clone()
                             };
                             let sr = segment::search_net(&host, &rm, &probs, model, net, dec, &cfg);
-                            g.restore();
                             match sr {
                                 Ok((so, ns)) => segs.push((pc, so, ns, ts.elapsed().as_secs_f64() * 1e3)),
                                 Err(_) => n_err += 1,
@@ -309,7 +306,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                                 let mut ws = EngineWorlds::new(&rm, &host);
                                 sts2_alphadefect::ad_search::search(&mut ws, model, &f.frame, &probs, dec, ctx, &AdCfg::default())
                             };
-                            g.restore();
                             r.ok().map(|o| o.best)
                         } else {
                             None
@@ -345,7 +341,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                         for pl in &plays {
                             let mut o = Vec::with_capacity(args.worlds);
                             for w in 0..args.worlds {
-                                g.restore();
                                 let mut h = host.clone();
                                 let mut r = rm.clone();
                                 reseed(&mut r, wseed.wrapping_add(w as u32));
@@ -371,7 +366,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                             }
                             outs.push(o);
                         }
-                        g.restore();
                         let cs = rm.combat.as_ref().expect("fight");
                         let rec = json!({
                             "ad_top_k": args.cfg.ad_top_k, "margin": args.cfg.margin, "lcb_beta": args.cfg.lcb_beta, "hp_weight": args.cfg.hp_weight,

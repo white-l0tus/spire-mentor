@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use fool_alphadefect_adapter::obs::{base64, Globals};
+use fool_alphadefect_adapter::obs::base64;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{decision_seed, first_index, frame_keys, hdr};
@@ -134,7 +134,6 @@ fn collect(
         return Ok(None);
     }
 
-    let root = Globals::save();
     let sample_seed = splitmix64(u64::from(dec)) as u32;
     let prior = |l: &Leaf| segment::host_index(host, &l.line[0].action).map(|i| probs[i]);
     let mut ev = net.map(|n| LeafEval::new(host, rm, n));
@@ -143,7 +142,6 @@ fn collect(
         let Some(p) = prior(leaf) else { continue };
         let mut score = 0.0;
         if let Some(ev) = ev.as_mut() {
-            root.restore();
             let Ok((_, _, f, pots)) = segment::replay_endpoint(host, rm, &leaf.line, sample_seed)
             else {
                 continue;
@@ -172,7 +170,6 @@ fn collect(
     let world0 = splitmix64(u64::from(dec) ^ 0xa0d17) as u32;
     let mut rows = Vec::new();
     for i in selected.into_iter().take(a.max_siblings) {
-        root.restore();
         let l = &leaves[i];
         let Ok((h, r, f, pots)) = segment::replay_endpoint(host, rm, &l.line, sample_seed) else {
             if i == 0 {
@@ -180,10 +177,8 @@ fn collect(
             }
             continue;
         };
-        let globals = Globals::save();
         let mut outcomes = Vec::with_capacity(a.worlds);
         for w in 0..a.worlds {
-            globals.restore();
             outcomes.push(rollout(model, &h, &r, world0.wrapping_add(w as u32), pots)?);
         }
         let kind = match l.kind {
@@ -234,9 +229,7 @@ fn play(
             if let Some(o) = &p.out {
                 let probs = o.probs();
                 if probs[p.greedy] < 0.9 && first_index(&frame_keys(&f.frame)).len() >= 2 {
-                    let g = Globals::save();
                     let result = collect(&h, &r, model, net, &probs, decision_seed(seed, step), a);
-                    g.restore();
                     if let Some((front, leaves)) = result? {
                         let row = json!({"idx":idx,"fight":fight,"boss":c.is_boss,"turn":c.turn_number(),"front":front,"pot_cost":a.pot_cost,"leaves":leaves});
                         writeln!(out, "{row}").map_err(|e| e.to_string())?;

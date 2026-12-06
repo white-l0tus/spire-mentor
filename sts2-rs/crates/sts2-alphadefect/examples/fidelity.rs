@@ -49,7 +49,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_advisor::display_names::Names;
@@ -1075,9 +1074,10 @@ fn main() {
     let cfg = sts2_advisor::search::RecommendConfig::default();
     let mut mirror = sts2_advisor::advisor_mirror::AdvisorMirror::new(true, false);
     let mut plan_tally = PlanTally::default();
+    let mut ref_carry = fool_alphadefect_adapter::obs::ObsState::default();
     for s in args.start..args.start + args.count {
         let seed = format!("{}{s:05}", args.prefix);
-        let (mut host, mut rm) = Host::new_run(&RunConfig {
+        let (mut host, mut rm) = Host::new_run_after(std::mem::take(&mut ref_carry), &RunConfig {
             seed: seed.clone(),
             ascension: 10,
             stall_turns: 20,
@@ -1087,8 +1087,6 @@ fn main() {
         .expect("new run");
         brain.reset("new seed");
         EVENT_FIGHT_FLOOR.store(-99, std::sync::atomic::Ordering::Relaxed);
-        let mut g_ref = Globals::save();
-        let mut g_bk = Globals::save();
         let mut stepped = false;
         let mut steps = 0;
         // The last fight read's plan trace, with the reference's move there.
@@ -1096,12 +1094,10 @@ fn main() {
         // The plan's picks on the choice the reference is in, and its own.
         let mut plan_choice: Option<(Vec<Value>, Vec<Value>)> = None;
         let outcome = loop {
-            g_ref.restore();
             let f = match host.observe(&mut rm, stepped) {
                 Ok(f) => f,
                 Err(e) => break format!("observe failed: {e}"),
             };
-            g_ref = Globals::save();
             if f.choices.is_empty()
                 || rm.phase() == Phase::RunOver
                 || host.ending() != Default::default()
@@ -1315,6 +1311,7 @@ fn main() {
                     msg["alphadefect"] = sts2_alphadefect::overrides::from_reference(
                         &f.frame,
                         &rm,
+                        host.obs_state(),
                         combat || in_fight_select,
                     );
                 }
@@ -1375,7 +1372,6 @@ fn main() {
                         writeln!(file, "{m}").expect("dump");
                     }
                 }
-                g_bk.restore();
                 brain.clear_last();
                 let t0 = std::time::Instant::now();
                 let mut log = Vec::new();
@@ -1460,7 +1456,6 @@ fn main() {
                             .map_err(|e| e.to_string())
                     };
                 ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                g_bk = Globals::save();
                 let t = tallies.entry(bucket.to_string()).or_default();
                 match got {
                     Ok(Some((pick, read))) => {
@@ -1554,7 +1549,6 @@ fn main() {
                     }
                 }
             }
-            g_ref.restore();
             let a = out.argmax();
             if let (Some((_, got)), true) = (plan_choice.as_mut(), in_fight_select) {
                 if let Some(k) = host
@@ -1579,13 +1573,15 @@ fn main() {
                 // The player's pick on the event page (the brain's trail).
                 brain.on_human_action(&json!({"decision_type": "event", "choice": {"index": i}}));
             }
-            g_ref = Globals::save();
             stepped = true;
             steps += 1;
             if steps >= args.max_steps {
                 break "step cap".into();
             }
         };
+        // The next seed's reference host continues from this one's encoder
+        // latches (the won-combat count is process-wide, as in the reference host).
+        ref_carry = host.obs_state().clone();
         println!("{seed}: {steps} steps, {outcome}");
     }
     println!(

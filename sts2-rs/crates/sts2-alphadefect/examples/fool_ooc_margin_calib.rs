@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::run::RunChoice;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
@@ -439,10 +438,9 @@ fn panic_msg(p: &(dyn std::any::Any + Send)) -> String {
     format!("panic: {}", why.chars().take(200).collect::<String>())
 }
 
-/// One branch of one rollout: from the fork `base` (globals `g`), reseed with
+/// One branch of one rollout: from the fork `base` (its host carries the encoder latches), reseed with
 /// `rs`, take `idx`, play to the end greedily.
-fn branch(model: &Model, base: &Sim, g: &Globals, rs: u64, idx: usize) -> (Outcome, Option<String>) {
-    g.restore();
+fn branch(model: &Model, base: &Sim, rs: u64, idx: usize) -> (Outcome, Option<String>) {
     let mut b = base.clone();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reseed(&mut b.rm, rs);
@@ -492,7 +490,6 @@ impl State<'_> {
     fn sample(
         &self,
         sim: &Sim,
-        g: &Globals,
         base_hash: u64,
         (i1, p1): (usize, f64),
         (i2, p2): (usize, f64),
@@ -508,8 +505,8 @@ impl State<'_> {
                 return None;
             }
             let rs = rollout_seed(base_hash, sim.steps, k);
-            let (a, ea) = branch(self.model, sim, g, rs, i1);
-            let (b, eb) = branch(self.model, sim, g, rs, i2);
+            let (a, ea) = branch(self.model, sim, rs, i1);
+            let (b, eb) = branch(self.model, sim, rs, i2);
             for e in [ea, eb].into_iter().flatten() {
                 *errs.entry(e.chars().take(80).collect()).or_default() += 1;
             }
@@ -605,9 +602,7 @@ impl State<'_> {
                             "fool_ooc_margin_calib: {seed} step {} {} ({nc} cands, {ng} groups) bin {bin} margin {margin:.3} x{}",
                             sim.steps, s.f.kind, self.args.rollouts
                         );
-                        let g = Globals::save();
-                        let got = self.sample(&sim, &g, base_hash, (t1, p1), (t2, p2));
-                        g.restore();
+                        let got = self.sample(&sim, base_hash, (t1, p1), (t2, p2));
                         let Some(mut rec) = got else {
                             return Ok(Err(Stop::Time));
                         };

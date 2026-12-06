@@ -26,7 +26,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::{Frame, Globals};
+use fool_alphadefect_adapter::obs::Frame;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{first_index, frame_keys, hdr};
@@ -188,7 +188,6 @@ fn walk(c0: &CombatState, host: &Host, rm: &RunManager, net: &Net, seed: u64, le
                 return;
             }
             advance(&mut s2);
-            let g = Globals::save();
             let (mut h2, mut r2) = (h.clone(), r.clone());
             let ok = (|| -> Result<Option<Frame>, String> {
                 h2.step(&mut r2, ie)?;
@@ -204,7 +203,6 @@ fn walk(c0: &CombatState, host: &Host, rm: &RunManager, net: &Net, seed: u64, le
                 let live = r2.phase() == RunPhase::Combat && r2.combat.as_ref().is_some_and(|c| !c.is_over);
                 Ok(live.then_some(f.frame))
             })();
-            g.restore();
             match ok {
                 Ok(Some(hf)) if !s2.is_over => compare(&mut ev, &s2, &hf, t, true, ctx),
                 Ok(_) => {}
@@ -217,9 +215,7 @@ fn walk(c0: &CombatState, host: &Host, rm: &RunManager, net: &Net, seed: u64, le
             t.errors += 1;
             return;
         }
-        let g = Globals::save();
         let hf = h.step(&mut r, i).and_then(|()| h.observe(&mut r, true));
-        g.restore();
         let Ok(hf) = hf else {
             t.errors += 1;
             return;
@@ -258,10 +254,8 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
             let c0 = rm.combat.clone().expect("fight");
             let ctx = json!({"seed": seed, "steps": steps, "floor": f.frame.header[hdr::FLOOR]});
             if n.is_multiple_of(args.stride.max(1)) {
-                let g = Globals::save();
                 for w in 0..args.walks {
                     walk(&c0, &host, &rm, net, splitmix64((idx as u64) << 32 ^ (steps as u64) << 8 ^ w as u64), args.len, &mut t, &ctx);
-                    g.restore();
                 }
             }
             let be = c0.is_boss || c0.is_elite;
@@ -271,11 +265,9 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                     if first_index(&keys).len() > 1 {
                         nb += 1;
                         if nb.is_multiple_of(args.search_stride.max(1)) {
-                            let g = Globals::save();
                             let cfg = NetCfg { screen: args.screen, ..NetCfg::default() };
                             let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
                             let got = segment::search_net(&host, &rm, &o.probs(), model, net, dec, &cfg);
-                            g.restore();
                             let rec = match got {
                                 Ok((so, ns)) => json!({"kind": "search", "seed": seed, "steps": steps,
                                     "floor": f.frame.header[hdr::FLOOR], "boss": c0.is_boss,

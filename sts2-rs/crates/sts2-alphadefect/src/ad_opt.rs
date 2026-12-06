@@ -374,7 +374,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod golden {
-    use fool_alphadefect_adapter::obs::{Frame, Globals};
+    use fool_alphadefect_adapter::obs::Frame;
     use fool_alphadefect_adapter::{Host, RunConfig};
     use sts2_core::run_manager::RunManager;
 
@@ -450,9 +450,7 @@ pub(crate) mod golden {
             let f = host.observe(&mut rm, stepped).expect("observe");
             let fighting = rm.combat.as_ref().is_some_and(|c| !c.is_over);
             let pick = if fighting && f.choices.len() > 1 {
-                let g = Globals::save();
                 out.push((host.clone(), rm.clone(), copy_frame(&f.frame)));
-                g.restore();
                 if out.len() >= n {
                     return out;
                 }
@@ -501,13 +499,11 @@ pub(crate) mod golden {
             for (k, (host, rm, frame)) in fight_decisions(seed, 4).into_iter().enumerate() {
                 let (p, _) = hash_policy(&frame);
                 let dec = ad_search::decision_seed(seed, k);
-                let g = Globals::save();
                 let o = {
                     let mut ws = crate::ad_world::EngineWorlds::new(&rm, &host);
                     ad_search::search(&mut ws, &HashEval, &frame, &p, dec, FightCtx::default(), cfg)
                         .expect("search")
                 };
-                g.restore();
                 out.push((format!("{seed}#{k}:{}", digest(&o)), o));
             }
         }
