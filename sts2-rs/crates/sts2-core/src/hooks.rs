@@ -7064,7 +7064,14 @@ pub fn after_turn_end_guard(kind: PowerKind, version: crate::GameVersion) -> Sid
         | PowerKind::Ritual
         | PowerKind::Regen
         | PowerKind::Shrink
-        | PowerKind::Panache => SideGuard::Participant,
+        | PowerKind::Panache
+        // v0.114.0 `AfterSideTurnEnd`: `participants.Contains(Owner)`. Both
+        // live only on enemies present before the enemy turn's end (a Tough
+        // Egg is laid during the Ovicopter's move, the TestSubject revives
+        // in place), so the registered test equals the arms' `side == Enemy`
+        // (Phase 2.4 audit).
+        | PowerKind::Hatch
+        | PowerKind::Nemesis => SideGuard::Participant,
         // v0.113.1 / v0.114.0 `AfterSideTurnEnd` added the participant guard
         // (Strangle 003224; audit C-1 No Draw, No Energy Gain); the older
         // `AfterTurnEnd` removed the power at the first turn end.
@@ -7076,6 +7083,66 @@ pub fn after_turn_end_guard(kind: PowerKind, version: crate::GameVersion) -> Sid
         _ => SideGuard::Always,
     }
 }
+
+/// The powers whose v0.114.0 `AfterSideTurnEnd` participant guard
+/// (`participants.Contains(Owner)`) is applied outside [`after_turn_end`]: a
+/// dispatcher lane or a post-walk block runs their turn end. Each row is
+/// `(kind, the guard C# applies, the Rust handler, the Rust test that stands
+/// for the guard)`. Phase 2.4 audit: on every host the game creates, the
+/// Rust test admits the same owners as C#'s participant list (the power sits
+/// only on the player, or on an enemy present from the combat start). The
+/// Tier-0 gate (`check_turn_end_guards.py`) reads this table alongside
+/// [`after_turn_end_guard`].
+pub const EXTERNAL_TURN_END_GUARDS: &[(PowerKind, SideGuard, &str, &str)] = &[
+    (
+        PowerKind::Asleep,
+        SideGuard::Participant,
+        "tick_asleep_and_maybe_wake",
+        "enemy side, owner alive (Lagavulin Matriarch, present from the start)",
+    ),
+    (
+        PowerKind::Slumber,
+        SideGuard::Participant,
+        "tick_slumber_and_maybe_wake",
+        "enemy side, owner alive (Slumbering Beetle, present from the start)",
+    ),
+    (
+        PowerKind::BattlewornDummyTimeLimit,
+        SideGuard::Participant,
+        "tick_battleworn_dummy_timer",
+        "enemy side, owner alive (the event dummy, present from the start)",
+    ),
+    (
+        PowerKind::ConsumingShadow,
+        SideGuard::Participant,
+        "consuming_shadow_evoke",
+        "player side, the player's power",
+    ),
+    (
+        PowerKind::DarkEmbrace,
+        SideGuard::Participant,
+        "take_dark_embrace_turn_end_draw",
+        "player side, the player's power",
+    ),
+    (
+        PowerKind::PaleBlueDot,
+        SideGuard::Participant,
+        "dispatch_after_turn_end_body",
+        "player side, the player's powers (v0.111.0+)",
+    ),
+    (
+        PowerKind::Hellraiser,
+        SideGuard::Participant,
+        "dispatch_after_turn_end_body",
+        "player side (a player-only power)",
+    ),
+    (
+        PowerKind::Smoggy,
+        SideGuard::Participant,
+        "smoggy_after_side_turn_end",
+        "the player's turn end only (applied to the player alone)",
+    ),
+];
 
 /// Whether `guard` admits `owner` at the turn end `ctx`.
 #[inline]
@@ -7602,11 +7669,12 @@ pub fn after_turn_end(
             Some(effects)
         }
         PowerKind::Hatch => {
-            // C# `HatchPower.AfterTurnEnd` (HatchPower.cs:15-21): tick the
-            // hatch countdown ONCE per ENEMY turn end (`if side ==
-            // CombatSide.Enemy { TickDownDuration }`) — NOT owner-side
-            // gated (Hatch only ever lives on enemy ToughEggs, so the two
-            // gates coincide; mirroring the C# side check keeps it exact).
+            // C# `HatchPower.AfterTurnEnd` (v0.103 HatchPower.cs:15-21; v0.114.0
+            // `AfterSideTurnEnd` with `participants.Contains(Owner)`, registered
+            // in `after_turn_end_guard`): tick the hatch countdown ONCE per
+            // ENEMY turn end. Hatch only ever lives on enemy ToughEggs laid
+            // before the turn's end, so the side check and the participant
+            // guard coincide.
             // `TickDownDuration` → `Decrement` → `ShouldRemoveDueToAmount`
             // removes the power at 0, so the 1→0 tick is a removal. An egg
             // spawned mid-enemy-turn (Ovicopter LAY_EGGS applies Hatch(2))
@@ -34870,6 +34938,30 @@ mod power_kind_mask_drift {
             super::BEFORE_HAND_DRAW_ARM_KINDS,
             "BEFORE_HAND_DRAW_ARM_KINDS drifted from dispatch_before_hand_draw_arms' arms"
         );
+    }
+
+    /// Every handler `EXTERNAL_TURN_END_GUARDS` names is a function of the
+    /// crate, and no kind is in both tables.
+    #[test]
+    fn external_turn_end_guards_name_real_handlers() {
+        let srcs = [
+            include_str!("hooks.rs"),
+            include_str!("combat_loop.rs"),
+            include_str!("monster_power_effects.rs"),
+        ];
+        for &(kind, guard, handler, _) in super::EXTERNAL_TURN_END_GUARDS {
+            assert_eq!(guard, crate::turn_clock::SideGuard::Participant, "{kind:?}");
+            let needle = format!("fn {handler}(");
+            assert!(
+                srcs.iter().any(|s| s.contains(&needle)),
+                "{kind:?}: no `{needle}` in the crate"
+            );
+            assert_eq!(
+                super::after_turn_end_guard(kind, crate::GameVersion::V0_114_0),
+                crate::turn_clock::SideGuard::Always,
+                "{kind:?} is registered in both tables"
+            );
+        }
     }
 
     /// The kinds `after_turn_end_guard` registers are arm heads of
