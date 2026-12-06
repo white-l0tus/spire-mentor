@@ -194,6 +194,15 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+# Fast inner-loop profile for refactoring iteration, unit tests, and Fast Gate
+# (~15-20s incremental rebuild vs ~190s for Fat LTO release).
+[profile.dev-opt]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 64
+debug = 0
+
 # Optimized-but-checked profile for fuzz / corpus-gen / parity sweeps.
 #
 # The default `release` profile keeps `overflow-checks` OFF for the perf
