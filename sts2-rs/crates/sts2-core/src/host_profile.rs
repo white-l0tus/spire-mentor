@@ -63,6 +63,28 @@ pub enum SelectionOrder {
 ///
 /// Five one-byte fields (alignment 1): it replaces three loose `bool`s on
 /// [`crate::CombatState`] without growing it.
+/// How the engine drives the commands that have a frame form (plan §3.1.3,
+/// §6.1 rule 4). Not a host semantic: both drives must produce the same
+/// state (I-X1, the Z-6 fuzzer), so it is a migration switch carried next
+/// to the profile until Phase 3 makes the frame drive the only one for
+/// suspendable states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecDrive {
+    /// The native call stack (the pre-Phase-2 code).
+    #[default]
+    Inline,
+    /// [`crate::exec`] frames, one step per frame boundary.
+    Frames,
+}
+
+impl ExecDrive {
+    #[inline]
+    #[must_use]
+    pub const fn frames(self) -> bool {
+        matches!(self, Self::Frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HostProfile {
     /// How a select opened inside a hook listener is shown. Read by
@@ -99,6 +121,8 @@ pub struct HostProfile {
     /// `RunState::host` is ignored. Combat-only states built outside a run
     /// set it directly.
     pub interactive_turn_start_picks: bool,
+    /// Frame or inline drive ([`ExecDrive`]); `Inline` in both profiles.
+    pub drive: ExecDrive,
 }
 
 impl HostProfile {
@@ -110,6 +134,7 @@ impl HostProfile {
         selection_order: SelectionOrder::Offer,
         test_mode: false,
         interactive_turn_start_picks: false,
+        drive: ExecDrive::Inline,
     };
 
     /// The AlphaDefect headless C# host (the `rust-adapter`'s reference
@@ -123,6 +148,7 @@ impl HostProfile {
         selection_order: SelectionOrder::Pick,
         test_mode: true,
         interactive_turn_start_picks: true,
+        drive: ExecDrive::Inline,
     };
 
     /// The side turn start waits for a turn-start setup pick
@@ -142,6 +168,12 @@ impl HostProfile {
     }
 
     /// This profile with `interactive_turn_start_picks` replaced.
+    #[inline]
+    #[must_use]
+    pub const fn with_drive(self, drive: ExecDrive) -> Self {
+        Self { drive, ..self }
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_interactive_turn_start_picks(self, on: bool) -> Self {

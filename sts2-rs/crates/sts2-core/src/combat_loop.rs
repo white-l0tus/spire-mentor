@@ -8871,7 +8871,14 @@ fn enemy_side_answer(state: &mut CombatState) -> Option<smallvec::SmallVec<[u8; 
     if capture.captured.is_none() {
         crate::parity_counters::bump(crate::parity_counters::Counter::CaptureSelect);
         let mut capture = state.enemy_side_capture.take().expect("checked above");
-        capture.captured = Some(Box::new(state.clone()));
+        let mut shown = Box::new(state.clone());
+        // The captured state is what the player sees; its continuation is the
+        // replay from `snapshot`, not the frames the capture point sits in
+        // (a `Frame::Draw` whose reshuffle opened this select). Under the
+        // inline drive that continuation is the discarded native stack, so the
+        // stack is empty here as it is at any rest (I-X1, Z-1 shadow).
+        shown.exec = crate::exec::ExecStack::new();
+        capture.captured = Some(shown);
         state.enemy_side_capture = Some(capture);
     }
     None

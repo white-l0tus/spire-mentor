@@ -70,7 +70,10 @@ pub mod hooks;
 /// Read-only damage / block / HP-loss calculation kernel (plan §3.5.2).
 pub mod calc;
 pub mod host_profile;
-pub use host_profile::{HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
+/// Phase 2 execution kernel: frame stack and driver (plan §3.1).
+pub mod exec;
+pub(crate) use exec::DrawStep;
+pub use host_profile::{ExecDrive, HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
 
 // Phase 0 (bead sts2-rs-ose): parity-trace serialization. Output shape
 // mirrors `sts2_env.parity.bridge_replay.combat_state_to_bridge_state` from
@@ -5629,6 +5632,11 @@ pub struct CombatState {
     /// Replaces the former `interactive_turn_start_picks`,
     /// `defer_side_turn_start_on_pick` and `host_test_mode` bools.
     pub host: HostProfile,
+    /// Phase 2 execution frame stack (plan §3.1.2). Empty at rest, and empty
+    /// whenever control returns to the caller: until Phase 3 deletes the
+    /// resume slots, a frame that suspends unwinds its remainder into the
+    /// legacy slot. See [`crate::exec`].
+    pub exec: crate::exec::ExecStack,
     pub combat_log: TurnEvents,
 
     /// Cards stolen from the run deck this combat by `SwipePower` thieves
@@ -5928,6 +5936,7 @@ impl Clone for CombatState {
             autoplay_inline_resolve,
             vakuu_selector,
             host,
+            exec,
             combat_log,
             swipe_stolen,
             deck_link,
@@ -5992,6 +6001,7 @@ impl Clone for CombatState {
             autoplay_inline_resolve: *autoplay_inline_resolve,
             vakuu_selector: *vakuu_selector,
             host: *host,
+            exec: exec.clone(),
             combat_log: combat_log.clone(),
             swipe_stolen: clone_vec_or_empty(swipe_stolen),
             deck_link: *deck_link,
@@ -6077,6 +6087,7 @@ impl Default for CombatState {
             autoplay_inline_resolve: false,
             vakuu_selector: false,
             host: HostProfile::GAME,
+            exec: crate::exec::ExecStack::new(),
             combat_log: TurnEvents::default(),
             swipe_stolen: Vec::new(),
             deck_link: None,
@@ -9556,164 +9567,189 @@ impl CombatState {
                 }
             }
         }
+        // An inline drive of the per-card loop; the frame drive
+        // (`HostProfile::drive`, plan §3.1.3) runs the same step,
+        // [`Self::draw_loop_step`], one `Frame::Draw` boundary at a time.
+        if own.is_none() && self.host.drive.frames() && remaining > 0 {
+            return crate::exec::draw_framed(self, remaining, from_hand_draw);
+        }
         while remaining > 0 {
-            if crate::cards::is_hand_full(&self.player) {
-                break;
-            }
-            // C# `CardPileCmd.Draw` re-checks `IsOverOrEnding` every iteration
-            // (CardPileCmd.cs:852 v0.107.1, :1042 v0.111.0): an on-draw
-            // auto-play (Hellraiser) that downs the last enemy stops the draw.
-            if crate::combat_loop::combat_is_ending(self) {
-                break;
-            }
-            // C# `CardPileCmd.Shuffle` (`CardPileCmd.cs:806`) early-returns on
-            // `IsOverOrEnding`: when an on-draw auto-play (Hellraiser) downs the
-            // last enemy MID-DRAW, C# does NOT reshuffle the discard pile for
-            // the remaining requested cards. Rust defers the `is_over` flip to
-            // the turn-start tail (`finish_player_turn_setup` Step 10), so
-            // `is_over` is still false here even though the enemy just died —
-            // mirror C# with the pure `combat_is_ending` read so we skip the
-            // phantom reshuffle. Without it the over-read desyncs the run-level
-            // `shuffle` stream into every later combat (PARITY86 Ironclad: +12
-            // RNG in combat 1 round 5 → combat 2 opening-hand divergence). The
-            // empty draw pile then `break`s the loop below (matching C#, whose
-            // post-no-shuffle `drawPile.FirstOrDefault()` is null). Bead
-            // `sts2-rs-draw-end-reshuffle`.
-            if self.player.draw.is_empty() && !crate::combat_loop::combat_is_ending(self) {
-                let perfect_fit_order = self.perfect_fit_listener_order();
-                let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
-                    &mut self.player,
-                    &self.cards,
-                    &mut self.run_rng.shuffle,
-                    self.game_version,
-                );
-                if shuffled {
-                    // C# `CardPileCmd.Shuffle` order: StableShuffle →
-                    // `Hook.ModifyShuffleOrder` → cards land in pile →
-                    // `Hook.AfterShuffle` (relics + powers).
-                    let cards_snapshot: Vec<crate::cards::Card> = self.cards.to_vec();
-                    let mut draw_buf: smallvec::SmallVec<[crate::CardUid; 32]> =
-                        self.player.draw.clone();
-                    crate::enchantment_hooks::dispatch_modify_shuffle_order(
-                        &mut self.player,
-                        &mut draw_buf,
-                        false,
-                        &cards_snapshot,
-                        &perfect_fit_order,
-                    );
-                    self.player.draw = draw_buf;
-                    self.fire_after_shuffle(true);
-                    // In the enemy side's capture mode the grid resolves here,
-                    // where C# awaits it (GH #1129).
-                    // Not inside a kill's `AfterDeath` walk, though: that
-                    // select does not block (see [`ParkedHookChoice`]).
-                    if self.pending_choice.is_some()
-                        && self.enemy_side_capture.is_some()
-                        && !(self.combat_log.nonblocking_hook_depth > 0
-                            && parkable_hook_choice(self))
-                    {
-                        crate::combat_loop::resolve_inline_auto_play_choices(self);
-                    }
-                    if self.pending_choice.is_some() {
-                        // Suspend: the current card has NOT been drawn.
-                        if let Some(own) = own.as_deref_mut() {
-                            own.rest = remaining;
-                        }
-                        self.pending_draw_resume = Some(PendingDrawResume {
-                            remaining,
-                            from_hand_draw,
-                            last_drawn: self.last_drawn_card,
-                            post_shuffle_take: true,
-                            ..PendingDrawResume::default()
-                        });
-                        return moved;
-                    }
-                }
-            }
-            if self.player.draw.is_empty() {
-                break;
-            }
-            // Bead `sts2-rs-09x5n` (F2): defers the random choice to here
-            // under `deferred_draw_order` (byte-identical `draw.remove(0)`
-            // otherwise) — keeps the Stratagem-suspend draw loop consistent
-            // with `cards::draw`/`cards::draw_signaling`.
-            let uid = crate::cards::pop_next_card(&mut self.player, &mut self.run_rng.shuffle);
-            crate::cards::unpin(&mut self.player, uid);
-            let hand_len_before = self.player.hand.len();
-            self.player.hand.push(uid);
-            // Record the drawn card BEFORE `invoke_card_drawn_for_newly_drawn`
-            // runs — a Hellraiser auto-play rider can immediately remove it
-            // from the hand, but C#'s `CardPileCmd.Draw` still reports it to
-            // the caller (Pillage's attack-draw loop). Bead
-            // `sts2-rs-pillage-hellraiser`.
-            self.last_drawn_card = Some(uid);
-            if let Some(own) = own.as_deref_mut() {
-                own.cards.push(uid);
-            }
-            moved += 1;
-            remaining -= 1;
-            self.cards_drawn = self.cards_drawn.saturating_add(1);
-            if !from_hand_draw {
-                // C# `CardDrawnEntry` with `!FromHandDraw`: a card-effect draw.
-                // Counted here per-card so the suspend/resume loop (Stratagem /
-                // Hellraiser) tallies resumed cards too. Feeds Necrobinder
-                // DeathMarch's `CalculatedDamageVar` multiplier.
-                self.combat_log.cards_drawn_by_effect_this_turn = self
-                    .combat_log
-                    .cards_drawn_by_effect_this_turn
-                    .saturating_add(1);
-            }
-            // C# `Slither.AfterCardDrawn` fires on every draw-pile draw
-            // regardless of `fromHandDraw` (census v8 seeds
-            // 1003/1006/1042/1049); the rider walk below dispatches it.
-            self.invoke_card_drawn_for_newly_drawn(hand_len_before, from_hand_draw);
-            // `CardPileCmd.Draw` returns the card IT drew: a rider's nested
-            // draw (Hellraiser auto-playing Pommel Strike, which draws) must
-            // not change what this draw reports to Pillage / Escape Plan.
-            self.last_drawn_card = Some(uid);
-            // Bead `sts2-rs-hellraiser-draw-suspend` (DRAW_ORDER|end_turn seeds
-            // 1586/3453/4081 + PILE_COUNT seed 5754): an on-draw auto-play
-            // (HellraiserPower auto-playing a drawn Strike) whose OnPlay opens a
-            // SURFACING card-select (SeekerStrike's draw-pile pick) parks its
-            // post-dispatch tail on `pending_autoplay_resume` — the auto-played
-            // card is still on the Play pile and has NOT reached discard. C#'s
-            // `CardPileCmd.Draw` per-card loop `await`s the full
-            // `Hook.AfterCardDrawnEarly` → `CardCmd.AutoPlay` (including the
-            // OnPlay selector AND the card's move to its result pile) BEFORE
-            // drawing the next card. We must mirror that: suspend the draw HERE
-            // so the next draw/reshuffle does not run while the auto-played card
-            // is stranded on Play — otherwise a mid-draw reshuffle sees the
-            // discard pile one card short (cs reshuffles N, rs reshuffles N-1),
-            // cascading the whole turn's draw order + hand size. The resume in
-            // `apply(Action::ResolveChoice)` finishes the parked auto-play (card
-            // → discard) BEFORE continuing this draw via `pending_draw_resume`.
-            if self.pending_choice.is_some() {
-                if let Some(own) = own.as_deref_mut() {
-                    own.rest = remaining;
-                }
-                match self.pending_draw_resume.as_mut() {
-                    None => {
-                        self.pending_draw_resume = Some(PendingDrawResume {
-                            remaining,
-                            from_hand_draw,
-                            last_drawn: self.last_drawn_card,
-                            ..PendingDrawResume::default()
-                        });
-                    }
-                    // A rider's own draw (Pagestorm drawing on an Ethereal
-                    // card) suspended on a reshuffle's select and stored its
-                    // resume: this draw's remaining cards wait behind it, as
-                    // C#'s loop awaits the rider before its next card. Drawing
-                    // on here took them over the open select (loadout
-                    // Necrobinder v0.111.0 2028).
-                    Some(nested) => {
-                        nested.outer_draw = nested.outer_draw.plus(remaining, from_hand_draw);
-                    }
-                }
-                return moved;
+            match self.draw_loop_step(&mut remaining, &mut moved, from_hand_draw, own.as_deref_mut()) {
+                DrawStep::Next => {}
+                DrawStep::Stop => break,
+                DrawStep::Suspended => return moved,
             }
         }
         moved
+    }
+
+    /// One iteration of C# `CardPileCmd.Draw`'s per-card loop (plan §3.1.3:
+    /// one step function, two drivers). `remaining` counts this card; on
+    /// [`DrawStep::Suspended`] the owed remainder is already parked on
+    /// [`Self::pending_draw_resume`].
+    pub(crate) fn draw_loop_step(
+        &mut self,
+        remaining: &mut i32,
+        moved: &mut usize,
+        from_hand_draw: bool,
+        mut own: Option<&mut crate::cards::OwnDraw>,
+    ) -> DrawStep {
+        if crate::cards::is_hand_full(&self.player) {
+            return DrawStep::Stop;
+        }
+        // C# `CardPileCmd.Draw` re-checks `IsOverOrEnding` every iteration
+        // (CardPileCmd.cs:852 v0.107.1, :1042 v0.111.0): an on-draw
+        // auto-play (Hellraiser) that downs the last enemy stops the draw.
+        if crate::combat_loop::combat_is_ending(self) {
+            return DrawStep::Stop;
+        }
+        // C# `CardPileCmd.Shuffle` (`CardPileCmd.cs:806`) early-returns on
+        // `IsOverOrEnding`: when an on-draw auto-play (Hellraiser) downs the
+        // last enemy MID-DRAW, C# does NOT reshuffle the discard pile for
+        // the remaining requested cards. Rust defers the `is_over` flip to
+        // the turn-start tail (`finish_player_turn_setup` Step 10), so
+        // `is_over` is still false here even though the enemy just died —
+        // mirror C# with the pure `combat_is_ending` read so we skip the
+        // phantom reshuffle. Without it the over-read desyncs the run-level
+        // `shuffle` stream into every later combat (PARITY86 Ironclad: +12
+        // RNG in combat 1 round 5 → combat 2 opening-hand divergence). The
+        // empty draw pile then `break`s the loop below (matching C#, whose
+        // post-no-shuffle `drawPile.FirstOrDefault()` is null). Bead
+        // `sts2-rs-draw-end-reshuffle`.
+        if self.player.draw.is_empty() && !crate::combat_loop::combat_is_ending(self) {
+            let perfect_fit_order = self.perfect_fit_listener_order();
+            let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
+                &mut self.player,
+                &self.cards,
+                &mut self.run_rng.shuffle,
+                self.game_version,
+            );
+            if shuffled {
+                // C# `CardPileCmd.Shuffle` order: StableShuffle →
+                // `Hook.ModifyShuffleOrder` → cards land in pile →
+                // `Hook.AfterShuffle` (relics + powers).
+                let cards_snapshot: Vec<crate::cards::Card> = self.cards.to_vec();
+                let mut draw_buf: smallvec::SmallVec<[crate::CardUid; 32]> =
+                    self.player.draw.clone();
+                crate::enchantment_hooks::dispatch_modify_shuffle_order(
+                    &mut self.player,
+                    &mut draw_buf,
+                    false,
+                    &cards_snapshot,
+                    &perfect_fit_order,
+                );
+                self.player.draw = draw_buf;
+                self.fire_after_shuffle(true);
+                // In the enemy side's capture mode the grid resolves here,
+                // where C# awaits it (GH #1129).
+                // Not inside a kill's `AfterDeath` walk, though: that
+                // select does not block (see [`ParkedHookChoice`]).
+                if self.pending_choice.is_some()
+                    && self.enemy_side_capture.is_some()
+                    && !(self.combat_log.nonblocking_hook_depth > 0
+                        && parkable_hook_choice(self))
+                {
+                    crate::combat_loop::resolve_inline_auto_play_choices(self);
+                }
+                if self.pending_choice.is_some() {
+                    // Suspend: the current card has NOT been drawn.
+                    if let Some(own) = own.as_deref_mut() {
+                        own.rest = *remaining;
+                    }
+                    self.pending_draw_resume = Some(PendingDrawResume {
+                        remaining: *remaining,
+                        from_hand_draw,
+                        last_drawn: self.last_drawn_card,
+                        post_shuffle_take: true,
+                        ..PendingDrawResume::default()
+                    });
+                    return DrawStep::Suspended;
+                }
+            }
+        }
+        if self.player.draw.is_empty() {
+            return DrawStep::Stop;
+        }
+        // Bead `sts2-rs-09x5n` (F2): defers the random choice to here
+        // under `deferred_draw_order` (byte-identical `draw.remove(0)`
+        // otherwise) — keeps the Stratagem-suspend draw loop consistent
+        // with `cards::draw`/`cards::draw_signaling`.
+        let uid = crate::cards::pop_next_card(&mut self.player, &mut self.run_rng.shuffle);
+        crate::cards::unpin(&mut self.player, uid);
+        let hand_len_before = self.player.hand.len();
+        self.player.hand.push(uid);
+        // Record the drawn card BEFORE `invoke_card_drawn_for_newly_drawn`
+        // runs — a Hellraiser auto-play rider can immediately remove it
+        // from the hand, but C#'s `CardPileCmd.Draw` still reports it to
+        // the caller (Pillage's attack-draw loop). Bead
+        // `sts2-rs-pillage-hellraiser`.
+        self.last_drawn_card = Some(uid);
+        if let Some(own) = own.as_deref_mut() {
+            own.cards.push(uid);
+        }
+        *moved += 1;
+        *remaining -= 1;
+        self.cards_drawn = self.cards_drawn.saturating_add(1);
+        if !from_hand_draw {
+            // C# `CardDrawnEntry` with `!FromHandDraw`: a card-effect draw.
+            // Counted here per-card so the suspend/resume loop (Stratagem /
+            // Hellraiser) tallies resumed cards too. Feeds Necrobinder
+            // DeathMarch's `CalculatedDamageVar` multiplier.
+            self.combat_log.cards_drawn_by_effect_this_turn = self
+                .combat_log
+                .cards_drawn_by_effect_this_turn
+                .saturating_add(1);
+        }
+        // C# `Slither.AfterCardDrawn` fires on every draw-pile draw
+        // regardless of `fromHandDraw` (census v8 seeds
+        // 1003/1006/1042/1049); the rider walk below dispatches it.
+        self.invoke_card_drawn_for_newly_drawn(hand_len_before, from_hand_draw);
+        // `CardPileCmd.Draw` returns the card IT drew: a rider's nested
+        // draw (Hellraiser auto-playing Pommel Strike, which draws) must
+        // not change what this draw reports to Pillage / Escape Plan.
+        self.last_drawn_card = Some(uid);
+        // Bead `sts2-rs-hellraiser-draw-suspend` (DRAW_ORDER|end_turn seeds
+        // 1586/3453/4081 + PILE_COUNT seed 5754): an on-draw auto-play
+        // (HellraiserPower auto-playing a drawn Strike) whose OnPlay opens a
+        // SURFACING card-select (SeekerStrike's draw-pile pick) parks its
+        // post-dispatch tail on `pending_autoplay_resume` — the auto-played
+        // card is still on the Play pile and has NOT reached discard. C#'s
+        // `CardPileCmd.Draw` per-card loop `await`s the full
+        // `Hook.AfterCardDrawnEarly` → `CardCmd.AutoPlay` (including the
+        // OnPlay selector AND the card's move to its result pile) BEFORE
+        // drawing the next card. We must mirror that: suspend the draw HERE
+        // so the next draw/reshuffle does not run while the auto-played card
+        // is stranded on Play — otherwise a mid-draw reshuffle sees the
+        // discard pile one card short (cs reshuffles N, rs reshuffles N-1),
+        // cascading the whole turn's draw order + hand size. The resume in
+        // `apply(Action::ResolveChoice)` finishes the parked auto-play (card
+        // → discard) BEFORE continuing this draw via `pending_draw_resume`.
+        if self.pending_choice.is_some() {
+            if let Some(own) = own.as_deref_mut() {
+                own.rest = *remaining;
+            }
+            match self.pending_draw_resume.as_mut() {
+                None => {
+                    self.pending_draw_resume = Some(PendingDrawResume {
+                        remaining: *remaining,
+                        from_hand_draw,
+                        last_drawn: self.last_drawn_card,
+                        ..PendingDrawResume::default()
+                    });
+                }
+                // A rider's own draw (Pagestorm drawing on an Ethereal
+                // card) suspended on a reshuffle's select and stored its
+                // resume: this draw's remaining cards wait behind it, as
+                // C#'s loop awaits the rider before its next card. Drawing
+                // on here took them over the open select (loadout
+                // Necrobinder v0.111.0 2028).
+                Some(nested) => {
+                    nested.outer_draw = nested.outer_draw.plus(*remaining, from_hand_draw);
+                }
+            }
+            return DrawStep::Suspended;
+        }
+        DrawStep::Next
     }
 
     /// `DecisionsDecisions.OnPlay`'s tail after its draw

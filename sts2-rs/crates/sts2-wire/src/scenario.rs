@@ -731,6 +731,7 @@ pub fn build_scenario_state_with_run_rng(
         autoplay_inline_resolve: false,
         vakuu_selector: false,
         host: sts2_core::HostProfile::GAME,
+        exec: sts2_core::exec::ExecStack::new(),
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,

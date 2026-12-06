@@ -208,6 +208,7 @@ fn cascade_logs_trigger_then_auto_plays_in_order() {
         autoplay_inline_resolve: false,
         vakuu_selector: false,
         host: sts2_core::HostProfile::GAME,
+        exec: sts2_core::exec::ExecStack::new(),
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,

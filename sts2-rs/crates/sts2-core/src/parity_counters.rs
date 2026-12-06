@@ -76,11 +76,17 @@ pub enum Counter {
     /// I-B1 meter: an attack record reached `Cleanup` (`AfterAttack`). Over a
     /// run that ends at rest it equals [`Self::AttackOpened`].
     AttackCleanedUp,
+    /// I-A4 (Phase 2.1, fuzzer Z-2): stopping the frame drive at a frame
+    /// boundary and resuming on a clone differed from not stopping.
+    ExecResumeMismatch,
+    /// I-X1 (Phase 2.1, fuzzer Z-6): the inline drive and the frame drive of
+    /// one command reached different states.
+    ExecPathMismatch,
 }
 
 impl Counter {
     /// Every counter, in index order.
-    pub const ALL: [Counter; 10] = [
+    pub const ALL: [Counter; 12] = [
         Counter::SrcFallbackPlayLast,
         Counter::UncapturedEnemySideSelect,
         Counter::UncapturedActionSelect,
@@ -91,6 +97,8 @@ impl Counter {
         Counter::AttackScopeUnfinished,
         Counter::AttackOpened,
         Counter::AttackCleanedUp,
+        Counter::ExecResumeMismatch,
+        Counter::ExecPathMismatch,
     ];
 
     /// An invariant counter (I-*: should stay at its baseline), as opposed
@@ -104,6 +112,8 @@ impl Counter {
                 | Counter::UncapturedActionSelect
                 | Counter::AttackCloseUnopened
                 | Counter::AttackScopeUnfinished
+                | Counter::ExecResumeMismatch
+                | Counter::ExecPathMismatch
         )
     }
 
@@ -121,6 +131,8 @@ impl Counter {
             Counter::AttackScopeUnfinished => "ib1_attack_scope_unfinished",
             Counter::AttackOpened => "ib1_attack_opened",
             Counter::AttackCleanedUp => "ib1_attack_cleaned_up",
+            Counter::ExecResumeMismatch => "ia4_exec_resume_mismatch",
+            Counter::ExecPathMismatch => "ix1_exec_path_mismatch",
         }
     }
 }
@@ -152,6 +164,18 @@ pub fn attack_meters_unbalanced() -> bool {
     COUNTS.with(|a| {
         a[Counter::AttackOpened as usize].get() != a[Counter::AttackCleanedUp as usize].get()
     })
+}
+
+/// This thread's raw counts, for [`restore`]: a fuzzer that drives cloned
+/// states saves them first so its probes do not count as the run's.
+#[must_use]
+pub fn save() -> [u64; N] {
+    COUNTS.with(|a| core::array::from_fn(|i| a[i].get()))
+}
+
+/// Put back counts taken by [`save`].
+pub fn restore(saved: [u64; N]) {
+    COUNTS.with(|a| a.iter().zip(saved).for_each(|(x, v)| x.set(v)));
 }
 
 /// Zero this thread's counts.
@@ -292,9 +316,12 @@ pub fn suspend_sources(state: &CombatState) -> SuspendSources {
 }
 
 /// Resume slots that must be empty at rest (I-A2), by name.
-fn rest_slots(state: &CombatState) -> [(&'static str, bool); 21] {
+fn rest_slots(state: &CombatState) -> [(&'static str, bool); 22] {
     let log = &state.combat_log;
     [
+        // Phase 2.1: the frame stack is empty whenever control is back with
+        // the caller ([`crate::exec`], transition rule).
+        ("exec_frames", !state.exec.is_empty()),
         ("pending_play", state.pending_play.is_some()),
         ("pending_turn_setup_resume", state.pending_turn_setup_resume),
         ("pending_curse_choice", state.pending_curse_choice.is_some()),
@@ -375,11 +402,11 @@ fn parked_at_choice(state: &CombatState) -> [(&'static str, bool); 3] {
 /// Awaited continuations an open select is carried by: the rest of the flow
 /// C# runs once the select is answered, held in a hand-made slot (plan
 /// §2.3). Not a violation; Phase 2's frame stack replaces each of them.
-fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 21] {
+fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 22] {
     let mut out = [(
         "after_shuffle_relics_deferred",
         state.combat_log.after_shuffle_relics_deferred.is_some(),
-    ); 21];
+    ); 22];
     // Every rest slot but `parked_hook_choices`, which I-A1 counts.
     for (o, slot) in out[1..].iter_mut().zip(
         rest_slots(state)
@@ -652,6 +679,8 @@ mod tests {
                 ("ib1_attack_scope_unfinished", 0),
                 ("ib1_attack_opened", 0),
                 ("ib1_attack_cleaned_up", 0),
+                ("ia4_exec_resume_mismatch", 0),
+                ("ix1_exec_path_mismatch", 0),
             ]
         );
         reset();
