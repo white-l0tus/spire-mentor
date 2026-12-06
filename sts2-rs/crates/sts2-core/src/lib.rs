@@ -111,8 +111,10 @@ pub mod suspend_potential;
 // potential). Behaviour-neutral; see the module docs.
 pub mod parity_counters;
 
-// Phase 1.7 (plan §3.2.2): attack commands as values and records.
+// Phase 1.7 (plan §3.2.1-3.2.2): attack commands as values and records, and
+// the card-play context card bodies take.
 pub mod attack;
+pub mod card_cx;
 
 // Opt-in hook execution trace (plan §5.2): compiled out unless the
 // `hook-trace` feature is on, and then a thread-local flag arms it.
