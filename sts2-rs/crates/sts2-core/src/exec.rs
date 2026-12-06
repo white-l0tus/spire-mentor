@@ -83,6 +83,15 @@
 //! caller filled before the call. A non-suspending segment always returns
 //! `false`.
 //!
+//! A segment that drives a draw of its own ([`BodySeg::PillageLoop`],
+//! [`BodySeg::ThunderclapVulnerable`] through Vicious) may instead leave that
+//! draw *suspended again* (a fresh `CombatState::pending_draw_resume`), and
+//! returns `true` for that too (Phase 3 slice 6). The draw's resume then
+//! hands what it still owes to the new suspension
+//! (`carry_into_resuspended_draw`) and stops. Each segment's `true` is
+//! exactly the stop condition the inline code it replaced tested (listed per
+//! segment), so a resume stops, carries and falls through where it did.
+//!
 //! `ReplayScope` (Phase 2.5, plan §3.1.4) is the fallback for a body not
 //! yet in segments: a player action run under its dormant capture
 //! (`lib::run_captured_action`), the action whole in a `Body` step and the
@@ -381,6 +390,33 @@ pub enum BodySeg {
     /// [`CardId`](crate::cards::CardId) as `i32`). Suspending: `true` when
     /// a choice is open afterwards.
     PutBackFromHand,
+    /// Decisions, Decisions after its awaited `Draw` (DecisionsDecisions.cs:
+    /// 29-44): pick a Skill in hand and auto-play it 3 times
+    /// ([`CombatState::open_auto_play_skill_from_hand`]; a lone Skill is
+    /// replayed without a prompt). No operands. Suspending: `true` when a
+    /// choice is open afterwards (the pick, or a repeat's own select).
+    AutoPlaySkillFromHand,
+    /// Prepared, Acrobatics and Dagger Throw after their awaited `Draw`
+    /// (Prepared.cs, Acrobatics.cs, DaggerThrow.cs `OnPlay`): the discard
+    /// select `CardSelectCmd.FromHandForDiscard` for `a` cards, card `b` (a
+    /// [`CardId`](crate::cards::CardId) operand) its source
+    /// ([`crate::card_effects::request_discard_from_hand`], which parks the
+    /// discard itself while a draw is suspended under an open select).
+    /// Suspending: `true` when a choice is open afterwards.
+    DiscardFromHand,
+    /// Thunderclap's Vulnerable after its damage (Thunderclap.cs; each
+    /// target's apply awaited, PowerCmd.cs:36-48) over the enemies in mask
+    /// `a` (a `u16` arena-id bit mask, [`CombatState::thunderclap_vulnerable`]).
+    /// Suspending: `true` when a draw is suspended afterwards (an apply's
+    /// Vicious draw stopped again; the remaining targets parked on it) or a
+    /// choice is open.
+    ThunderclapVulnerable,
+    /// Pillage's draw loop after its hit (Pillage.cs:28-33, both builds;
+    /// [`CombatState::pillage_draw_loop`]): `a != 0` re-enters a loop whose
+    /// draw suspended, at the `while` test. Suspending: `true` when a draw is
+    /// suspended afterwards (the loop parked on it). An open choice with no
+    /// suspended draw is not a stop, as before.
+    PillageLoop,
 }
 
 /// One registered segment body: `(state, a, b)`, returning whether it
@@ -389,11 +425,15 @@ type SegFn = fn(&mut CombatState, i32, i32) -> bool;
 
 impl BodySeg {
     /// Every segment, in registry order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 8] = [
         Self::EscapePlanBlock,
         Self::BrightestFlameMaxHp,
         Self::ToastyMittensStrength,
         Self::PutBackFromHand,
+        Self::AutoPlaySkillFromHand,
+        Self::DiscardFromHand,
+        Self::ThunderclapVulnerable,
+        Self::PillageLoop,
     ];
 
     /// [`Self::EscapePlanBlock`]'s `a` for "the resolving card's block, read
@@ -401,11 +441,15 @@ impl BodySeg {
     pub const LIVE_BLOCK: i32 = i32::MIN;
 
     /// The segment registry: entry `seg as usize` runs `seg`.
-    const REGISTRY: [SegFn; 4] = [
+    const REGISTRY: [SegFn; 8] = [
         seg_escape_plan_block,
         seg_brightest_flame_max_hp,
         seg_toasty_mittens_strength,
         seg_put_back_from_hand,
+        seg_auto_play_skill_from_hand,
+        seg_discard_from_hand,
+        seg_thunderclap_vulnerable,
+        seg_pillage_loop,
     ];
 
     /// Run this segment (both drives); `true` when it suspended.
@@ -483,10 +527,35 @@ fn seg_put_back_from_hand(st: &mut CombatState, a: i32, _b: i32) -> bool {
     st.pending_choice.is_some()
 }
 
+fn seg_auto_play_skill_from_hand(st: &mut CombatState, _a: i32, _b: i32) -> bool {
+    st.open_auto_play_skill_from_hand();
+    st.pending_choice.is_some()
+}
+
+fn seg_discard_from_hand(st: &mut CombatState, a: i32, b: i32) -> bool {
+    crate::card_effects::request_discard_from_hand(
+        st,
+        usize::try_from(a).unwrap_or(0),
+        BodySeg::operand_card(b),
+    );
+    st.pending_choice.is_some()
+}
+
+fn seg_thunderclap_vulnerable(st: &mut CombatState, a: i32, _b: i32) -> bool {
+    st.thunderclap_vulnerable(u16::try_from(a).unwrap_or(0));
+    st.pending_draw_resume.is_some() || st.pending_choice.is_some()
+}
+
+fn seg_pillage_loop(st: &mut CombatState, a: i32, _b: i32) -> bool {
+    st.pillage_draw_loop(a != 0);
+    st.pending_draw_resume.is_some()
+}
+
 /// Run card-body segment `seg` with operands `a`, `b`: under the frame drive
 /// as a `Frame::CardBody`, under the inline drive by a direct call. The
 /// frame pops in its one step. `true`: the segment suspended (a choice is
-/// open) and the caller runs nothing after it (module docs).
+/// open, or the draw it drove suspended again) and the caller runs nothing
+/// after it but the hand-over of its owed tails (module docs).
 pub fn card_body(st: &mut CombatState, seg: BodySeg, a: i32, b: i32) -> bool {
     if !st.host.drive.frames() {
         return seg.run(st, a, b);
@@ -572,7 +641,8 @@ pub enum Frame {
         resume: Option<crate::EndTurnResume>,
     },
     /// One segment of a card's `OnPlay` after an awaited command
-    /// ([`card_body`]): registry entry `seg` with its operands. Returns `0`.
+    /// ([`card_body`]): registry entry `seg` with its operands. Returns `1`
+    /// when the segment suspended, else `0`.
     CardBody { seg: BodySeg, a: i32, b: i32 },
     /// A player action under its dormant capture
     /// (`lib::run_captured_action`, plan §3.1.4 replay fallback): the action

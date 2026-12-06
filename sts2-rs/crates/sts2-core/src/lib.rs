@@ -10112,15 +10112,18 @@ impl CombatState {
                 1,
             );
         }
-        if pdr.then_pillage_loop {
-            self.pillage_draw_loop(true);
+        // Pillage's loop re-enters at its `while` test; it stops the resume
+        // only when its draw suspended again, exactly when the hand-over
+        // below finds a fresh suspension (Phase 3 slice 6).
+        if pdr.then_pillage_loop
+            && crate::exec::card_body(self, crate::exec::BodySeg::PillageLoop, 1, 0)
+        {
             let rest = PendingDrawResume {
                 then_pillage_loop: false,
                 ..pdr
             };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
+            let _ = self.carry_into_resuspended_draw(&rest);
+            return Some(StepResult::PendingChoice);
         }
         if pdr.then_draw > 0 {
             let _ = crate::cards::draw_via_state(self, pdr.then_draw);
@@ -10151,35 +10154,42 @@ impl CombatState {
                 return Some(StepResult::PendingChoice);
             }
         }
-        if pdr.then_auto_play_skill_from_hand {
-            self.open_auto_play_skill_from_hand();
-            if self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
+        if pdr.then_auto_play_skill_from_hand
+            && crate::exec::card_body(self, crate::exec::BodySeg::AutoPlaySkillFromHand, 0, 0)
+        {
+            return Some(StepResult::PendingChoice);
         }
         if let (1.., Some(card)) = (pdr.then_discard_from_hand, pdr.then_discard_card) {
-            crate::card_effects::request_discard_from_hand(
+            if crate::exec::card_body(
                 self,
-                usize::from(pdr.then_discard_from_hand),
-                card,
-            );
-            if self.pending_choice.is_some() {
+                crate::exec::BodySeg::DiscardFromHand,
+                i32::from(pdr.then_discard_from_hand),
+                crate::exec::BodySeg::card_operand(card),
+            ) {
                 return Some(StepResult::PendingChoice);
             }
         }
         // Thunderclap's later targets wait on the draw an earlier target's
         // Vulnerable started (Vicious), the select inside it included.
-        if pdr.then_thunderclap_vulnerable != 0 {
-            self.thunderclap_vulnerable(pdr.then_thunderclap_vulnerable);
+        // The segment stops the resume when a draw is suspended again or a
+        // choice is open; only then does the hand-over below have anything
+        // to find (Phase 3 slice 6).
+        if pdr.then_thunderclap_vulnerable != 0
+            && crate::exec::card_body(
+                self,
+                crate::exec::BodySeg::ThunderclapVulnerable,
+                i32::from(pdr.then_thunderclap_vulnerable),
+                0,
+            )
+        {
             // Everything above has run; only the turn setup is still owed.
             let rest = PendingDrawResume {
                 resume_turn_setup: pdr.resume_turn_setup,
                 turn_setup_side_fired: pdr.turn_setup_side_fired,
                 ..PendingDrawResume::default()
             };
-            if self.carry_into_resuspended_draw(&rest) || self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
+            let _ = self.carry_into_resuspended_draw(&rest);
+            return Some(StepResult::PendingChoice);
         }
         if pdr.resume_turn_setup {
             // The suspended draw was the turn-start hand draw: run the
