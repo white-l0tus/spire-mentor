@@ -97,6 +97,7 @@ pub struct CombatObsShadow {
     /// Ember Tea still had combats left when this fight started (it granted
     /// Strength). The engine writes the relic's run counter back only at
     /// combat end, so the run counter during the fight is the entry value.
+    /// Refreshed only while an Ember Tea is held (the only time it is read).
     pub ember_tea_granted: bool,
 }
 
@@ -124,20 +125,42 @@ impl CombatObsShadow {
     /// Record the values the player sees at a combat decision point of the
     /// combat `c` in the run `rs` (the adapter's former per-frame latches).
     pub fn note_decision(c: &mut CombatState, rs: &RunState) {
-        // The run counter of a countdown relic the run has not stored yet
-        // is its initial value, as when the combat was built.
-        let tea_left = rs
-            .relic_counters
-            .get(&RelicId::EmberTea)
-            .copied()
-            .unwrap_or_else(|| RelicKind::EmberTea.initial_counter());
-        c.obs_shadow.ember_tea_granted = tea_left > 0;
-        if let Some(r) = c
-            .relics
-            .iter()
-            .find(|r| r.kind == RelicKind::Permafrost && !r.is_melted)
+        // This runs after every run action: skip the relic walk unless one
+        // of the two relics is held. The owned-kind set leaves out melted
+        // relics; a melted Permafrost never updates, and a melted Ember Tea
+        // is in the run's melted set (combat relics take their melt flags
+        // from it when the combat is built).
+        if !(c.relics.owns(RelicKind::Permafrost)
+            || c.relics.owns(RelicKind::EmberTea)
+            || rs.melted_relics.contains(&RelicId::EmberTea))
         {
-            c.obs_shadow.permafrost_used = r.counter == 1;
+            return;
+        }
+        // One pass over the relics. The Ember Tea value is only read for a
+        // held Ember Tea, so the run counter is looked up only then.
+        let mut tea = false;
+        let mut frost = None;
+        for r in c.relics.iter() {
+            match r.kind {
+                RelicKind::EmberTea => tea = true,
+                RelicKind::Permafrost if !r.is_melted && frost.is_none() => {
+                    frost = Some(r.counter == 1);
+                }
+                _ => {}
+            }
+        }
+        if tea {
+            // The run counter of a countdown relic the run has not stored
+            // yet is its initial value, as when the combat was built.
+            let tea_left = rs
+                .relic_counters
+                .get(&RelicId::EmberTea)
+                .copied()
+                .unwrap_or_else(|| RelicKind::EmberTea.initial_counter());
+            c.obs_shadow.ember_tea_granted = tea_left > 0;
+        }
+        if let Some(used) = frost {
+            c.obs_shadow.permafrost_used = used;
         }
     }
 }
@@ -205,6 +228,10 @@ mod tests {
         let mut rs = RunState::default();
         let mut c = CombatState::default();
         assert!(c.obs_shadow.ember_tea_granted, "combat-only default");
+        c.relics.push(crate::Relic::new(
+            core::num::NonZeroU32::MIN,
+            RelicKind::EmberTea,
+        ));
         CombatObsShadow::note_decision(&mut c, &rs);
         assert!(
             c.obs_shadow.ember_tea_granted,
