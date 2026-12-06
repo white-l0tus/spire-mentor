@@ -9574,12 +9574,6 @@ impl CardPlayFinish {
         self.card_target
     }
 
-    /// The replay count (`Frame::PlayCard` fuzzers bound their stops by it).
-    #[must_use]
-    pub fn extra_plays_for_fuzz(&self) -> i32 {
-        self.extra_plays.max(0)
-    }
-
     /// An owned copy for a `PlayCard` frame's record, moving the imitation
     /// clone over (the tail takes it once, at its head step).
     pub(crate) fn take_for_frame(&mut self) -> Self {
