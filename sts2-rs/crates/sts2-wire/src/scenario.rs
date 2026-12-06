@@ -773,6 +773,7 @@ pub fn build_scenario_state_with_run_rng(
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
 
     // Monsters 1..n first, then the player's mirror creature, then every

@@ -1775,6 +1775,25 @@ impl RunManager {
         self.run_state.in_ancient_room = false;
         self.combat = Some(combat);
         self.phase = Phase::Combat;
+        self.carry_in_combat_shadow();
+    }
+
+    /// Seed the installed combat's display state from the run and record
+    /// its first decision point (Phase 2.6).
+    fn carry_in_combat_shadow(&mut self) {
+        if let Some(c) = self.combat.as_mut() {
+            c.obs_shadow.carry_in(&self.run_state.obs_shadow);
+        }
+        self.note_combat_decision();
+    }
+
+    /// Record what the player sees at a combat decision point
+    /// ([`crate::obs_shadow::CombatObsShadow::note_decision`]): called when a
+    /// combat is installed and after every action that leaves one running.
+    fn note_combat_decision(&mut self) {
+        if let Some(c) = self.combat.as_mut().filter(|c| !c.is_over) {
+            crate::obs_shadow::CombatObsShadow::note_decision(c, &self.run_state);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2938,6 +2957,7 @@ impl RunManager {
         while self.take_forced_deck_picks() {
             self.resume_lords_parasol_if_settled();
         }
+        self.note_combat_decision();
         #[cfg(feature = "hook-trace")]
         if let Some(pc) = self.combat.as_ref().and_then(|c| c.pending_choice.as_ref()) {
             crate::hook_trace::record(|| crate::hook_trace::Event::Select {
@@ -3844,6 +3864,9 @@ impl RunManager {
         let over = combat.is_over;
         self.combat = Some(combat);
         self.phase = Phase::Combat;
+        // A fight over before its first decision folds the carried value
+        // straight back (no decision point in between).
+        self.carry_in_combat_shadow();
         if over {
             return self.exit_combat_and_transition();
         }

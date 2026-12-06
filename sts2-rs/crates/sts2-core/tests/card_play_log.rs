@@ -241,6 +241,7 @@ fn cascade_logs_trigger_then_auto_plays_in_order() {
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
 
     // Enable recording, then play Cascade (hand index 0). Cascade is an

@@ -5896,6 +5896,10 @@ pub struct CombatState {
     /// that `TurnNumber` after the fight). Set in
     /// [`crate::combat_loop::enemy_turn_end`].
     pub ended_at_enemy_turn_end: bool,
+    /// Engine-owned display state the combat encoder reads (Phase 2.6,
+    /// plan §3.5.3): refreshed by the run manager at each combat decision
+    /// point, never read by the rules. Not hashed.
+    pub obs_shadow: crate::obs_shadow::CombatObsShadow,
 }
 
 /// Hand-written so the `Copy` roster vector clones in one bulk copy
@@ -5969,6 +5973,7 @@ impl Clone for CombatState {
             last_drawn_card,
             enemy_turn_end_last_participant,
             ended_at_enemy_turn_end,
+            obs_shadow,
         } = self;
         Self {
             phase: *phase,
@@ -6034,6 +6039,7 @@ impl Clone for CombatState {
             last_drawn_card: *last_drawn_card,
             enemy_turn_end_last_participant: *enemy_turn_end_last_participant,
             ended_at_enemy_turn_end: *ended_at_enemy_turn_end,
+            obs_shadow: *obs_shadow,
         }
     }
 }
@@ -6122,6 +6128,7 @@ impl Default for CombatState {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         }
     }
 }

@@ -1556,6 +1556,7 @@ mod vthin1_setup_only {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         }
     }
 
@@ -1791,6 +1792,7 @@ mod vthin2_vulnerable_damage {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         (state, cultist_uid)
     }
@@ -2142,6 +2144,7 @@ mod wave_a_fixtures {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
 
         // Power id counter — 1-based to keep `Option<PowerUid>` niche-packed.
@@ -2968,6 +2971,7 @@ mod zizk_relic_install {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         // Mirror the recorder's `combat.relics = [create_relic_by_name(...)]`
         // call. The Phase-7 dispatcher attribution machinery
@@ -3191,6 +3195,7 @@ mod s16y_starter_relics {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         state.relics.push(Relic {
             id: NonZeroU32::new(1).expect("non-zero"),
@@ -3451,6 +3456,7 @@ mod vmko_heavenly_drill {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
 
         // Enemy: ShrinkerBeetle at 100/100 HP — large enough that the
@@ -3779,6 +3785,7 @@ mod rggx_act2_tunneler {
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         }
     }
 

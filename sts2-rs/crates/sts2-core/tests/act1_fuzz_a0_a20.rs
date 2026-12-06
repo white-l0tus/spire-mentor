@@ -343,6 +343,7 @@ fn make_combat(seed: u64, variant: CharVariant, ascension: u8, enc_idx: usize) -
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
     let _ = start_combat(&mut state);
     let _ = start_player_turn(&mut state);

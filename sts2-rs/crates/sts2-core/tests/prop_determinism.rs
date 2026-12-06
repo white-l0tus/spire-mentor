@@ -163,6 +163,7 @@ fn make_combat(seed: u64, kind: MonsterKind, hp: i32) -> CombatState {
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
     assert_eq!(start_combat(&mut state), StepResult::Advanced);
     assert_eq!(start_player_turn(&mut state), StepResult::Advanced);

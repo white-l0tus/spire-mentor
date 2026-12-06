@@ -163,6 +163,7 @@ fn make_combat(
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
 
     let r0 = start_combat(&mut state);

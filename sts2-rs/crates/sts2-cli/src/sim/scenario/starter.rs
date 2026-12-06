@@ -229,6 +229,7 @@ pub fn build_state_with_ascension(
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
 
     // Monsters are spawned exactly as a real run spawns them (GH #762):
