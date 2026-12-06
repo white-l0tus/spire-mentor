@@ -4085,6 +4085,10 @@ impl RunManager {
     }
 
     fn exit_combat_and_transition(&mut self) -> ActionResult {
+        // Phase 2.6: what the finished combat leaves on screen afterwards.
+        if let Some(combat) = self.combat.as_ref() {
+            self.run_state.obs_shadow.note_combat_end(combat);
+        }
         // A reward-screen run (GH #1620): generate the room's set as always,
         // capturing what auto-collect would grant, then open the screen.
         if !(self.run_state.reward_screen && self.combat_reward_screen_due()) {

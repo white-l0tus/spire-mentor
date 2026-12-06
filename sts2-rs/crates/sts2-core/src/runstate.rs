@@ -2072,6 +2072,10 @@ pub struct RunState {
     /// Replaces the former `host_defers_side_turn_start`,
     /// `host_selections_in_pick_order` and `host_test_mode` bools.
     pub host: crate::HostProfile,
+    /// Engine-owned display state that outlives a combat (plan §3.5.3,
+    /// Phase 2.6): what C# model objects still show after the fight. Not
+    /// hashed ([`crate::hashing::run_hash`] walks named fields).
+    pub obs_shadow: crate::obs_shadow::RunObsShadow,
     /// Crystal Sphere's event Rng after its rewards were rolled: its card
     /// rewards carry it as their `CardCreationOptions` Rng override, so
     /// Driftwood's re-roll draws on from here (`CrystalSphereCardReward.
@@ -2664,6 +2668,7 @@ impl Default for RunState {
             ooc_potion_actions: false,
             card_reward_reroll_actions: false,
             host: crate::HostProfile::GAME,
+            obs_shadow: crate::obs_shadow::RunObsShadow::default(),
             crystal_sphere_reward_rng: None,
             deck_select_screens: false,
             deck_select_picked: Vec::new(),
