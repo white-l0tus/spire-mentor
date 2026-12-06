@@ -146,6 +146,14 @@ pub fn snapshot() -> [(&'static str, u64); N] {
     COUNTS.with(|a| Counter::ALL.map(|c| (c.name(), a[c as usize].get())))
 }
 
+/// I-B1: this thread's attack records opened and retired disagree.
+#[must_use]
+pub fn attack_meters_unbalanced() -> bool {
+    COUNTS.with(|a| {
+        a[Counter::AttackOpened as usize].get() != a[Counter::AttackCleanedUp as usize].get()
+    })
+}
+
 /// Zero this thread's counts.
 pub fn reset() {
     COUNTS.with(|a| a.iter().for_each(|x| x.set(0)));
@@ -284,7 +292,7 @@ pub fn suspend_sources(state: &CombatState) -> SuspendSources {
 }
 
 /// Resume slots that must be empty at rest (I-A2), by name.
-fn rest_slots(state: &CombatState) -> [(&'static str, bool); 20] {
+fn rest_slots(state: &CombatState) -> [(&'static str, bool); 21] {
     let log = &state.combat_log;
     [
         ("pending_play", state.pending_play.is_some()),
@@ -336,6 +344,8 @@ fn rest_slots(state: &CombatState) -> [(&'static str, bool); 20] {
         ),
         ("card_death_capture", log.card_death_capture.is_some()),
         ("parked_hook_choices", log.parked_hook_choices.is_some()),
+        // I-B1 / I-A2 (Phase 1.7): every attack record reached Cleanup.
+        ("attack_rec", state.attacks.is_open()),
         (
             "deferred_walks",
             state
@@ -365,11 +375,11 @@ fn parked_at_choice(state: &CombatState) -> [(&'static str, bool); 3] {
 /// Awaited continuations an open select is carried by: the rest of the flow
 /// C# runs once the select is answered, held in a hand-made slot (plan
 /// §2.3). Not a violation; Phase 2's frame stack replaces each of them.
-fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 20] {
+fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 21] {
     let mut out = [(
         "after_shuffle_relics_deferred",
         state.combat_log.after_shuffle_relics_deferred.is_some(),
-    ); 20];
+    ); 21];
     // Every rest slot but `parked_hook_choices`, which I-A1 counts.
     for (o, slot) in out[1..].iter_mut().zip(
         rest_slots(state)
@@ -473,6 +483,11 @@ pub struct BoundaryCensus {
     /// States per present suspender power / relic kind.
     pub by_power: Vec<(crate::PowerKind, u64)>,
     pub by_relic: Vec<(crate::RelicKind, u64)>,
+    /// I-B1 (Phase 1.7): rest states reached while this thread's
+    /// [`Counter::AttackOpened`] and [`Counter::AttackCleanedUp`] meters
+    /// disagree — an attack record opened since the run began that never
+    /// reached `Cleanup` (a `BeforeAttack` without its `AfterAttack`).
+    pub ib1_unbalanced_at_rest: u64,
 }
 
 impl BoundaryCensus {
@@ -512,6 +527,7 @@ impl BoundaryCensus {
             self.rest_states += 1;
             let slots = rest_slots(state);
             self.ia2_any += u64::from(slots.iter().any(|s| s.1));
+            self.ib1_unbalanced_at_rest += u64::from(attack_meters_unbalanced());
             for (acc, s) in self.ia2_by_slot.iter_mut().zip(slots) {
                 acc.1 += u64::from(s.1);
             }
@@ -588,6 +604,7 @@ impl BoundaryCensus {
         self.gate_enemy_side += other.gate_enemy_side;
         self.gate_action_capture += other.gate_action_capture;
         self.choice_without_suspend += other.choice_without_suspend;
+        self.ib1_unbalanced_at_rest += other.ib1_unbalanced_at_rest;
         for i in 0..SUSPEND_STAGE_COUNT {
             self.stage_listener[i] += other.stage_listener[i];
             self.stage_opener[i] += other.stage_opener[i];
