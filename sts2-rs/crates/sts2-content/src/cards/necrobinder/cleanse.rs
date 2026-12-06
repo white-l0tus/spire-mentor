@@ -95,7 +95,19 @@ pub(crate) fn play_cleanse(state: &mut CombatState, _target: Option<CreatureUid>
     // 3. Pick exactly one to exhaust (no-op when the draw pile is empty —
     //    `request_card_choice` returns without opening a choice on empty
     //    options, mirroring C# `FirstOrDefault()` == null).
-    state.request_card_choice(sts2_core::ChoiceKind::ExhaustFromHand, options, 1, 1, false);
+    state.request_card_choice(
+        sts2_core::ChoiceKind::ExhaustFromHand,
+        options,
+        1,
+        1,
+        false,
+        // pre-fix legacy attribution, removed by the next fix commit: the hand-exhaust shape the adapter inferred.
+        sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::Cleanse,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::ToExhaust,
+        ),
+    );
 
     EffectResult::Resolved
 }

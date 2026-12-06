@@ -15,7 +15,7 @@ pub(crate) fn play_acrobatics(state: &mut CombatState, _t: Option<CreatureUid>) 
     // UpgradeValueBy(1m)` → draw 3 base / draw 4 upgraded.
     let draws = if current_card_upgraded(state) { 4 } else { 3 };
     let _ = sts2_core::cards::draw_via_state(state, draws);
-    request_discard_from_hand(state, 1);
+    request_discard_from_hand(state, 1, sts2_core::cards::CardId::Acrobatics);
     EffectResult::Resolved
 }
 

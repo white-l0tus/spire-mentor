@@ -1814,8 +1814,23 @@ fn listener_toasty_mittens_v0111(state: &mut CombatState) -> EffectResult {
             })
         })
         .collect();
+    // pre-fix legacy attribution, removed by the next fix commit: with Tyranny also up, the adapter named Tyranny.
+    let origin = if state.player_power_amount(sts2_core::PowerKind::Tyranny) > 0 {
+        sts2_core::ChoiceOrigin::power(
+            sts2_core::PowerKind::Tyranny,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::ToExhaust,
+        )
+    } else {
+        sts2_core::ChoiceOrigin::relic(
+            sts2_core::RelicKind::ToastyMittens,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::ToExhaust,
+        )
+    };
     state.open_hand_choice(sts2_core::PendingChoice {
         kind: sts2_core::ChoiceKind::ExhaustFromHand,
+        origin,
         options,
         min_select: 1,
         max_select: 1,
@@ -4071,7 +4086,15 @@ fn listener_toolbox_before_hand_draw(state: &mut CombatState) -> EffectResult {
             source_pile: None,
         })
         .collect();
-    state.request_card_choice(ChoiceKind::AddGeneratedToHand, options, 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::AddGeneratedToHand,
+        options,
+        1,
+        1,
+        false,
+        // `Toolbox.cs`: `FromChooseACardScreen`.
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
+    );
     state.relics[relic_idx].counter = 1;
     EffectResult::Resolved
 }
@@ -4158,7 +4181,19 @@ fn listener_choices_paradox(state: &mut CombatState, side: Side) -> EffectResult
             source_pile: None,
         })
         .collect();
-    state.request_card_choice(ChoiceKind::AddGeneratedRetainedToHand, options, 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::AddGeneratedRetainedToHand,
+        options,
+        1,
+        1,
+        false,
+        // `ChoicesParadox.cs`: `FromSimpleGrid(prefs(CHOICES_PARADOX.selectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::relic(
+            sts2_core::RelicKind::ChoicesParadox,
+            sts2_core::SelectMode::FromSimpleGrid,
+            sts2_core::PromptKey::Own,
+        ),
+    );
     state.relics[relic_idx].counter = 1;
     EffectResult::Resolved
 }

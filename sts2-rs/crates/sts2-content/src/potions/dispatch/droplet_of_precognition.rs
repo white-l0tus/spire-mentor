@@ -79,6 +79,12 @@ pub(crate) fn drink_droplet_of_precognition(
         // leaves `Cancelable` at its default false (`CardSelectorPrefs.cs:68-78`):
         // pick one, no skip.
         false,
+        // `DropletOfPrecognition.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::potion(
+            sts2_core::potions::PotionKind::DropletOfPrecognition,
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

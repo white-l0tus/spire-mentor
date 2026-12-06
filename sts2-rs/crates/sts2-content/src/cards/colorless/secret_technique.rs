@@ -12,7 +12,11 @@ pub(crate) fn play_secret_technique(
     state: &mut CombatState,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
-    move_card_from_draw_to_hand_by_type(state, sts2_core::cards::CardType::Skill);
+    move_card_from_draw_to_hand_by_type(
+        state,
+        sts2_core::cards::CardType::Skill,
+        sts2_core::cards::CardId::SecretTechnique,
+    );
     EffectResult::Resolved
 }
 

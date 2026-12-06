@@ -66,6 +66,12 @@ pub(crate) fn on_after_player_turn_start_gambling_chip(state: &mut CombatState) 
         0,
         max,
         true,
+        // `GamblingChip.cs`: `FromHandForDiscard(prefs(SelectionScreenPrompt, 0, ∞), null, this)`.
+        crate::ChoiceOrigin::relic(
+            crate::RelicKind::GamblingChip,
+            crate::SelectMode::FromHandForDiscard,
+            crate::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

@@ -17,7 +17,7 @@ pub(crate) fn play_glimmer(state: &mut CombatState, _t: Option<CreatureUid>) -> 
     // to the draw's resume, or it overwrites the Stratagem select and offers
     // the partial hand (Regent-3002 act2). Mirrors `play_thinking_ahead`.
     if let Some(pdr) = state.pending_draw_resume.as_mut() {
-        pdr.then_put_back_from_hand = true;
+        pdr.then_put_back_from_hand = Some(CardId::Glimmer);
         return EffectResult::Resolved;
     }
     // `CardSelectCmd.FromHand` returns nothing once combat is ending and
@@ -25,7 +25,7 @@ pub(crate) fn play_glimmer(state: &mut CombatState, _t: Option<CreatureUid>) -> 
     if state.player.hand.is_empty() || sts2_core::combat_loop::combat_is_ending(state) {
         return EffectResult::Resolved;
     }
-    state.open_put_back_from_hand();
+    state.open_put_back_from_hand(CardId::Glimmer);
     EffectResult::Resolved
 }
 

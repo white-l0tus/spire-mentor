@@ -2646,7 +2646,14 @@ where
 /// its OnPlay effect runs (`combat_loop::play_card` moves Hand→Play before
 /// dispatch), so it is correctly excluded. No-op when `count == 0` or the
 /// hand is empty, and when a pending choice is already open (defensive).
-pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
+///
+/// `card` is the playing card (`FromHandForDiscard(…, source: this)` with
+/// `DiscardSelectionPrompt`): the choice's [`crate::ChoiceOrigin`].
+pub fn request_discard_from_hand(
+    state: &mut CombatState,
+    count: usize,
+    card: crate::cards::CardId,
+) {
     // The card's own draw suspended on a Stratagem reshuffle select: C#
     // awaits the whole `CardPileCmd.Draw` before `FromHandForDiscard`
     // (Prepared.cs:23-24, Acrobatics.cs:23-24, DaggerThrow.cs:33-34), so the discard
@@ -2656,6 +2663,7 @@ pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
     if count > 0 && state.pending_choice.is_some() {
         if let Some(pdr) = state.pending_draw_resume.as_mut() {
             pdr.then_discard_from_hand = u8::try_from(count).unwrap_or(u8::MAX);
+            pdr.then_discard_card = Some(card);
             return;
         }
     }
@@ -2695,7 +2703,18 @@ pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
         })
         .collect();
     let n = u8::try_from(count).unwrap_or(u8::MAX);
-    state.request_card_choice(crate::ChoiceKind::DiscardFromHand, options, n, n, false);
+    state.request_card_choice(
+        crate::ChoiceKind::DiscardFromHand,
+        options,
+        n,
+        n,
+        false,
+        crate::ChoiceOrigin::card(
+            card,
+            crate::SelectMode::FromHandForDiscard,
+            crate::PromptKey::ToDiscard,
+        ),
+    );
 }
 
 /// Discard a concrete list of hand cards with full C# `CardCmd.DiscardAndDraw`

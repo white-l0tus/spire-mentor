@@ -51,6 +51,12 @@ pub(crate) fn play_neows_fury(
         0,
         max,
         true,
+        // `NeowsFury.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::NeowsFury,
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

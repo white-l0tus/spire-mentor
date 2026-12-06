@@ -64,6 +64,12 @@ pub(crate) fn play_begone(state: &mut CombatState, _t: Option<CreatureUid>) -> E
                 1,
                 1,
                 false,
+                // `Begone.cs`: `FromHand(prefs(TransformSelectionPrompt), source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Begone,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::ToTransform,
+                ),
             );
         }
     }

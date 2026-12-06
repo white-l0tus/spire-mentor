@@ -69,7 +69,19 @@ pub(crate) fn drink_touch_of_insanity(
                     }
                 })
                 .collect();
-            state.request_card_choice(sts2_core::ChoiceKind::MakeFreeInHand, options, 1, 1, false);
+            state.request_card_choice(
+                sts2_core::ChoiceKind::MakeFreeInHand,
+                options,
+                1,
+                1,
+                false,
+                // `TouchOfInsanity.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, this)`.
+                sts2_core::ChoiceOrigin::potion(
+                    sts2_core::potions::PotionKind::TouchOfInsanity,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
+            );
         }
     }
     EffectResult::Resolved

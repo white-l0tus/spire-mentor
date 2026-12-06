@@ -1844,6 +1844,12 @@ pub fn ki_chant_pick(state: &mut CombatState, count: usize) {
                 .collect();
             state.open_hand_choice(crate::PendingChoice {
                 kind: crate::ChoiceKind::AddFromDrawByType,
+                // `KiChant.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt, 1))`.
+                origin: crate::ChoiceOrigin::card(
+                    crate::cards::CardId::KiChant,
+                    crate::SelectMode::FromCombatPile,
+                    crate::PromptKey::Own,
+                ),
                 options,
                 min_select: 1,
                 max_select: 1,

@@ -84,6 +84,8 @@ pub mod parity;
 // the `Vulnerable` variant; bead sts2-rs-6w8 (P2-2) adds the rest.
 pub mod powers;
 pub use powers::PowerKind;
+pub mod choice_origin;
+pub use choice_origin::{ChoiceOrigin, OriginModel, PromptKey, SelectMode};
 
 // Phase 2 (bead sts2-rs-5if VTHIN-2): direct `apply_damage` primitive.
 // Walks the modify_damage pipeline plumbed by sts2-rs-58w, then absorbs
@@ -2969,10 +2971,14 @@ pub struct ChoiceOption {
 /// real choices without further churn, and so the hash impl
 /// (`hashing.rs`) can mix the payload deterministically — see
 /// `hash_pending_choice`.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingChoice {
     /// Discriminant — what *kind* of choice is open.
     pub kind: ChoiceKind,
+    /// What opened the choice: the C# host's `SelectInfo` (source model,
+    /// `CardSelectCmd` method, prompt). Required at every construction site
+    /// (no `Default`); excluded from the state hashes and the wire dict.
+    pub origin: ChoiceOrigin,
     /// Ordered list of selectable options. Order is preserved (matches
     /// Python `selected_indices: set[int]` indexing into `options`).
     pub options: Vec<ChoiceOption>,
@@ -3015,6 +3021,25 @@ pub struct PendingChoice {
     /// `CombatResolveChoiceTakeFirst`) bypass accumulation entirely via
     /// [`resolve_choice_atomic`], driving the full selection in one shot.
     pub picked: SmallVec<[u8; 4]>,
+}
+
+/// Unit-test fixtures only: an empty `CardSelect` with no stated origin.
+/// Engine code (any non-test build) has no `Default` and must state a
+/// [`ChoiceOrigin`].
+#[cfg(test)]
+impl Default for PendingChoice {
+    fn default() -> Self {
+        Self {
+            kind: ChoiceKind::default(),
+            origin: ChoiceOrigin::LEGACY,
+            options: Vec::new(),
+            min_select: 0,
+            max_select: 0,
+            can_skip: false,
+            post_effect: None,
+            picked: SmallVec::new(),
+        }
+    }
 }
 
 /// A follow-up effect a [`PendingChoice`] applies once its selection
@@ -3165,7 +3190,9 @@ pub struct PendingDrawResume {
     /// (ThinkingAhead.cs OnPlay awaits `CardPileCmd.Draw` first), so the
     /// select opens when the resumed draw finishes —
     /// [`CombatState::open_put_back_from_hand`].
-    pub then_put_back_from_hand: bool,
+    /// The card (Thinking Ahead, Glimmer, Photon Cut) is the put-back
+    /// select's [`ChoiceOrigin`] source; `None` = no deferred put-back.
+    pub then_put_back_from_hand: Option<crate::cards::CardId>,
     /// Set by DecisionsDecisions when its `Draw` suspended: C# picks the
     /// Skill to repeat only after the whole draw completes
     /// (DecisionsDecisions.cs:29-34), so the pick opens when the resumed draw
@@ -3178,6 +3205,9 @@ pub struct PendingDrawResume {
     /// (Prepared.cs OnPlay), so the discard select opens once the resumed
     /// draw finishes. `0` = no deferred discard.
     pub then_discard_from_hand: u8,
+    /// The card whose deferred discard [`Self::then_discard_from_hand`] owes:
+    /// the select's [`ChoiceOrigin`] source (`FromHandForDiscard(…, this)`).
+    pub then_discard_card: Option<crate::cards::CardId>,
     /// Set by a [`PostChoiceEffect::DrawCards`] whose choice resolved while
     /// the resolution's own draw was suspended: Burning Pact's exhaust fires
     /// Dark Embrace, whose draw reshuffles into a Stratagem select. C#
@@ -8924,6 +8954,7 @@ impl CombatState {
         min_select: u8,
         max_select: u8,
         can_skip: bool,
+        origin: ChoiceOrigin,
     ) {
         if options.is_empty() {
             return;
@@ -9014,6 +9045,7 @@ impl CombatState {
         // selection auto-resolves like C# instead of surfacing (RP101/119).
         self.open_hand_choice(PendingChoice {
             kind,
+            origin,
             options,
             min_select: min_clamped,
             max_select: max_clamped,
@@ -9745,6 +9777,12 @@ impl CombatState {
                     1,
                     1,
                     false,
+                    // `DecisionsDecisions.cs`: `FromHand(prefs(SelectionScreenPrompt, 1), filter, this)`.
+                    ChoiceOrigin::card(
+                        crate::cards::CardId::DecisionsDecisions,
+                        SelectMode::FromHand,
+                        PromptKey::Own,
+                    ),
                 );
             }
         }
@@ -9765,7 +9803,10 @@ impl CombatState {
     /// `CardSelectCmd.FromHand(1)` → put the pick on top of the draw pile. A
     /// hand of at most one card is auto-taken (`CardSelectCmd.cs:475-478`
     /// count <= MinSelect short-circuit), so no choice surfaces.
-    pub fn open_put_back_from_hand(&mut self) {
+    ///
+    /// `card` opened it: `FromHand(prefs(SelectionScreenPrompt, 1), source: this)`
+    /// in `ThinkingAhead.cs`, `Glimmer.cs` and `PhotonCut.cs`.
+    pub fn open_put_back_from_hand(&mut self, card: crate::cards::CardId) {
         // `FromHand` returns nothing once the combat is ending (v0.111.0
         // `CardSelectCmd.cs:824`), lone card included (GH #1623).
         if crate::combat_loop::combat_is_ending(self) {
@@ -9795,7 +9836,14 @@ impl CombatState {
                 }
             })
             .collect();
-        self.request_card_choice(ChoiceKind::PutBack, options, 1, 1, false);
+        self.request_card_choice(
+            ChoiceKind::PutBack,
+            options,
+            1,
+            1,
+            false,
+            ChoiceOrigin::card(card, SelectMode::FromHand, PromptKey::Own),
+        );
     }
 
     pub(crate) fn resume_suspended_draw(&mut self, pdr: PendingDrawResume) -> Option<StepResult> {
@@ -10007,8 +10055,8 @@ impl CombatState {
                 );
             }
         }
-        if pdr.then_put_back_from_hand {
-            self.open_put_back_from_hand();
+        if let Some(card) = pdr.then_put_back_from_hand {
+            self.open_put_back_from_hand(card);
             if self.pending_choice.is_some() {
                 return Some(StepResult::PendingChoice);
             }
@@ -10019,10 +10067,11 @@ impl CombatState {
                 return Some(StepResult::PendingChoice);
             }
         }
-        if pdr.then_discard_from_hand > 0 {
+        if let (1.., Some(card)) = (pdr.then_discard_from_hand, pdr.then_discard_card) {
             crate::card_effects::request_discard_from_hand(
                 self,
                 usize::from(pdr.then_discard_from_hand),
+                card,
             );
             if self.pending_choice.is_some() {
                 return Some(StepResult::PendingChoice);
@@ -10081,8 +10130,13 @@ impl CombatState {
         };
         again.resume_turn_setup |= pdr.resume_turn_setup;
         again.turn_setup_side_fired |= pdr.turn_setup_side_fired;
-        again.then_put_back_from_hand |= pdr.then_put_back_from_hand;
+        again.then_put_back_from_hand = again
+            .then_put_back_from_hand
+            .or(pdr.then_put_back_from_hand);
         again.then_auto_play_skill_from_hand |= pdr.then_auto_play_skill_from_hand;
+        if pdr.then_discard_from_hand > again.then_discard_from_hand {
+            again.then_discard_card = pdr.then_discard_card;
+        }
         again.then_discard_from_hand = again.then_discard_from_hand.max(pdr.then_discard_from_hand);
         again.then_draw += pdr.then_draw;
         again.outer_draw = again
@@ -13260,9 +13314,9 @@ fn resolve_choice_atomic(
     // Catastrophe pick and the Decisions exhaust ran ahead of Anointed).
     if state.pending_choice.is_none()
         && state.pending_autoplay_resume.is_some()
-        && state
-            .pending_draw_resume
-            .is_some_and(|p| p.then_auto_play_skill_from_hand || p.then_put_back_from_hand)
+        && state.pending_draw_resume.is_some_and(|p| {
+            p.then_auto_play_skill_from_hand || p.then_put_back_from_hand.is_some()
+        })
     {
         let pdr = state
             .pending_draw_resume
@@ -21879,6 +21933,7 @@ mod tests {
     ) -> PendingChoice {
         PendingChoice {
             kind,
+            origin: ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id,
                 upgraded: false,
@@ -22006,6 +22061,7 @@ mod tests {
             .collect();
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDiscardToHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options,
             min_select: min,
             max_select: max,
@@ -22420,6 +22476,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::ExhaustFromHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -22444,6 +22501,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::ExhaustFromHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -22468,6 +22526,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -23584,6 +23643,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::PutBack,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: vec![mk_opt(1), mk_opt(2), mk_opt(3)],
                 min_select: 1,
                 max_select: 1,
@@ -23629,6 +23689,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 2,
                 max_select: 2,
@@ -23656,6 +23717,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 1,
                 max_select: 3,
@@ -23679,6 +23741,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 0,
                 max_select: 2,
@@ -23707,6 +23770,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 2,
                 max_select: 2,
@@ -23734,6 +23798,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts,
                 min_select: 1,
                 max_select: 3,
@@ -23775,6 +23840,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2), mk_opt(u3)],
             min_select: 1,
             max_select: 1,
@@ -23822,6 +23888,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -23856,6 +23923,7 @@ mod tests {
         };
         let mk_choice = |uid| PendingChoice {
             kind: ChoiceKind::AddFromDrawToHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(uid)],
             min_select: 1,
             max_select: 1,
@@ -23917,6 +23985,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -23970,6 +24039,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24014,6 +24084,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::ForegoneConclusionFromDraw,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24063,6 +24134,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -25734,7 +25806,14 @@ mod tests {
                 source_pile: None,
             })
             .collect();
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 1, 250, false);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            250,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         let pc = state.pending_choice.as_ref().expect("choice opened");
         assert_eq!(pc.options.len(), 255, "truncated to u8 index space");
         assert_eq!(
@@ -25760,7 +25839,14 @@ mod tests {
                 source_pile: None,
             })
             .collect();
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, true);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         let pc = state.pending_choice.as_ref().expect("choice opened");
         assert_eq!(pc.options.len(), 255);
         assert_eq!(pc.max_select, 1);
@@ -25799,7 +25885,14 @@ mod tests {
             card_uid: None,
             source_pile: None,
         }];
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 0, 1, true);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            0,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(
             state.pending_choice.is_none(),
             "no select may surface once combat is ending (C# IsEnding guard)"

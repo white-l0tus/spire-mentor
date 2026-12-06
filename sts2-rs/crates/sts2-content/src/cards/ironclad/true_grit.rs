@@ -50,6 +50,12 @@ pub(crate) fn play_true_grit(state: &mut CombatState, _t: Option<CreatureUid>) -
         if !state.player.hand.is_empty() {
             state.open_hand_choice(sts2_core::PendingChoice {
                 kind: sts2_core::ChoiceKind::ExhaustFromHand,
+                // `TrueGrit.cs`: `FromHand(prefs(ExhaustSelectionPrompt), source: this)`.
+                origin: sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::TrueGrit,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::ToExhaust,
+                ),
                 options: hand_exhaust_options(state),
                 min_select: 1,
                 max_select: 1,

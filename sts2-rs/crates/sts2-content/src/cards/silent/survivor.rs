@@ -14,7 +14,7 @@ use super::prelude::*;
 /// `FromSimpleGrid` short-circuit) and only prompts for ≥2.
 pub(crate) fn play_survivor(state: &mut CombatState, _target: Option<CreatureUid>) -> EffectResult {
     gain_block_player(state, current_card_block(state));
-    request_discard_from_hand(state, 1);
+    request_discard_from_hand(state, 1, sts2_core::cards::CardId::Survivor);
     EffectResult::Resolved
 }
 

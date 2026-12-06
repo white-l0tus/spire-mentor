@@ -132,10 +132,11 @@ pub(crate) fn card_rarity_for_id_in(
 pub(crate) fn move_card_from_draw_to_hand_by_type(
     state: &mut CombatState,
     kind: sts2_core::cards::CardType,
+    card: sts2_core::cards::CardId,
 ) {
     // C# filters `c.Type == kind`; the Quest cards are `CardType.Quest`
     // (`Dowsing.cs:45`), so Secret Technique never fetches them.
-    move_card_from_draw_to_hand_where(state, |c| c.card_type == kind);
+    move_card_from_draw_to_hand_where(state, card, |c| c.card_type == kind);
 }
 
 /// C# `FromCombatPile`'s `OrderBy(Rarity).ThenBy(x)` Draw-pile grid sort
@@ -157,9 +158,12 @@ pub(crate) fn sort_draw_select(state: &CombatState, uids: &mut [sts2_core::CardU
 
 /// [`move_card_from_draw_to_hand_by_type`] with an arbitrary `filter`
 /// (C# `FromCombatPile(Draw, filter)` then `CardPileCmd.Add(.., Hand)`):
-/// v0.113.0 `LockedIn` fetches a `CardTag.Shoot` card.
+/// v0.113.0 `LockedIn` fetches a `CardTag.Shoot` card. `card` is the
+/// playing card, whose own prompt the select shows
+/// (`prefs(SelectionScreenPrompt, 1)` in every caller).
 pub(crate) fn move_card_from_draw_to_hand_where(
     state: &mut CombatState,
+    card: sts2_core::cards::CardId,
     filter: impl Fn(&sts2_core::cards::Card) -> bool,
 ) {
     let mut candidates: SmallVec<[sts2_core::CardUid; 16]> = state
@@ -205,6 +209,11 @@ pub(crate) fn move_card_from_draw_to_hand_where(
                 1,
                 1,
                 false,
+                sts2_core::ChoiceOrigin::card(
+                    card,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

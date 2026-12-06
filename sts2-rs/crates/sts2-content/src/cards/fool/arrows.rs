@@ -216,8 +216,12 @@ fn discard_where(
 /// `CardSelectCmd.FromCombatPile(Discard, prefs(1), filter)`: none -> nothing;
 /// one -> taken without a prompt; more -> a 1-pick select of `kind` (the
 /// discard pile is not re-sorted). `take` moves an auto-taken card.
+///
+/// `card` is the playing card: the select shows its own prompt
+/// (`prefs(SelectionScreenPrompt, 1)` in `ArrowStab.cs`, `Recall.cs`, `WahKi.cs`).
 fn select_from_discard(
     state: &mut CombatState,
+    card: sts2_core::cards::CardId,
     candidates: &[CardUid],
     kind: sts2_core::ChoiceKind,
     take: fn(&mut CombatState, CardUid),
@@ -241,7 +245,18 @@ fn select_from_discard(
                     }
                 })
                 .collect();
-            state.request_card_choice(kind, options, 1, 1, false);
+            state.request_card_choice(
+                kind,
+                options,
+                1,
+                1,
+                false,
+                sts2_core::ChoiceOrigin::card(
+                    card,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
+            );
         }
     }
 }
@@ -266,10 +281,11 @@ fn discard_to_draw_top(state: &mut CombatState, uid: CardUid) {
 
 /// `CardSelectCmd.FromCombatPile(Discard, prefs(1))` (no filter), the pick to
 /// the top of the draw pile: v0.113.0 Recall's tail, v0.114.0 WahKi's.
-pub(super) fn discard_pick_to_draw_top(state: &mut CombatState) {
+pub(super) fn discard_pick_to_draw_top(state: &mut CombatState, card: sts2_core::cards::CardId) {
     let all = discard_where(state, |_| true);
     select_from_discard(
         state,
+        card,
         &all,
         sts2_core::ChoiceKind::PutBack,
         discard_to_draw_top,
@@ -292,6 +308,7 @@ pub(crate) fn play_arrow_stab(state: &mut CardCx<'_>, t: Option<CreatureUid>) ->
         let shoot = discard_where(state, |c| c.has_tag(CardTag::Shoot));
         select_from_discard(
             state,
+            sts2_core::cards::CardId::ArrowStab,
             &shoot,
             sts2_core::ChoiceKind::AddFromDiscardToHand,
             discard_to_hand,
@@ -313,6 +330,7 @@ pub(crate) fn play_recall(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> Eff
         let all = discard_where(state, |_| true);
         select_from_discard(
             state,
+            sts2_core::cards::CardId::Recall,
             &all,
             sts2_core::ChoiceKind::PutBack,
             discard_to_draw_top,
@@ -419,6 +437,12 @@ fn play_florescence_v0114(state: &mut CombatState) -> EffectResult {
                 1,
                 1,
                 false,
+                // `Florescence.cs`: `FromHand(prefs(TransformSelectionPrompt), source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Florescence,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::ToTransform,
+                ),
             );
         }
     }

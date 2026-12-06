@@ -82,6 +82,12 @@ pub(crate) fn play_hidden_daggers(
         let n = u8::try_from(discard_count).expect("min(2, _) fits u8");
         state.open_hand_choice(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::DiscardFromHand,
+            // `HiddenDaggers.cs`: `FromHandForDiscard(prefs(DiscardSelectionPrompt), source: this)`.
+            origin: sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::HiddenDaggers,
+                sts2_core::SelectMode::FromHandForDiscard,
+                sts2_core::PromptKey::ToDiscard,
+            ),
             options,
             min_select: n,
             max_select: n,

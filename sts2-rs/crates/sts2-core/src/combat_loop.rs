@@ -2186,6 +2186,21 @@ fn run_after_player_turn_start_cluster(
                             sel,
                             sel,
                             false,
+                            // `EntropyPower.cs` / `TyrannyPower.cs`:
+                            // `FromHand(prefs(Transform|ExhaustSelectionPrompt), source: this)`.
+                            if entropy {
+                                crate::ChoiceOrigin::power(
+                                    crate::PowerKind::Entropy,
+                                    crate::SelectMode::FromHand,
+                                    crate::PromptKey::ToTransform,
+                                )
+                            } else {
+                                crate::ChoiceOrigin::power(
+                                    crate::PowerKind::Tyranny,
+                                    crate::SelectMode::FromHand,
+                                    crate::PromptKey::ToExhaust,
+                                )
+                            },
                         );
                         // Resume the remaining power listeners after the choice.
                         let side_turn_start_fired =
@@ -2297,6 +2312,12 @@ fn run_after_player_turn_start_cluster(
                                 n,
                                 n,
                                 false,
+                                // `ToolsOfTheTradePower.cs`: `FromHandForDiscard(prefs(DiscardSelectionPrompt), source: this)`.
+                                crate::ChoiceOrigin::power(
+                                    crate::PowerKind::ToolsOfTheTrade,
+                                    crate::SelectMode::FromHandForDiscard,
+                                    crate::PromptKey::ToDiscard,
+                                ),
                             );
                             // Same stash as Tyranny: this power (snapshot[i]) has
                             // done its work, so `idx = i` resumes with a no-op
@@ -4457,6 +4478,14 @@ fn end_player_turn_phase_two_before_flush_late(state: &mut CombatState) -> StepR
                 /*min_select=*/ 0,
                 max_sel,
                 /*can_skip=*/ true,
+                // Pre-0.113 Well-Laid Plans only: v0.113.1 and v0.114.0
+                // `WellLaidPlansPower.cs` retain the whole hand (`ShouldFlush`)
+                // and open no select, so no decompiled source states this one.
+                crate::ChoiceOrigin::new(
+                    crate::OriginModel::Legacy,
+                    crate::SelectMode::FromHand,
+                    crate::PromptKey::None,
+                ),
             );
             // `request_card_choice` only opens the choice (it does NOT
             // auto-resolve a `min_select == 0` select), so a `pending_choice`
@@ -5948,6 +5977,8 @@ fn open_monster_curse_select(state: &mut CombatState) {
     }
     state.pending_choice = Some(crate::PendingChoice {
         kind: crate::ChoiceKind::MonsterCurseSelect,
+        // `KnowledgeDemon.cs`: `FromChooseACardScreen` (no source, no prompt).
+        origin: crate::ChoiceOrigin::CHOOSE_A_CARD,
         options,
         min_select: 1,
         max_select: 1,
@@ -18584,6 +18615,7 @@ mod tests {
         let hand_before = state.player.hand.len();
         state.pending_choice = Some(crate::PendingChoice {
             kind: crate::ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: Vec::new(),
             min_select: 0,
             max_select: 0,

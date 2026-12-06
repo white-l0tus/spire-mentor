@@ -44,10 +44,10 @@ pub(crate) fn play_thinking_ahead(
     // and offer the pre-draw hand (Necrobinder full seed 4009). Defer it to
     // the draw's resume instead.
     if let Some(pdr) = state.pending_draw_resume.as_mut() {
-        pdr.then_put_back_from_hand = true;
+        pdr.then_put_back_from_hand = Some(CardId::ThinkingAhead);
         return EffectResult::Resolved;
     }
-    state.open_put_back_from_hand();
+    state.open_put_back_from_hand(CardId::ThinkingAhead);
     EffectResult::Resolved
 }
 

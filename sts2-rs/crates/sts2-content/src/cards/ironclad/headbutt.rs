@@ -57,6 +57,12 @@ pub(crate) fn play_headbutt(state: &mut CombatState, target: Option<CreatureUid>
     }
     state.pending_choice = Some(sts2_core::PendingChoice {
         kind: sts2_core::ChoiceKind::PutBack,
+        // `Headbutt.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+        origin: sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::Headbutt,
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::Own,
+        ),
         options,
         min_select: 1,
         max_select: 1,

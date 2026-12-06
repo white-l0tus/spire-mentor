@@ -108,6 +108,12 @@ pub(crate) fn play_seance(state: &mut CombatState, _target: Option<CreatureUid>)
                 1,
                 1,
                 false,
+                // pre-fix legacy attribution, removed by the next fix commit: the card's own prompt the adapter inferred.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Seance,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

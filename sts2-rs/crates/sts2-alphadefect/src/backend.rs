@@ -2479,7 +2479,7 @@ impl AlphaDefect {
         let opened = match source.as_deref().and_then(turn_start_choice) {
             // A turn's hook opened it: no move to replay; the fight as the
             // select shows it, on the hook's choice.
-            Some(kind) => self.inject_select(t, state, &want, kind, fight)?,
+            Some((kind, origin)) => self.inject_select(t, state, &want, kind, origin, fight)?,
             None => Self::replay_select(t, state, &want, source.as_deref(), floor)?,
         };
         let Opened {
@@ -2722,6 +2722,7 @@ impl AlphaDefect {
         state: &Value,
         want: &[Ident],
         kind: sts2_core::ChoiceKind,
+        origin: sts2_core::ChoiceOrigin,
         fight: Option<sts2_core::CombatState>,
     ) -> Result<Opened, InstinctError> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
@@ -2779,13 +2780,29 @@ impl AlphaDefect {
         };
         let max_select = count("max_select", 1).max(1);
         let min_select = count("min_select", 1).min(max_select);
+        // pre-fix legacy attribution, removed by the next fix commit: with
+        // Tyranny also up, the adapter named Tyranny for Toasty Mittens' select.
+        let origin = if origin.model
+            == sts2_core::OriginModel::Relic(sts2_core::RelicKind::ToastyMittens)
+            && fight.player_power_amount(sts2_core::PowerKind::Tyranny) > 0
+        {
+            sts2_core::ChoiceOrigin::power(
+                sts2_core::PowerKind::Tyranny,
+                origin.mode,
+                origin.prompt,
+            )
+        } else {
+            origin
+        };
         fight.pending_choice = Some(sts2_core::PendingChoice {
             kind,
+            origin,
             options,
             min_select: u8::try_from(min_select).unwrap_or(u8::MAX),
             max_select: u8::try_from(max_select).unwrap_or(u8::MAX),
             can_skip: min_select == 0,
-            ..Default::default()
+            post_effect: None,
+            picked: smallvec::SmallVec::new(),
         });
         let room = room_kind(&board);
         enter_live_combat(&mut rm, fight, &board, room);
@@ -2961,14 +2978,53 @@ impl AlphaDefect {
 
 /// The choice a turn's hook opens, by the select's `source_model`
 /// ([`source_norm`]ed): the hand selects the engine's turn-start hooks park
-/// (`card_select::TURN_START_*_SOURCES`, the encoder's `add_select_prompt`).
-fn turn_start_choice(source: &str) -> Option<sts2_core::ChoiceKind> {
-    use sts2_core::ChoiceKind as K;
+/// (`card_select::TURN_START_*_SOURCES`), with the origin the engine's own
+/// hook states for it (the C# command and prompt of that hook).
+fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::ChoiceOrigin)> {
+    use sts2_core::{
+        ChoiceKind as K, ChoiceOrigin as O, PowerKind, PromptKey, RelicKind, SelectMode,
+    };
     Some(match source {
-        "TOASTYMITTENS" | "TYRANNY" | "TYRANNYPOWER" => K::ExhaustFromHand,
-        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => K::DiscardFromHand,
-        "GAMBLINGCHIP" => K::DiscardFromHandAndDraw,
-        "ENTROPY" | "ENTROPYPOWER" => K::EntropyTransformInHand,
+        "TOASTYMITTENS" => (
+            K::ExhaustFromHand,
+            O::relic(
+                RelicKind::ToastyMittens,
+                SelectMode::FromHand,
+                PromptKey::ToExhaust,
+            ),
+        ),
+        "TYRANNY" | "TYRANNYPOWER" => (
+            K::ExhaustFromHand,
+            O::power(
+                PowerKind::Tyranny,
+                SelectMode::FromHand,
+                PromptKey::ToExhaust,
+            ),
+        ),
+        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => (
+            K::DiscardFromHand,
+            O::power(
+                PowerKind::ToolsOfTheTrade,
+                SelectMode::FromHandForDiscard,
+                PromptKey::ToDiscard,
+            ),
+        ),
+        "GAMBLINGCHIP" => (
+            K::DiscardFromHandAndDraw,
+            O::relic(
+                RelicKind::GamblingChip,
+                SelectMode::FromHandForDiscard,
+                PromptKey::Own,
+            ),
+        ),
+        "ENTROPY" | "ENTROPYPOWER" => (
+            K::EntropyTransformInHand,
+            O::power(
+                PowerKind::Entropy,
+                SelectMode::FromHand,
+                PromptKey::ToTransform,
+            ),
+        ),
         _ => return None,
     })
 }
@@ -3086,6 +3142,7 @@ mod tests {
         sts2_core::CombatState {
             pending_choice: Some(sts2_core::PendingChoice {
                 kind: sts2_core::ChoiceKind::CardSelect,
+                origin: sts2_core::ChoiceOrigin::LEGACY,
                 options: options
                     .iter()
                     .enumerate()
@@ -3101,7 +3158,8 @@ mod tests {
                 min_select: 1,
                 max_select: 1,
                 can_skip: false,
-                ..Default::default()
+                post_effect: None,
+                picked: smallvec::SmallVec::new(),
             }),
             ..Default::default()
         }

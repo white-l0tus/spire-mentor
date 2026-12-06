@@ -77,6 +77,12 @@ pub(crate) fn drink_liquid_memories(state: &mut CombatState, _target: Option<u8>
                 1,
                 1,
                 false,
+                // `LiquidMemories.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+                sts2_core::ChoiceOrigin::potion(
+                    sts2_core::potions::PotionKind::LiquidMemories,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

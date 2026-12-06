@@ -9237,6 +9237,7 @@ fn discard_from_hand_and_draw_duplicate_selection_draws_per_actual_discard() {
         0,
         5,
         true,
+        crate::ChoiceOrigin::LEGACY,
     );
 
     // The corpus selection verbatim: options 1, 3, 0, 0 (duplicate), 2 —

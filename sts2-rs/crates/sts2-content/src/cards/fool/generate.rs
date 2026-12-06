@@ -284,9 +284,11 @@ pub(crate) fn play_punch_of_joy(state: &mut CardCx<'_>, t: Option<CreatureUid>) 
 /// `LockedIn.cs`: `CardSelectCmd.FromCombatPile(Draw, 1, filter: Shoot tag)`,
 /// the pick to hand (the SecretWeapon shape).
 pub(crate) fn play_locked_in(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
-    crate::cards::colorless::helpers::move_card_from_draw_to_hand_where(state, |c| {
-        c.has_tag(sts2_core::cards::CardTag::Shoot)
-    });
+    crate::cards::colorless::helpers::move_card_from_draw_to_hand_where(
+        state,
+        sts2_core::cards::CardId::LockedIn,
+        |c| c.has_tag(sts2_core::cards::CardTag::Shoot),
+    );
     EffectResult::Resolved
 }
 
@@ -321,6 +323,12 @@ pub(crate) fn play_the_hermit(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -
             .collect();
         state.open_hand_choice(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::DiscardFromHand,
+            // `TheHermit.cs`: `FromHandForDiscard(prefs(DiscardSelectionPrompt), null, this)`.
+            origin: sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::TheHermit,
+                sts2_core::SelectMode::FromHandForDiscard,
+                sts2_core::PromptKey::ToDiscard,
+            ),
             options,
             min_select: 1,
             max_select: 1,

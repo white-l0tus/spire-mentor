@@ -43,6 +43,8 @@ pub(crate) fn play_discovery(state: &mut CombatState, _t: Option<CreatureUid>) -
         1,
         1,
         true,
+        // `Discovery.cs`: `FromChooseACardScreen`.
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
     );
     EffectResult::Resolved
 }

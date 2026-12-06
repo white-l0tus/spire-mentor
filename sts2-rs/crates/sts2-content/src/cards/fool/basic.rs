@@ -168,7 +168,7 @@ pub(crate) fn play_wah_ki(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> Eff
     // v0.114.0 `WahKi.cs`: then `CardSelectCmd.FromCombatPile(Discard, 1)`,
     // the pick to the top of the draw pile (the old Recall tail).
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
-        super::arrows::discard_pick_to_draw_top(state);
+        super::arrows::discard_pick_to_draw_top(state, sts2_core::cards::CardId::WahKi);
         return EffectResult::Resolved;
     }
     apply_to_player(state, PowerKind::EnergyNextTurn, 1);

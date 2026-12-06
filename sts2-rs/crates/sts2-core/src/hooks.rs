@@ -16183,6 +16183,12 @@ fn run_foregone_conclusion_select(
             sel,
             sel,
             false,
+            // `ForegoneConclusionPower.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt))`.
+            crate::ChoiceOrigin::power(
+                crate::PowerKind::ForegoneConclusion,
+                crate::SelectMode::FromCombatPile,
+                crate::PromptKey::Own,
+            ),
         );
     }
 }
@@ -21017,6 +21023,12 @@ fn after_shuffle_stratagem_post_walk(state: &mut CombatState) {
         sel,
         sel,
         false,
+        // `StratagemPower.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt))`.
+        crate::ChoiceOrigin::power(
+            crate::PowerKind::Stratagem,
+            crate::SelectMode::FromCombatPile,
+            crate::PromptKey::Own,
+        ),
     );
 }
 

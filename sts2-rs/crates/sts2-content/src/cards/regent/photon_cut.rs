@@ -20,7 +20,7 @@ pub(crate) fn play_photon_cut(
     // suspended Rust draw defers the put-back to the draw's resume, as in
     // Glimmer / ThinkingAhead (Regent loadout v0.107.1 1016).
     if let Some(pdr) = state.pending_draw_resume.as_mut() {
-        pdr.then_put_back_from_hand = true;
+        pdr.then_put_back_from_hand = Some(CardId::PhotonCut);
         return EffectResult::Resolved;
     }
     // Bead `sts2-rs-k2gai` (yc2d glimmer-mirror): pick a hand card,
@@ -40,7 +40,7 @@ pub(crate) fn play_photon_cut(
     // (CardSelectCmd.cs:713); `open_put_back_from_hand` does exactly that and
     // only surfaces the pick for 2+ cards (act23 Regent 1015: the lone card
     // stayed in hand behind a phantom select).
-    state.open_put_back_from_hand();
+    state.open_put_back_from_hand(CardId::PhotonCut);
     EffectResult::Resolved
 }
 

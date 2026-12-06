@@ -17,7 +17,7 @@ pub(crate) fn play_dagger_throw(
     let base = current_card_damage(state);
     let _ = deal_damage_player_to_enemy(state, t, base);
     let _ = sts2_core::cards::draw_via_state(state, 1);
-    request_discard_from_hand(state, 1);
+    request_discard_from_hand(state, 1, sts2_core::cards::CardId::DaggerThrow);
     EffectResult::Resolved
 }
 

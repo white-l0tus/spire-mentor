@@ -16,7 +16,7 @@ pub(crate) fn play_prepared(state: &mut CombatState, _t: Option<CreatureUid>) ->
     // UpgradeValueBy(1m)` → draw+discard 1 base / draw+discard 2 upgraded.
     let n = if current_card_upgraded(state) { 2 } else { 1 };
     let _ = sts2_core::cards::draw_via_state(state, n);
-    request_discard_from_hand(state, n as usize);
+    request_discard_from_hand(state, n as usize, sts2_core::cards::CardId::Prepared);
     EffectResult::Resolved
 }
 

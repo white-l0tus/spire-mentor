@@ -9387,6 +9387,7 @@ mod tests {
             enemy_side_replay: None,
             pending_choice: Some(crate::PendingChoice {
                 kind: crate::ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: Vec::new(),
                 min_select: 0,
                 max_select: 0,
@@ -9431,6 +9432,7 @@ mod tests {
             phase: crate::CombatPhase::PlayerPlayPhase,
             pending_choice: Some(crate::PendingChoice {
                 kind: crate::ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: Vec::new(),
                 min_select: 0,
                 max_select: 0,

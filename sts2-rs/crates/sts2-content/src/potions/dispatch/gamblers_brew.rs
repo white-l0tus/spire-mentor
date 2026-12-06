@@ -37,6 +37,12 @@ pub(crate) fn drink_gamblers_brew(state: &mut CombatState, _target: Option<u8>) 
         0,
         max,
         true,
+        // `GamblersBrew.cs`: `FromHandForDiscard(prefs(SelectionScreenPrompt), null, this)`.
+        sts2_core::ChoiceOrigin::potion(
+            sts2_core::potions::PotionKind::GamblersBrew,
+            sts2_core::SelectMode::FromHandForDiscard,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

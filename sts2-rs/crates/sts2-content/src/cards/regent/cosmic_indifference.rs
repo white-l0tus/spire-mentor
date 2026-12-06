@@ -62,7 +62,19 @@ pub(crate) fn play_cosmic_indifference(
             })
         })
         .collect();
-    state.request_card_choice(sts2_core::ChoiceKind::PutBack, options, 1, 1, false);
+    state.request_card_choice(
+        sts2_core::ChoiceKind::PutBack,
+        options,
+        1,
+        1,
+        false,
+        // `CosmicIndifference.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::CosmicIndifference,
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::Own,
+        ),
+    );
     EffectResult::Resolved
 }
 

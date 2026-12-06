@@ -369,6 +369,7 @@ pub(crate) fn knowledge_demon_before_hand_draw(state: &mut CombatState) -> bool 
 fn knowledge_demon_choice(options: Vec<crate::ChoiceOption>) -> crate::PendingChoice {
     crate::PendingChoice {
         kind: crate::ChoiceKind::MonsterCurseSelect,
+        origin: crate::ChoiceOrigin::CHOOSE_A_CARD,
         options,
         min_select: 1,
         max_select: 1,

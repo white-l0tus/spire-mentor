@@ -186,6 +186,7 @@ fn open_hand_choice_opens_nothing_once_the_combat_is_ending() {
     };
     state.open_hand_choice(sts2_core::PendingChoice {
         kind: sts2_core::ChoiceKind::ExhaustFromHand,
+        origin: sts2_core::ChoiceOrigin::LEGACY,
         options: vec![option(a), option(b)],
         min_select: 1,
         max_select: 1,

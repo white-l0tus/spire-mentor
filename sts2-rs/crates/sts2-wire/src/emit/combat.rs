@@ -4389,6 +4389,7 @@ mod tests {
                     1,
                     1,
                     false,
+                    sts2_core::ChoiceOrigin::LEGACY,
                 );
                 assert!(s.pending_choice.is_some());
                 assert_eq!(end_turn_live(&s).block, 6);

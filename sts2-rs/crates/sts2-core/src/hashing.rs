@@ -2492,6 +2492,7 @@ mod tests {
     fn pending_choice_deterministic_clone() {
         let pc = PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![opt(CardId::StrikeIronclad, false), opt(CardId::Bash, true)],
             min_select: 1,
             max_select: 2,
@@ -2750,6 +2751,7 @@ mod tests {
         let _ = rm.run_state.rng.rewards.next_int_exclusive(0, 100);
         rm.run_state.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![opt(CardId::Bash, true)],
             min_select: 1,
             max_select: 1,
@@ -2824,6 +2826,7 @@ mod tests {
         // Combat-side pending choice with option payload + pick progress.
         cs.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![
                 ChoiceOption {
                     card_id: CardId::StrikeIronclad,

@@ -796,7 +796,7 @@ fn fight_select_message(rm: &RunManager, seed: &str) -> Option<(String, Value)> 
     } else {
         usize::from(pc.min_select).min(max)
     };
-    let (potion, card) = fool_alphadefect_adapter::obs::choice_source(c);
+    let (potion, card) = play_source(c);
     // A turn hook's select names the hook (the mod's `source_model`: the
     // relic's or power's `Id.Entry`), as the encoder reads it.
     let hook = || {
@@ -1244,7 +1244,7 @@ fn main() {
                     // A choice the move opened (its card in play, its potion
                     // in use): a turn hook's choice is no plan's.
                     let move_opened = rm.combat.as_ref().is_some_and(|c| {
-                        let (potion, card) = fool_alphadefect_adapter::obs::choice_source(c);
+                        let (potion, card) = play_source(c);
                         potion.is_some() || card.is_some()
                     });
                     if trace.first() == Some(&opener) && move_opened {
@@ -1268,7 +1268,7 @@ fn main() {
                                             format!(
                                                 "{:?} {:?}",
                                                 pc.kind,
-                                                fool_alphadefect_adapter::obs::choice_source(
+                                                play_source(
                                                     rm.combat.as_ref().expect("fight")
                                                 )
                                             )
@@ -1649,4 +1649,22 @@ fn main() {
             ms[ms.len() - 1]
         );
     }
+}
+
+/// The mod's view of what opened a fight select: the potion in use and the
+/// card on top of the play pile, as `vocab` keys. (The encoder now reads the
+/// engine's `PendingChoice::origin`; the mod's `source_model` is still this.)
+fn play_source(st: &sts2_core::CombatState) -> (Option<&'static str>, Option<&'static str>) {
+    use fool_alphadefect_adapter::obs::vocab;
+    let potion = st
+        .pending_potion_hook_resume
+        .as_ref()
+        .map(|p| vocab::key(vocab::potion(p.kind)));
+    let card = st
+        .player
+        .play
+        .last()
+        .and_then(|&u| sts2_core::card_by_uid(&st.cards, u))
+        .map(|c| vocab::key(vocab::card(c.card_id)));
+    (potion, card)
 }

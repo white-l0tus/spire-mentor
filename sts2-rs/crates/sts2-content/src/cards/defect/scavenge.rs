@@ -47,6 +47,12 @@ pub(crate) fn play_scavenge(state: &mut CombatState, _t: Option<CreatureUid>) ->
             .collect();
         state.open_hand_choice(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::ExhaustFromHand,
+            // `Scavenge.cs`: `FromHand(prefs(ExhaustSelectionPrompt), null, this)`.
+            origin: sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::Scavenge,
+                sts2_core::SelectMode::FromHand,
+                sts2_core::PromptKey::ToExhaust,
+            ),
             options,
             min_select: 1,
             max_select: 1,

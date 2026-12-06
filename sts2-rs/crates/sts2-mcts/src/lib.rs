@@ -8930,6 +8930,7 @@ mod tests {
         };
         state.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: sts2_core::ChoiceOrigin::LEGACY,
             options: vec![
                 mk_opt(strike_uid, CardId::StrikeIronclad),
                 mk_opt(curse_uid, CardId::AscendersBane),
@@ -11320,7 +11321,10 @@ mod tests {
             options,
             min_select: 1,
             max_select: 1,
-            ..PendingChoice::default()
+            origin: sts2_core::ChoiceOrigin::LEGACY,
+            can_skip: false,
+            post_effect: None,
+            picked: Default::default(),
         });
         let actions = (0..3u8)
             .map(|i| Action::ResolveChoice {

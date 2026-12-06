@@ -84,6 +84,12 @@ pub(crate) fn play_sculpting_strike(
                 1,
                 1,
                 false,
+                // `SculptingStrike.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::SculptingStrike,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

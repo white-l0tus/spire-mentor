@@ -4352,8 +4352,18 @@ impl RunState {
                         source_pile: None,
                     })
                     .collect();
-                let opened =
-                    self.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false);
+                // `SmithRestSiteOption.cs`: `FromDeckForUpgrade(prefs(UpgradeSelectionPrompt, 1))`.
+                let opened = self.request_card_choice(
+                    crate::ChoiceKind::CardSelect,
+                    options,
+                    1,
+                    1,
+                    false,
+                    crate::ChoiceOrigin::unsourced(
+                        crate::SelectMode::FromDeckForUpgrade,
+                        crate::PromptKey::ToUpgrade,
+                    ),
+                );
                 if opened {
                     RestSiteActionOutcome::SmithAwaitingChoice
                 } else {
@@ -4679,6 +4689,7 @@ impl RunState {
         min_select: u8,
         max_select: u8,
         can_skip: bool,
+        origin: crate::ChoiceOrigin,
     ) -> bool {
         if options.is_empty() {
             return false;
@@ -4699,6 +4710,7 @@ impl RunState {
         let min_clamped = min_select.min(max_clamped);
         self.pending_choice = Some(crate::PendingChoice {
             kind,
+            origin,
             options,
             min_select: min_clamped,
             max_select: max_clamped,
@@ -4755,6 +4767,11 @@ impl RunState {
             max_count,
             max_count,
             false,
+            // `PaelsTooth.cs`: `FromDeckForRemoval(prefs(RemoveSelectionPrompt, Cards))`.
+            crate::ChoiceOrigin::unsourced(
+                crate::SelectMode::FromDeckForRemoval,
+                crate::PromptKey::ToRemove,
+            ),
         )
     }
 
@@ -6874,6 +6891,11 @@ impl RunState {
             count_u8,
             count_u8,
             false,
+            // `NewLeaf.cs`: `FromDeckForTransformation(prefs(TransformSelectionPrompt, Cards))`.
+            crate::ChoiceOrigin::unsourced(
+                crate::SelectMode::FromDeckForTransformation,
+                crate::PromptKey::ToTransform,
+            ),
         )
     }
 
@@ -8099,7 +8121,14 @@ mod tests {
                 source_pile: None,
             },
         ];
-        let opened = rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false);
+        let opened = rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(opened);
         let pc = rs.pending_choice.as_ref().expect("slot opened");
         assert_eq!(pc.options.len(), 3);
@@ -8115,7 +8144,14 @@ mod tests {
         use crate::cards::CardId;
         use crate::{ChoiceKind, ChoiceOption};
         let mut rs = RunState::default();
-        assert!(!rs.request_card_choice(ChoiceKind::CardSelect, vec![], 1, 1, false));
+        assert!(!rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            vec![],
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert!(rs.pending_choice.is_none());
 
         let opts = vec![ChoiceOption {
@@ -8124,9 +8160,23 @@ mod tests {
             card_uid: None,
             source_pile: None,
         }];
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts.clone(), 1, 1, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts.clone(),
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         // Second open is rejected.
-        assert!(!rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false));
+        assert!(!rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
     }
 
     /// Bead `sts2-rs-70anj.3.13`: `resolve_pending_card_choice` returns
@@ -8158,7 +8208,14 @@ mod tests {
                 source_pile: None,
             },
         ];
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
 
         // Out-of-range → None, slot still open.
         assert!(rs.resolve_pending_card_choice(&[7]).is_none());
@@ -8190,7 +8247,14 @@ mod tests {
                 })
                 .collect();
         // min=2, max=3.
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts, 2, 3, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            2,
+            3,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
 
         // Count below min.
         assert!(rs.resolve_pending_card_choice(&[0]).is_none());
@@ -8223,13 +8287,27 @@ mod tests {
         }];
 
         // can_skip = false → skip returns false, slot intact.
-        rs.request_card_choice(ChoiceKind::CardSelect, opts.clone(), 1, 1, false);
+        rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts.clone(),
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(!rs.skip_pending_card_choice());
         assert!(rs.pending_choice.is_some());
 
         // Resolve to clear, then re-open with can_skip = true.
         let _ = rs.resolve_pending_card_choice(&[0]);
-        rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, true);
+        rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(rs.skip_pending_card_choice());
         assert!(rs.pending_choice.is_none());
     }
@@ -10954,12 +11032,26 @@ mod tests {
         rs.master_deck.extend([anger_up, anger, strike]);
 
         let options: Vec<_> = rs.upgradable_deck_cards().into_iter().map(opt).collect();
-        assert!(rs.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false));
+        assert!(rs.request_card_choice(
+            crate::ChoiceKind::CardSelect,
+            options,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert_eq!(rs.card_select_option_deck_indices(), vec![Some(1), Some(2)]);
 
         rs.pending_choice = None;
         let options = vec![opt(CardId::StrikeIronclad)];
-        assert!(rs.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false));
+        assert!(rs.request_card_choice(
+            crate::ChoiceKind::CardSelect,
+            options,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert_eq!(rs.card_select_option_deck_indices(), vec![None]);
     }
 

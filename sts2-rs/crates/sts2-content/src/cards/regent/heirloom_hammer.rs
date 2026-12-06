@@ -92,6 +92,8 @@ pub(crate) fn play_heirloom_hammer(
                 1,
                 1,
                 false,
+                // pre-fix legacy attribution, removed by the next fix commit: the sourceless generated-card screen the adapter inferred.
+                sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
             );
             EffectResult::Resolved
         }

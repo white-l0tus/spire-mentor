@@ -1331,7 +1331,14 @@ fn request_card_choice_skip_path_is_noop() {
         card_uid: Some(h1),
         source_pile: Some(sts2_core::cards::PileKind::Hand),
     }];
-    state.request_card_choice(ChoiceKind::PutBack, opts, 0, 1, true);
+    state.request_card_choice(
+        ChoiceKind::PutBack,
+        opts,
+        0,
+        1,
+        true,
+        sts2_core::ChoiceOrigin::LEGACY,
+    );
     let acts = legal_actions(&state);
     // Expect: 1 single-pick action + 1 empty-selection skip.
     let has_skip = acts
@@ -1358,7 +1365,14 @@ fn request_card_choice_skip_path_is_noop() {
 #[test]
 fn request_card_choice_empty_options_no_choice_opened() {
     let mut state = CombatState::default();
-    state.request_card_choice(ChoiceKind::PutBack, Vec::new(), 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::PutBack,
+        Vec::new(),
+        1,
+        1,
+        false,
+        sts2_core::ChoiceOrigin::LEGACY,
+    );
     assert!(state.pending_choice.is_none());
 }
 

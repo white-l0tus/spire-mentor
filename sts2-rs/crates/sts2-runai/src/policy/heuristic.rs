@@ -623,7 +623,9 @@ mod tests {
             min_select: 0,
             max_select: 1,
             can_skip: true,
-            ..Default::default()
+            origin: sts2_core::ChoiceOrigin::LEGACY,
+            post_effect: None,
+            picked: Default::default(),
         });
 
         let actions = rm.get_available_actions();
