@@ -521,7 +521,7 @@ impl EventLogRow {
 
 /// The combat-scoped log itself. Lives on [`crate::TurnEvents`], so it is
 /// cloned with the state and travels across threads.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct EventLog {
     /// Recorded rows, in event order.
     rows: Vec<EventLogRow>,
@@ -558,6 +558,40 @@ impl PartialEq for EventLog {
 }
 
 impl Eq for EventLog {}
+
+/// Spare row capacity a clone of a recording log gets (see the `Clone` impl).
+const CLONE_ROW_HEADROOM: usize = 64;
+
+/// A clone of a RECORDING log reserves [`CLONE_ROW_HEADROOM`] spare rows.
+///
+/// The derived clone gives `rows` capacity == length, so the first row the
+/// clone records reallocated and copied the whole log a second time: the
+/// clone-then-step pattern (the AlphaDefect host's state copies, the Phase 0
+/// step benchmark) paid two full copies per action, and the reallocation was
+/// the largest single cost of a recording `RunManager::take_action`. A
+/// silent log never grows, so it clones exactly (an empty silent log, the
+/// search case, still clones without touching the heap). Capacity is not
+/// observable: contents, equality and `same_contents` are unchanged.
+impl Clone for EventLog {
+    fn clone(&self) -> Self {
+        let rows = if self.recording && self.rows.len() < MAX_ROWS {
+            let mut rows =
+                Vec::with_capacity((self.rows.len() + CLONE_ROW_HEADROOM).min(MAX_ROWS));
+            rows.extend_from_slice(&self.rows);
+            rows
+        } else {
+            self.rows.clone()
+        };
+        Self {
+            rows,
+            last_player_hit: self.last_player_hit,
+            open: self.open.clone(),
+            recording: self.recording,
+            dropped: self.dropped,
+            turn: self.turn,
+        }
+    }
+}
 
 impl EventLog {
     /// Is recording on?
@@ -1076,5 +1110,20 @@ mod tests {
         assert!(l.rows().is_empty());
         push(&mut l, strike());
         assert!(l.rows().is_empty(), "disarmed stays disarmed");
+    }
+
+    #[test]
+    fn a_recording_clone_has_headroom_and_the_same_contents() {
+        let mut l = log();
+        push(&mut l, strike());
+        push(&mut l, hit_on(4));
+        let c = l.clone();
+        assert!(c.same_contents(&l));
+        assert!(c.rows.capacity() >= l.rows().len() + CLONE_ROW_HEADROOM);
+        let silent = EventLog::default();
+        assert_eq!(silent.clone().rows.capacity(), 0, "a silent empty log clones without allocating");
+        let mut off = l.clone();
+        off.set_recording(false);
+        assert_eq!(off.clone().rows.capacity(), off.rows().len(), "a silent log clones exactly");
     }
 }
