@@ -1434,11 +1434,14 @@ fn kill_before_death(state: &mut CombatState, target: CreatureUid) {
 
 fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
     // A player action's kill (a hand play, a potion, or a card or parked
-    // Lost Lute walk resumed by an answer) that reshuffles during Gremlin
-    // Horn's draw can expose the dying target before its powers and move are
-    // retired (audit A-1).
+    // Lost Lute walk resumed by an answer) that reshuffles during an ON_KILL
+    // draw listener's draw (Gremlin Horn) can expose the dying target before
+    // its powers and move are retired (audit A-1).
     if state.combat_log.card_death_capture.is_some()
-        && state.relics.owns(crate::RelicKind::GremlinHorn)
+        && state
+            .relics
+            .owned_kinds()
+            .intersects(&crate::suspend_potential::ON_KILL_CONDUCTOR_RELICS)
         && state.player.draw.is_empty()
         && !state.player.discard.is_empty()
     {
@@ -1452,6 +1455,15 @@ fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_si
         state.combat_log.card_death_capture = state.enemy_side_capture.take();
         kill_after_death_powers(state, target, dead_side);
     } else {
+        if state.player.draw.is_empty()
+            && !state.player.discard.is_empty()
+            && state
+                .relics
+                .owned_kinds()
+                .intersects(&crate::suspend_potential::ON_KILL_CONDUCTOR_RELICS)
+        {
+            crate::combat_loop::audit_uncaptured_action_draw(state);
+        }
         kill_after_death_powers(state, target, dead_side);
         kill_relic_after_death(state, target, dead_side);
     }

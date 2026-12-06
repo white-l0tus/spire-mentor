@@ -65,13 +65,10 @@ pub enum SelectionOrder {
 /// [`crate::CombatState`] without growing it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HostProfile {
-    /// How a select opened inside a hook listener is shown.
-    ///
-    /// Declarative only for now: no code path reads it yet. The one in-place
-    /// capture the engine does today is gated by
-    /// [`Self::captures_in_place_selects`], which still keys on the game
-    /// version and the character (not on this field) to keep behaviour
-    /// bit-identical; Phase 1.4 moves that gate onto this field.
+    /// How a select opened inside a hook listener is shown. Read by
+    /// [`Self::captures_in_place_selects`] (Phase 1.4): `InPlace` captures a
+    /// player action's listener select for every character, `QueuedHook`
+    /// only for the Fool (its pre-profile behaviour).
     pub select: SelectSemantics,
     /// When the side turn start fires around a turn-start setup pick
     /// (formerly `RunState::host_defers_side_turn_start` /
@@ -155,21 +152,38 @@ impl HostProfile {
     }
 
     /// Can a select opened by a listener inside one player action be shown
-    /// in place, where the listener awaits it (audit A-1, A-2)? The
-    /// host-level half of [`crate::combat_loop`]'s `action_capture_possible`;
-    /// the listener half (Gremlin Horn / Centennial Puzzle with a reshuffle
-    /// grid armed, no capture already live) stays there.
+    /// in place, where the listener awaits it (audit A-1, A-2)? The host
+    /// half of [`crate::combat_loop`]'s `action_capture_possible`; the
+    /// listener half is the generated per-stage sets
+    /// ([`crate::suspend_potential::ACTION_CAPTURE`]).
     ///
-    /// Phase 1.3 only moves the condition here, unchanged: v0.114.0 or
-    /// later, and the Fool. It does not read [`Self::select`] yet, so both
-    /// profiles give the same answer as before. Phase 1.4 generalises it to
-    /// the generated suspend-potential listener sets
-    /// ([`crate::suspender_sets_generated`]) and the profile's
-    /// [`SelectSemantics`], for every character.
+    /// v0.114.0 or later (the AlphaDefect host's build), and:
+    /// - [`SelectSemantics::InPlace`] (the AlphaDefect host): every
+    ///   character. The host awaits the select in place whoever plays.
+    /// - [`SelectSemantics::QueuedHook`] ([`Self::GAME`]): the Fool only,
+    ///   as before the profile existed. The real game queues such a select
+    ///   (Phase 3); core tests and the live advisor that run the Fool under
+    ///   the default profile keep the capture they had.
     #[inline]
     #[must_use]
     pub fn captures_in_place_selects(self, state: &crate::CombatState) -> bool {
-        state.game_version >= crate::GameVersion::V0_114_0 && state.player.fool.is_some()
+        state.game_version >= crate::GameVersion::V0_114_0
+            && match self.select {
+                SelectSemantics::InPlace => true,
+                SelectSemantics::QueuedHook => state.player.fool.is_some(),
+            }
+    }
+
+    /// Does the enemy side capture a select opened by one of its draws and
+    /// answer it where it opened? Yes under every profile: C# runs monster
+    /// attacks' hooks under a `BlockingPlayerChoiceContext`
+    /// (`AttackCommand.cs:670`), which halts the enemy turn at the select in
+    /// the game and in the host alike (GH #1129). The host half of
+    /// [`crate::combat_loop`]'s `enemy_side_select_possible`.
+    #[inline]
+    #[must_use]
+    pub const fn captures_enemy_side_selects(self) -> bool {
+        true
     }
 }
 

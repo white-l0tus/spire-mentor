@@ -8601,12 +8601,22 @@ fn run_end_turn_step(state: &mut CombatState, phase: usize) -> StepResult {
     result
 }
 
-/// Can a player select open during the enemy side? Only an enemy-turn draw
-/// opens one: Hellraiser auto-playing a drawn Strike with a select, or a
-/// reshuffle's Stratagem grid.
+/// Can a player select open during the enemy side that the side's capture
+/// must answer in place? Only an enemy-turn draw opens one, through a DRAW-
+/// or SHUFFLE-stage opener of the generated sets
+/// ([`crate::suspend_potential::ENEMY_SIDE_CAPTURE`]: Hellraiser auto-playing
+/// a drawn Strike with a select, Stratagem's reshuffle grid); every enemy-side
+/// draw runs under the capture, whatever listener drew. A monster move's own
+/// select (Knowledge Demon) has its resume slot instead.
+///
+/// Order: the presence bitset test first (false in almost every state), then
+/// the host half, then the exact player-amount test.
+#[inline]
 pub(crate) fn enemy_side_select_possible(state: &CombatState) -> bool {
-    state.player_power_amount(crate::powers::PowerKind::Hellraiser) > 0
-        || state.after_shuffle_choice_listener_active()
+    let gate = &crate::suspend_potential::ENEMY_SIDE_CAPTURE;
+    gate.opener_present(state)
+        && state.host.captures_enemy_side_selects()
+        && gate.opener_active(state)
 }
 
 #[inline]
@@ -9456,30 +9466,53 @@ pub fn play_card(state: &mut CombatState, hand_index: u8, target: Option<u8>) ->
 
 /// Can a listener draw inside one player action open a select that
 /// AlphaDefect's host shows where the listener awaits it (audit A-1, A-2)?
-/// The draw reshuffles into Stratagem's grid, and the listener is Gremlin
-/// Horn's `AfterDeath` (a kill by a card, a potion, or the rest of a card or
-/// a parked Lost Lute walk resumed by an answer) or Centennial Puzzle's first
-/// `AfterDamageReceived` of the combat.
+/// Built on the generated per-stage sets
+/// ([`crate::suspend_potential::ACTION_CAPTURE`]): a SHUFFLE-stage opener
+/// (Stratagem's grid) is live and an ON_HIT / ON_KILL draw listener (Gremlin
+/// Horn's `AfterDeath` on a kill by a card, a potion, or the rest of a card or
+/// a parked Lost Lute walk resumed by an answer; Centennial Puzzle's first
+/// `AfterDamageReceived` of the combat) can still fire; the host awaits such a
+/// select in place ([`crate::HostProfile::captures_in_place_selects`]); and no
+/// capture is live already.
+///
+/// Turn-boundary listeners (Gambling Chip, Toasty Mittens, …) are not
+/// stages a player action runs, so they never arm it. Order: the two presence
+/// bitset tests first (false in almost every state), the exact tests last.
 #[inline]
 pub(crate) fn action_capture_possible(state: &CombatState) -> bool {
-    // The host / version / character half lives on `HostProfile` (Phase 1.3:
-    // moved there unchanged; Phase 1.4 generalises it to the generated
-    // suspend-potential listener sets for every character).
-    state.host.captures_in_place_selects(state)
+    let gate = &crate::suspend_potential::ACTION_CAPTURE;
+    gate.opener_present(state)
+        && gate.conductor_present(state)
+        && state.host.captures_in_place_selects(state)
         && state.enemy_side_capture.is_none()
         && state.combat_log.card_death_capture.is_none()
         && state.enemy_side_replay.is_none()
-        && (state.relics.owns(crate::RelicKind::GremlinHorn) || centennial_puzzle_ready(state))
-        && state.after_shuffle_choice_listener_active()
+        && gate.conductor_ready(state)
+        && gate.opener_active(state)
 }
 
-/// Centennial Puzzle has not drawn yet this combat (`Relic.counter == 0`).
-fn centennial_puzzle_ready(state: &CombatState) -> bool {
-    state.relics.owns(crate::RelicKind::CentennialPuzzle)
-        && state
-            .relics
-            .iter()
-            .any(|r| !r.is_melted && r.kind == crate::RelicKind::CentennialPuzzle && r.counter == 0)
+/// I-A3, player-action half (plan §5.1, Phase 1.4): an ON_HIT / ON_KILL draw
+/// listener is about to reshuffle in the middle of a player action, with a
+/// SHUFFLE opener live, and no capture is armed to answer the select where an
+/// in-place host (AlphaDefect's) awaits it. Called on the rare branch where
+/// the listener's draw can reshuffle; counts only, never changes the flow.
+///
+/// Counted under every profile, so a run whose profile does not capture
+/// (`SelectSemantics::QueuedHook`, which is also the pre-1.4 gate for every
+/// character but the Fool) shows the selects an in-place host would await;
+/// it is a violation only under `SelectSemantics::InPlace`.
+#[cold]
+#[inline(never)]
+pub(crate) fn audit_uncaptured_action_draw(state: &CombatState) {
+    if state.game_version >= crate::GameVersion::V0_114_0
+        && state.phase == CombatPhase::PlayerPlayPhase
+        && state.combat_log.card_death_capture.is_none()
+        && state.enemy_side_capture.is_none()
+        && state.enemy_side_replay.is_none()
+        && crate::suspend_potential::ACTION_CAPTURE.opener_active(state)
+    {
+        crate::parity_counters::bump(crate::parity_counters::Counter::UncapturedActionSelect);
+    }
 }
 
 /// Snapshot the state before a player action when [`action_capture_possible`].
@@ -18800,6 +18833,74 @@ mod tests {
     /// `Hook.AfterSideTurnEnd`; a reshuffle into a Stratagem pick holds the
     /// end-turn chain (the enemy turn) until the pick. Rust ran on with the
     /// pick open (loadout Necrobinder 1117 v0.111.0).
+    /// Phase 1.4: the capture gates are the generated per-stage sets plus the
+    /// host profile. The Fool keeps its capture under both profiles; the
+    /// AlphaDefect host's in-place semantics extends it to every character;
+    /// turn-boundary listeners never arm it.
+    #[test]
+    fn capture_gates_follow_stage_sets_and_host_profile() {
+        use std::num::NonZeroU32;
+        let relic = |id: u32, kind, counter| crate::Relic {
+            id: NonZeroU32::new(id).expect("nz"),
+            kind,
+            counter,
+            is_wax: false,
+            is_melted: false,
+        };
+        let with = |relics: &[crate::Relic], stratagem: bool, fool: bool| {
+            let mut state = state_for_end_turn_phase_one(0);
+            state.game_version = crate::GameVersion::V0_114_0;
+            for r in relics {
+                state.relics.push(r.clone());
+            }
+            if stratagem {
+                let pid = NonZeroU32::new(1).expect("nz");
+                state.powers.push(crate::Power {
+                    id: pid,
+                    kind: crate::PowerKind::Stratagem,
+                    amount: 1,
+                    counter: 0,
+                    applier: None,
+                    skip_next_tick: false,
+                });
+                state.player.powers.push(crate::PowerUid(pid));
+            }
+            if fool {
+                state.player.fool = Some(Box::default());
+            }
+            state
+        };
+        let horn = relic(100, crate::RelicKind::GremlinHorn, 0);
+        let fresh_puzzle = relic(101, crate::RelicKind::CentennialPuzzle, 0);
+        let used_puzzle = relic(101, crate::RelicKind::CentennialPuzzle, 1);
+        let chip = relic(102, crate::RelicKind::GamblingChip, 0);
+        let mittens = relic(103, crate::RelicKind::ToastyMittens, 0);
+
+        // The pre-1.4 Fool gate, under the default (game) profile.
+        let mut s = with(&[horn.clone()], true, true);
+        assert!(action_capture_possible(&s));
+        assert!(enemy_side_select_possible(&s));
+        s.game_version = crate::GameVersion::V0_111_0;
+        assert!(!action_capture_possible(&s));
+        assert!(action_capture_possible(&with(&[fresh_puzzle.clone()], true, true)));
+        assert!(!action_capture_possible(&with(&[used_puzzle.clone()], true, true)));
+        assert!(!action_capture_possible(&with(&[horn.clone()], false, true)));
+        // Turn-boundary-only listeners never arm a player action's capture.
+        let s = with(&[chip, mittens], true, true);
+        assert!(!action_capture_possible(&s));
+        assert!(enemy_side_select_possible(&s));
+        assert!(!enemy_side_select_possible(&with(&[horn.clone()], false, true)));
+
+        // Another character: only the host's in-place semantics captures.
+        let mut s = with(&[horn], true, false);
+        assert!(!action_capture_possible(&s));
+        s.host = crate::HostProfile::ALPHADEFECT_HOST;
+        assert!(action_capture_possible(&s));
+        let mut s = with(&[used_puzzle], true, false);
+        s.host = crate::HostProfile::ALPHADEFECT_HOST;
+        assert!(!action_capture_possible(&s));
+    }
+
     #[test]
     #[serial_test::serial(global_registry)]
     fn joss_paper_turn_end_draw_pick_holds_the_end_turn() {

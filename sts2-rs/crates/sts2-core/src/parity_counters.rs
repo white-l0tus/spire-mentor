@@ -15,7 +15,12 @@
 //!     the top of the Play pile.
 //!   - I-A3 [`Counter::UncapturedEnemySideSelect`]: a player select opened in
 //!     the enemy side while no capture was armed (the condition the enemy
-//!     side's `debug_assert!` guards).
+//!     side's `debug_assert!` guards). [`Counter::UncapturedActionSelect`]:
+//!     the player-action half (Phase 1.4), an ON_HIT / ON_KILL listener draw
+//!     about to reshuffle into Stratagem's grid mid-action under an in-place
+//!     host with no capture armed.
+//!   - P-6 cost meters (not invariants, [`Counter::is_invariant`]): capture
+//!     snapshot clones and selects captured.
 //! * **Boundary census** ([`BoundaryCensus`]): a pure check a harness runs on
 //!   each combat decision state (the engine never calls it). It counts I-A1
 //!   (follow-up effects parked past a handed-out select that the host would
@@ -42,6 +47,11 @@ pub enum Counter {
     SrcFallbackPlayLast,
     /// I-A3: player select opened in the enemy side without capture.
     UncapturedEnemySideSelect,
+    /// I-A3 (player action half, Phase 1.4): an ON_HIT / ON_KILL draw
+    /// listener reshuffles into a live SHUFFLE opener in the middle of a
+    /// player action while no capture is armed. Counted under every profile;
+    /// a violation under an in-place host (the census and Z-1 run one).
+    UncapturedActionSelect,
     /// P-6 (not an invariant): a player action armed an in-place capture
     /// (one whole-state snapshot clone).
     CaptureCloneAction,
@@ -53,9 +63,10 @@ pub enum Counter {
 
 impl Counter {
     /// Every counter, in index order.
-    pub const ALL: [Counter; 5] = [
+    pub const ALL: [Counter; 6] = [
         Counter::SrcFallbackPlayLast,
         Counter::UncapturedEnemySideSelect,
+        Counter::UncapturedActionSelect,
         Counter::CaptureCloneAction,
         Counter::CaptureCloneEnemySide,
         Counter::CaptureSelect,
@@ -65,7 +76,12 @@ impl Counter {
     /// to a P-6 cost meter.
     #[must_use]
     pub const fn is_invariant(self) -> bool {
-        matches!(self, Counter::SrcFallbackPlayLast | Counter::UncapturedEnemySideSelect)
+        matches!(
+            self,
+            Counter::SrcFallbackPlayLast
+                | Counter::UncapturedEnemySideSelect
+                | Counter::UncapturedActionSelect
+        )
     }
 
     /// Stable report name.
@@ -74,6 +90,7 @@ impl Counter {
         match self {
             Counter::SrcFallbackPlayLast => "id1_src_fallback_play_last",
             Counter::UncapturedEnemySideSelect => "ia3_uncaptured_enemy_side_select",
+            Counter::UncapturedActionSelect => "ia3_uncaptured_action_select",
             Counter::CaptureCloneAction => "p6_capture_clone_action",
             Counter::CaptureCloneEnemySide => "p6_capture_clone_enemy_side",
             Counter::CaptureSelect => "p6_capture_select",
@@ -337,10 +354,9 @@ pub struct BoundaryCensus {
     pub suspend_relic: u64,
     pub suspend_monster: u64,
     pub suspend_card: u64,
-    /// The hand-written capture gates today (subsets of the generated sets):
-    /// enemy-side capture (`Hellraiser` or `Stratagem`) and player-action
-    /// capture (v0.114.0 Fool + Gremlin Horn / unused Centennial Puzzle +
-    /// Stratagem).
+    /// The capture gates at the state (Phase 1.4: built on the generated
+    /// per-stage sets, [`crate::suspend_potential::ENEMY_SIDE_CAPTURE`] and
+    /// [`crate::suspend_potential::ACTION_CAPTURE`]).
     pub gate_enemy_side: u64,
     pub gate_action_capture: u64,
     /// Select states where no listener family was present: the select came
@@ -520,6 +536,7 @@ mod tests {
             [
                 ("id1_src_fallback_play_last", 2),
                 ("ia3_uncaptured_enemy_side_select", 1),
+                ("ia3_uncaptured_action_select", 0),
                 ("p6_capture_clone_action", 0),
                 ("p6_capture_clone_enemy_side", 0),
                 ("p6_capture_select", 0),
