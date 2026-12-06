@@ -9764,9 +9764,19 @@ pub(crate) fn with_action_capture_active<R>(
     out
 }
 
-/// [`play_card`] under an action capture: the play, then the capture's end.
-pub(crate) fn play_card_captured(state: &mut CombatState, hand_index: u8, target: Option<u8>) -> StepResult {
-    let result = play_card_unsurfaced(state, hand_index, target);
+/// [`play_card`] under an action capture: the play
+/// ([`play_card_captured_body`]), then the capture's end
+/// ([`play_card_captured_finish`]). `lib::run_captured_action` runs the two.
+pub(crate) fn play_card_captured_body(
+    state: &mut CombatState,
+    hand_index: u8,
+    target: Option<u8>,
+) -> StepResult {
+    play_card_unsurfaced(state, hand_index, target)
+}
+
+/// The end of a captured play: the capture's end, then the play's surfacing.
+pub(crate) fn play_card_captured_finish(state: &mut CombatState, result: StepResult) -> StepResult {
     let result = finish_action_capture(state, result);
     surface_after_play(state, result)
 }

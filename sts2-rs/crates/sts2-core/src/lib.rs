@@ -4171,7 +4171,7 @@ pub struct EnemySideCapture {
 /// host opens that select where the listener awaits it, in the middle of the
 /// action; Rust runs the action to the end, so it captures the state at the
 /// select and replays the action with the answer given inline.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CapturedAction {
     /// `Action::PlayCard` from the hand.
     PlayCard { hand_index: u8, target: Option<u8> },
@@ -12316,28 +12316,61 @@ fn drink_potion_capturing(
 /// `combat_loop::begin_action_capture`, or by an enemy-side replay rerunning
 /// it from its snapshot), then end the capture: a select a blocking listener
 /// draw opened inside the action becomes the state the player sees.
+///
+/// Under the frame drive the scope is a [`exec::Frame::ReplayScope`] (Phase
+/// 2.5, plan §3.1.4): the action is an unconverted body that runs whole in
+/// one step ([`captured_action_body`]), and the capture's end is the next
+/// ([`captured_action_finish`]).
 pub(crate) fn run_captured_action(state: &mut CombatState, action: &CapturedAction) -> StepResult {
+    if state.host.drive.frames() {
+        return exec::replay_scope_framed(state, action.clone());
+    }
+    let result = captured_action_body(state, action);
+    captured_action_finish(state, action, result)
+}
+
+/// The body of a captured action (`ReplayScope` stage `Body`): the action
+/// itself, its dormant capture armed.
+pub(crate) fn captured_action_body(state: &mut CombatState, action: &CapturedAction) -> StepResult {
     match action {
         CapturedAction::PlayCard { hand_index, target } => {
-            crate::combat_loop::play_card_captured(state, *hand_index, *target)
+            crate::combat_loop::play_card_captured_body(state, *hand_index, *target)
         }
         CapturedAction::DrinkPotion { potion_slot, target, ally } => {
-            let result = drink_potion(state, *potion_slot, *target, *ally);
-            crate::combat_loop::finish_action_capture(state, result)
+            drink_potion(state, *potion_slot, *target, *ally)
         }
         CapturedAction::ResolveChoice { selection, atomic: false } => {
             let result = resolve_choice_action(state, selection, /*flush_played=*/ true);
-            let result = end_combat_after_pick(state, result);
-            crate::combat_loop::finish_action_capture(state, result)
+            end_combat_after_pick(state, result)
         }
         CapturedAction::ResolveChoice { selection, atomic: true } => {
-            let result = match state.pending_choice.take() {
+            match state.pending_choice.take() {
                 Some(pc) => {
                     let result = resolve_choice_atomic(state, pc, selection, /*flush_played=*/ true);
                     end_combat_after_pick(state, result)
                 }
                 None => StepResult::Advanced,
-            };
+            }
+        }
+    }
+}
+
+/// The end of a captured action's scope (`ReplayScope` stage `Finish`): a
+/// select a listener draw opened inside the body becomes the state the
+/// player sees, then the play's or the atomic pick's surfacing.
+pub(crate) fn captured_action_finish(
+    state: &mut CombatState,
+    action: &CapturedAction,
+    result: StepResult,
+) -> StepResult {
+    match action {
+        CapturedAction::PlayCard { .. } => {
+            crate::combat_loop::play_card_captured_finish(state, result)
+        }
+        CapturedAction::DrinkPotion { .. } | CapturedAction::ResolveChoice { atomic: false, .. } => {
+            crate::combat_loop::finish_action_capture(state, result)
+        }
+        CapturedAction::ResolveChoice { atomic: true, .. } => {
             let result = crate::combat_loop::finish_action_capture(state, result);
             if surface_parked_hook_choice(state) {
                 return StepResult::PendingChoice;

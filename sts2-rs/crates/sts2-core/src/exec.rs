@@ -62,6 +62,13 @@
 //! [`TurnPhase`] per step, the phases a table of values
 //! ([`TurnPhase::END_TURN`]) instead of function pointers.
 //!
+//! `ReplayScope` (Phase 2.5, plan §3.1.4) is the fallback for a body not
+//! yet in segments: a player action run under its dormant capture
+//! (`lib::run_captured_action`), the action whole in a `Body` step and the
+//! capture's end in a `Finish` step. The scope and the capture points are
+//! the pre-Phase-2 ones; narrowing the scope from the action to one body
+//! moves the capture point and is left for the lockstep-checked change.
+//!
 //! # Parked walks (Phase 2.2)
 //!
 //! A walk whose listener surfaced a select is the one continuation that
@@ -390,6 +397,21 @@ pub enum Frame {
     /// The turn-boundary chain (`combat_loop::end_turn_dispatch_from`): the
     /// phase to run next. Returns the chain's `StepResult`.
     Turn { phase: TurnPhase },
+    /// A player action under its dormant capture
+    /// (`lib::run_captured_action`, plan §3.1.4 replay fallback): the action
+    /// is the topmost of `ExecStack` `scopes`. `Body` runs the unconverted
+    /// action whole; `Finish` ends the capture with the body's `result`
+    /// code. Returns the action's `StepResult`.
+    ReplayScope { stage: ScopeStage, result: u8 },
+}
+
+/// Where a `ReplayScope` frame stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScopeStage {
+    /// The action's body.
+    Body,
+    /// The capture's end.
+    Finish,
 }
 
 const _: () = assert!(
@@ -445,6 +467,8 @@ struct ExecAux {
     /// The return register of the `Damage` frame that popped last (a
     /// transient, like `ExecStack::ret`).
     damage_out: Option<DamageOutcome>,
+    /// The actions of the `ReplayScope` frames, a stack.
+    scopes: Vec<crate::CapturedAction>,
 }
 
 impl ExecAux {
@@ -456,6 +480,7 @@ impl ExecAux {
             && self.move_buf.is_empty()
             && self.damages.is_empty()
             && self.damage_out.is_none()
+            && self.scopes.is_empty()
     }
 }
 
@@ -535,6 +560,7 @@ impl ExecStack {
             a.move_buf.clear();
             a.damages.clear();
             a.damage_out = None;
+            a.scopes.clear();
         }
         self.trim();
         self.ret = 0;
@@ -735,6 +761,18 @@ impl ExecStack {
     fn pop_damage_returning(&mut self, out: DamageOutcome) {
         self.aux_mut().damage_out = Some(out);
         self.pop_returning(0);
+    }
+
+    /// Take the topmost `ReplayScope` action out (its frame is stepping).
+    #[inline]
+    fn pop_scope(&mut self) -> crate::CapturedAction {
+        let a = self
+            .aux
+            .as_deref_mut()
+            .and_then(|a| a.scopes.pop())
+            .expect("ReplayScope frame without its action");
+        self.trim();
+        a
     }
 
     /// Take the damage return register (see [`Self::take_ret`]).
@@ -971,6 +1009,28 @@ pub fn step(st: &mut CombatState) {
             });
         }
         Frame::Damage { stage } => damage_step(st, stage),
+        Frame::ReplayScope {
+            stage: ScopeStage::Body,
+            ..
+        } => {
+            let action = st.exec.pop_scope();
+            let r = crate::captured_action_body(st, &action);
+            st.exec.aux_mut().scopes.push(action);
+            st.exec.set_top(Frame::ReplayScope {
+                stage: ScopeStage::Finish,
+                result: u8::try_from(step_result_code(r)).unwrap_or(u8::MAX),
+            });
+        }
+        Frame::ReplayScope {
+            stage: ScopeStage::Finish,
+            result,
+        } => {
+            let action = st.exec.pop_scope();
+            let r = crate::captured_action_finish(st, &action, step_result_of(u32::from(result)));
+            // A captured select replaced the state: its stack is empty and
+            // this pops nothing.
+            st.exec.pop_returning(step_result_code(r));
+        }
         Frame::Turn { phase } => match crate::combat_loop::turn_phase_step(st, phase) {
             // A stop, including an enemy-side capture that replaced the
             // state (its stack is empty then, so this pops nothing).
@@ -1192,6 +1252,22 @@ pub(crate) fn turn_framed(st: &mut CombatState, first: TurnPhase) -> StepResult 
     step_result_of(st.exec.take_ret())
 }
 
+/// Frame drive of a captured player action (`lib::run_captured_action`).
+pub(crate) fn replay_scope_framed(
+    st: &mut CombatState,
+    action: crate::CapturedAction,
+) -> StepResult {
+    let base = st.exec.depth();
+    st.exec.aux_mut().scopes.push(action);
+    st.exec.push(Frame::ReplayScope {
+        stage: ScopeStage::Body,
+        result: 0,
+    });
+    fuzz::note_push(st, base, fuzz::Kind::ReplayScope);
+    run_to(st, base);
+    step_result_of(st.exec.take_ret())
+}
+
 /// Frame drive of one `Kill` (`damage::run_kill`).
 pub(crate) fn kill_framed(st: &mut CombatState, k: KillCursor) {
     let base = st.exec.depth();
@@ -1379,6 +1455,7 @@ pub mod fuzz {
         Damage = 4,
         Kill = 5,
         Turn = 6,
+        ReplayScope = 7,
     }
 
     std::thread_local! {
@@ -1578,6 +1655,15 @@ pub mod fuzz {
         parity_counters::restore(saved);
         bump_n(Counter::ExecPathMismatch, bad);
         (1, bad)
+    }
+
+    /// Z-2 / I-A4 for `Frame::ReplayScope` (Phase 2.5): each hand play run
+    /// under an action capture (a live Stratagem grid with an ON_KILL /
+    /// ON_HIT draw listener), stopped inside its body's frames and between
+    /// the body and the capture's end. Returns `(scopes tried, mismatching
+    /// stops)`.
+    pub fn z2_scope(st: &CombatState) -> (u32, u32) {
+        z2_hand_plays(st, Kind::ReplayScope, "z2 scope")
     }
 
     /// Z-2 / I-A4 for `Frame::Turn` (Phase 2.4): the turn-boundary chain
