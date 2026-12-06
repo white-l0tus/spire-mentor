@@ -32,6 +32,7 @@
 use std::cell::Cell;
 
 pub use crate::suspender_sets_generated::*;
+use crate::suspend_potential::{opener_potential, suspend_potential, SuspendStages};
 use crate::CombatState;
 
 /// An always-on invariant counter. See the module docs.
@@ -41,14 +42,31 @@ pub enum Counter {
     SrcFallbackPlayLast,
     /// I-A3: player select opened in the enemy side without capture.
     UncapturedEnemySideSelect,
+    /// P-6 (not an invariant): a player action armed an in-place capture
+    /// (one whole-state snapshot clone).
+    CaptureCloneAction,
+    /// P-6: an enemy side armed its capture (one snapshot clone).
+    CaptureCloneEnemySide,
+    /// P-6: a capture caught an open select (one more whole-state clone).
+    CaptureSelect,
 }
 
 impl Counter {
     /// Every counter, in index order.
-    pub const ALL: [Counter; 2] = [
+    pub const ALL: [Counter; 5] = [
         Counter::SrcFallbackPlayLast,
         Counter::UncapturedEnemySideSelect,
+        Counter::CaptureCloneAction,
+        Counter::CaptureCloneEnemySide,
+        Counter::CaptureSelect,
     ];
+
+    /// An invariant counter (I-*: should stay at its baseline), as opposed
+    /// to a P-6 cost meter.
+    #[must_use]
+    pub const fn is_invariant(self) -> bool {
+        matches!(self, Counter::SrcFallbackPlayLast | Counter::UncapturedEnemySideSelect)
+    }
 
     /// Stable report name.
     #[must_use]
@@ -56,6 +74,9 @@ impl Counter {
         match self {
             Counter::SrcFallbackPlayLast => "id1_src_fallback_play_last",
             Counter::UncapturedEnemySideSelect => "ia3_uncaptured_enemy_side_select",
+            Counter::CaptureCloneAction => "p6_capture_clone_action",
+            Counter::CaptureCloneEnemySide => "p6_capture_clone_enemy_side",
+            Counter::CaptureSelect => "p6_capture_select",
         }
     }
 }
@@ -63,7 +84,7 @@ impl Counter {
 const N: usize = Counter::ALL.len();
 
 thread_local! {
-    static COUNTS: [Cell<u64>; N] = const { [Cell::new(0), Cell::new(0)] };
+    static COUNTS: [Cell<u64>; N] = const { [const { Cell::new(0) }; N] };
 }
 
 /// Count one occurrence of `c` on this thread.
@@ -252,32 +273,35 @@ fn awaited_at_choice(state: &CombatState) -> [(&'static str, bool); 20] {
     out
 }
 
+/// Every stage but the turn boundaries.
+const NON_TURN_BOUNDARY: u8 = SuspendStages::ALL.0 & !SuspendStages::TURN_BOUNDARY.0;
+const IN_ACTION_POWERS: crate::PowerKindSet =
+    crate::suspend_potential::powers_in(&SUSPENDER_POWERS_BY_STAGE, NON_TURN_BOUNDARY);
+const IN_ACTION_RELICS: crate::RelicKindSet =
+    crate::suspend_potential::relics_in(&SUSPENDER_RELICS_BY_STAGE, NON_TURN_BOUNDARY);
+
 /// Some listener that can open a select inside a card play, a potion or an
-/// enemy move is present: [`SUSPENDER_ACTION_POWERS`],
-/// [`SUSPENDER_ACTION_RELICS`] (Centennial Puzzle only before its first
-/// draw of the combat), a monster or a card listener. Turn-boundary-only
-/// listeners (Gambling Chip, Toasty Mittens, Entropy, …) are left out.
+/// enemy move is present: a power or relic listener with a hook outside the
+/// turn-boundary stage (a once-per-combat relic only before it fires,
+/// [`crate::suspend_potential::relic_listener_spent`]), a monster or a card
+/// listener. Turn-boundary-only listeners (Gambling Chip, Toasty Mittens,
+/// Entropy, …) are left out. The Phase 0 census metric, kept as defined
+/// then; [`crate::suspend_potential::suspend_potential`] is the per-stage
+/// view.
 #[must_use]
 pub fn suspend_in_action(state: &CombatState, src: SuspendSources) -> bool {
     if src.0 & (SuspendSources::MONSTER | SuspendSources::CARD) != 0
-        || state
-            .powers
-            .present_kinds()
-            .intersects(&SUSPENDER_ACTION_POWERS)
+        || state.powers.present_kinds().intersects(&IN_ACTION_POWERS)
     {
         return true;
     }
     let owned = state.relics.owned_kinds();
-    if !owned.intersects(&SUSPENDER_ACTION_RELICS) {
-        return false;
-    }
-    SUSPENDER_ACTION_RELIC_LIST
-        .iter()
-        .any(|&k| k != crate::RelicKind::CentennialPuzzle && owned.contains(k))
-        || state
-            .relics
-            .iter()
-            .any(|r| !r.is_melted && r.kind == crate::RelicKind::CentennialPuzzle && r.counter == 0)
+    owned.intersects(&IN_ACTION_RELICS)
+        && SUSPENDER_RELIC_LIST.iter().any(|&k| {
+            IN_ACTION_RELICS.contains(k)
+                && owned.contains(k)
+                && !crate::suspend_potential::relic_listener_spent(state, k)
+        })
 }
 
 /// Counts over a set of combat decision states. Feed each state the player
@@ -330,6 +354,15 @@ pub struct BoundaryCensus {
     /// Whether the current combat has had such a state yet.
     cur_any: bool,
     cur_in_action: bool,
+    /// Phase 1.4 per-stage suspend potential: states where some listener
+    /// (any role / openers only) of stage `i` is present
+    /// ([`suspend_potential`], [`opener_potential`], card listeners included).
+    pub stage_listener: [u64; SUSPEND_STAGE_COUNT],
+    pub stage_opener: [u64; SUSPEND_STAGE_COUNT],
+    /// States with a listener at a stage a player action runs
+    /// ([`SuspendStages::PLAYER_ACTION`]), any role / openers only.
+    pub player_action_listener: u64,
+    pub player_action_opener: u64,
     /// States per present suspender power / relic kind.
     pub by_power: Vec<(crate::PowerKind, u64)>,
     pub by_relic: Vec<(crate::RelicKind, u64)>,
@@ -388,6 +421,19 @@ impl BoundaryCensus {
             self.cur_in_action = true;
             self.combats_suspend_in_action += 1;
         }
+        let cards = if src.0 & SuspendSources::CARD != 0 {
+            SuspendStages::CARD_LISTENERS
+        } else {
+            SuspendStages::NONE
+        };
+        let st = suspend_potential(state).union(cards);
+        let op = opener_potential(state).union(cards);
+        for i in 0..SUSPEND_STAGE_COUNT {
+            self.stage_listener[i] += u64::from(st.has_index(i));
+            self.stage_opener[i] += u64::from(op.has_index(i));
+        }
+        self.player_action_listener += u64::from(st.intersects(SuspendStages::PLAYER_ACTION));
+        self.player_action_opener += u64::from(op.intersects(SuspendStages::PLAYER_ACTION));
         self.suspend_power += u64::from(src.0 & SuspendSources::POWER != 0);
         self.suspend_relic += u64::from(src.0 & SuspendSources::RELIC != 0);
         self.suspend_monster += u64::from(src.0 & SuspendSources::MONSTER != 0);
@@ -435,6 +481,12 @@ impl BoundaryCensus {
         self.gate_enemy_side += other.gate_enemy_side;
         self.gate_action_capture += other.gate_action_capture;
         self.choice_without_suspend += other.choice_without_suspend;
+        for i in 0..SUSPEND_STAGE_COUNT {
+            self.stage_listener[i] += other.stage_listener[i];
+            self.stage_opener[i] += other.stage_opener[i];
+        }
+        self.player_action_listener += other.player_action_listener;
+        self.player_action_opener += other.player_action_opener;
         for (a, b) in self.ia1_by_kind.iter_mut().zip(&other.ia1_by_kind) {
             a.1 += b.1;
         }
@@ -467,7 +519,10 @@ mod tests {
             snapshot(),
             [
                 ("id1_src_fallback_play_last", 2),
-                ("ia3_uncaptured_enemy_side_select", 1)
+                ("ia3_uncaptured_enemy_side_select", 1),
+                ("p6_capture_clone_action", 0),
+                ("p6_capture_clone_enemy_side", 0),
+                ("p6_capture_select", 0),
             ]
         );
         reset();

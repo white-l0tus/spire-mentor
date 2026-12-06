@@ -102,6 +102,10 @@ pub mod damage_trace;
 #[rustfmt::skip]
 pub mod suspender_sets_generated;
 
+// Per-stage suspend potential over the generated sets and the in-place
+// capture gates built on it (plan §3.1.3, Phase 1.4).
+pub mod suspend_potential;
+
 // Phase 0 parity-safe refactoring: always-on invariant counters (I-D1, I-A3)
 // and the harness-run decision-boundary census (I-A1, I-A2, suspend
 // potential). Behaviour-neutral; see the module docs.
@@ -1450,6 +1454,19 @@ impl RelicKindSet {
     #[must_use]
     pub fn intersects(&self, other: &RelicKindSet) -> bool {
         self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
+    }
+
+    /// `self` plus every kind in `other`, in const context (as
+    /// [`PowerKindSet::union`]).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        let mut words = self.words;
+        let mut i = 0;
+        while i < RELIC_KIND_WORDS {
+            words[i] |= other.words[i];
+            i += 1;
+        }
+        Self { words }
     }
 
     /// The kinds of the non-melted relics in `relics` — exactly the kinds

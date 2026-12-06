@@ -92,42 +92,142 @@ pub const SUSPENDER_ENCHANTMENTS: &[EnchantmentId] = &[
     EnchantmentId::Imbued,
 ];
 
-/// The PowerKind listeners above with a hook outside the turn boundaries
-/// (turn start, hand draw, auto pre/post play phases, side turn end): those
-/// that can open a select inside a card play, a potion or an enemy move.
-pub const SUSPENDER_ACTION_POWER_LIST: &[PowerKind] = &[
-    PowerKind::DarkEmbrace,
-    PowerKind::Hellraiser,
-    PowerKind::ImitationLearning,
-    PowerKind::Iteration,
-    PowerKind::LostLute,
-    PowerKind::Motif,
-    PowerKind::Pagestorm,
-    PowerKind::Stratagem,
-    PowerKind::Vicious,
-];
-
-/// The RelicKind listeners above with a hook outside the turn boundaries
-/// (turn start, hand draw, auto pre/post play phases, side turn end): those
-/// that can open a select inside a card play, a potion or an enemy move.
-pub const SUSPENDER_ACTION_RELIC_LIST: &[RelicKind] = &[
-    RelicKind::CentennialPuzzle,
-    RelicKind::GamePiece,
-    RelicKind::GremlinHorn,
-    RelicKind::IronClub,
-    RelicKind::UnceasingTop,
-];
-
 /// [`SUSPENDER_POWER_LIST`] as a presence mask.
 pub const SUSPENDER_POWERS: PowerKindSet = PowerKindSet::from_kinds(SUSPENDER_POWER_LIST);
 /// [`SUSPENDER_RELIC_LIST`] as an owned-kind mask.
 pub const SUSPENDER_RELICS: RelicKindSet = RelicKindSet::from_kinds(SUSPENDER_RELIC_LIST);
-/// [`SUSPENDER_ACTION_POWER_LIST`] as a presence mask.
-pub const SUSPENDER_ACTION_POWERS: PowerKindSet =
-    PowerKindSet::from_kinds(SUSPENDER_ACTION_POWER_LIST);
-/// [`SUSPENDER_ACTION_RELIC_LIST`] as an owned-kind mask.
-pub const SUSPENDER_ACTION_RELICS: RelicKindSet =
-    RelicKindSet::from_kinds(SUSPENDER_ACTION_RELIC_LIST);
+
+// ---- Per-stage view (plan §3.1.3, Phase 1.4) ----
+//
+// A listener is in stage S's set when one of its hooks of stage S calls a
+// scanned command; an *opener* there when that hook opens a select itself
+// (`CardSelectCmd`) or auto-plays a card (`CardCmd.AutoPlay`,
+// `CardPileCmd.AutoPlayFromDrawPile`). A listener that only draws opens a
+// select only through a DRAW- or SHUFFLE-stage opener (a reshuffle grid,
+// a drawn card auto-played).
+
+/// Number of hook stages.
+pub const SUSPEND_STAGE_COUNT: usize = 7;
+/// Stage bit 0: a side's turn start / end, hand draw, the auto pre/post play phases.
+/// Hooks: AfterPlayerTurnStart, AfterPlayerTurnStartEarly, AfterPlayerTurnStartLate, BeforeHandDraw, BeforeHandDrawLate, AfterModifyingHandDraw, BeforeSideTurnStart, AfterSideTurnStart, AfterSideTurnStartLate, BeforeSideTurnEndVeryEarly, BeforeSideTurnEndEarly, BeforeSideTurnEnd, AfterSideTurnEnd, AfterSideTurnEndLate, AfterTakingExtraTurn, AfterAutoPrePlayPhaseEntered, AfterAutoPrePlayPhaseEnteredEarly, AfterAutoPrePlayPhaseEnteredLate, AfterAutoPostPlayPhaseEntered, AfterEnergyReset, AfterEnergyResetLate, AfterBlockCleared, AfterPreventingBlockClear, BeforeFlush, BeforeFlushLate, AfterFlush, BeforeCombatStart, BeforeCombatStartLate.
+pub const STAGE_TURN_BOUNDARY: u8 = 1 << 0;
+/// Stage bit 1: inside a card play, a potion or another action's effects.
+/// Hooks: BeforeCardPlayed, BeforeCardAutoPlayed, AfterCardPlayed, AfterCardPlayedLate, AfterCardExhausted, AfterCardDiscarded, AfterCardChangedPiles, AfterCardChangedPilesLate, AfterCardEnteredCombat, AfterCardGeneratedForCombat, AfterHandEmptied, BeforePowerAmountChanged, AfterPowerAmountChanged, AfterModifyingPowerAmountGiven, AfterModifyingPowerAmountReceived, BeforePotionUsed, AfterPotionUsed, AfterPotionDiscarded, AfterPotionProcured, BeforeBlockGained, AfterBlockGained, AfterModifyingBlockAmount, AfterEnergySpent, AfterModifyingEnergyGain, AfterModifyingCardPlayCount, AfterModifyingCardPlayResultLocation, AfterOrbChanneled, AfterOrbEvoked, AfterModifyingOrbPassiveTriggerCount, AfterStarsGained, AfterStarsSpent, AfterSummon, AfterOstyRevived, AfterForge, AfterArrowShot, AfterArrowImpaled, AfterArrowDislodged, BeforeAttack, AfterAttack, AfterCreatureAddedToCombat, AfterPreventingDraw, AfterTargetingBlockedVfx.
+pub const STAGE_IN_ACTION: u8 = 1 << 1;
+/// Stage bit 2: per drawn card, in any draw (an action's, the hand draw, the enemy side's).
+/// Hooks: AfterCardDrawnEarly, AfterCardDrawn.
+pub const STAGE_DRAW: u8 = 1 << 2;
+/// Stage bit 3: a draw's reshuffle of the discard pile.
+/// Hooks: AfterShuffle.
+pub const STAGE_SHUFFLE: u8 = 1 << 3;
+/// Stage bit 4: a hit: damage received or given.
+/// Hooks: BeforeDamageReceived, AfterDamageReceived, AfterDamageReceivedLate, AfterDamageGiven, AfterModifyingDamageAmount, AfterBlockBroken, AfterCurrentHpChanged, AfterModifyingHpLostBeforeOsty, AfterModifyingHpLostAfterOsty.
+pub const STAGE_ON_HIT: u8 = 1 << 4;
+/// Stage bit 5: a death.
+/// Hooks: BeforeDeath, AfterDeath, AfterDiedToDoom, AfterPreventingDeath.
+pub const STAGE_ON_KILL: u8 = 1 << 5;
+/// Stage bit 6: a monster's move body (the enemy side).
+/// Hooks: (move bodies).
+pub const STAGE_MONSTER_MOVE: u8 = 1 << 6;
+/// Stage names, by bit index.
+pub const SUSPEND_STAGE_NAMES: [&str; SUSPEND_STAGE_COUNT] = [
+    "turn_boundary",
+    "in_action",
+    "draw",
+    "shuffle",
+    "on_hit",
+    "on_kill",
+    "monster_move",
+];
+
+/// PowerKind listeners by stage bit index.
+pub const SUSPENDER_POWER_LISTS_BY_STAGE: [&[PowerKind]; SUSPEND_STAGE_COUNT] = [
+    &[PowerKind::DarkEmbrace, PowerKind::Entropy, PowerKind::ForegoneConclusion, PowerKind::Mayhem, PowerKind::Simpleton, PowerKind::Stampede, PowerKind::ToolsOfTheTrade, PowerKind::Tyranny], // turn_boundary
+    &[PowerKind::DarkEmbrace, PowerKind::ImitationLearning, PowerKind::LostLute, PowerKind::Motif, PowerKind::Vicious], // in_action
+    &[PowerKind::Hellraiser, PowerKind::Iteration, PowerKind::Pagestorm], // draw
+    &[PowerKind::Stratagem], // shuffle
+    &[], // on_hit
+    &[], // on_kill
+    &[], // monster_move
+];
+/// [`SUSPENDER_POWER_LISTS_BY_STAGE`] as masks.
+pub const SUSPENDER_POWERS_BY_STAGE: [PowerKindSet; SUSPEND_STAGE_COUNT] = [
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[0]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[1]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[2]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[3]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[4]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[5]),
+    PowerKindSet::from_kinds(SUSPENDER_POWER_LISTS_BY_STAGE[6]),
+];
+
+/// PowerKind openers (select / auto-play commands) by stage bit index.
+pub const SUSPENDER_OPENER_POWER_LISTS_BY_STAGE: [&[PowerKind]; SUSPEND_STAGE_COUNT] = [
+    &[PowerKind::Entropy, PowerKind::ForegoneConclusion, PowerKind::Mayhem, PowerKind::Simpleton, PowerKind::Stampede, PowerKind::ToolsOfTheTrade, PowerKind::Tyranny], // turn_boundary
+    &[PowerKind::ImitationLearning, PowerKind::LostLute], // in_action
+    &[PowerKind::Hellraiser], // draw
+    &[PowerKind::Stratagem], // shuffle
+    &[], // on_hit
+    &[], // on_kill
+    &[], // monster_move
+];
+/// [`SUSPENDER_OPENER_POWER_LISTS_BY_STAGE`] as masks.
+pub const SUSPENDER_OPENER_POWERS_BY_STAGE: [PowerKindSet; SUSPEND_STAGE_COUNT] = [
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[0]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[1]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[2]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[3]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[4]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[5]),
+    PowerKindSet::from_kinds(SUSPENDER_OPENER_POWER_LISTS_BY_STAGE[6]),
+];
+
+/// RelicKind listeners by stage bit index.
+pub const SUSPENDER_RELIC_LISTS_BY_STAGE: [&[RelicKind]; SUSPEND_STAGE_COUNT] = [
+    &[RelicKind::ChoicesParadox, RelicKind::GamblingChip, RelicKind::HistoryCourse, RelicKind::ToastyMittens, RelicKind::Toolbox, RelicKind::WhisperingEarring], // turn_boundary
+    &[RelicKind::GamePiece, RelicKind::IronClub, RelicKind::UnceasingTop], // in_action
+    &[], // draw
+    &[], // shuffle
+    &[RelicKind::CentennialPuzzle], // on_hit
+    &[RelicKind::GremlinHorn], // on_kill
+    &[], // monster_move
+];
+/// [`SUSPENDER_RELIC_LISTS_BY_STAGE`] as masks.
+pub const SUSPENDER_RELICS_BY_STAGE: [RelicKindSet; SUSPEND_STAGE_COUNT] = [
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[0]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[1]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[2]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[3]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[4]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[5]),
+    RelicKindSet::from_kinds(SUSPENDER_RELIC_LISTS_BY_STAGE[6]),
+];
+
+/// RelicKind openers (select / auto-play commands) by stage bit index.
+pub const SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE: [&[RelicKind]; SUSPEND_STAGE_COUNT] = [
+    &[RelicKind::ChoicesParadox, RelicKind::GamblingChip, RelicKind::HistoryCourse, RelicKind::ToastyMittens, RelicKind::Toolbox, RelicKind::WhisperingEarring], // turn_boundary
+    &[], // in_action
+    &[], // draw
+    &[], // shuffle
+    &[], // on_hit
+    &[], // on_kill
+    &[], // monster_move
+];
+/// [`SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE`] as masks.
+pub const SUSPENDER_OPENER_RELICS_BY_STAGE: [RelicKindSet; SUSPEND_STAGE_COUNT] = [
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[0]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[1]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[2]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[3]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[4]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[5]),
+    RelicKindSet::from_kinds(SUSPENDER_OPENER_RELIC_LISTS_BY_STAGE[6]),
+];
+
+/// Stages of the [`SUSPENDER_MONSTERS`] listeners.
+pub const SUSPENDER_MONSTER_STAGES: u8 = 0x40;
+/// Stages of the [`SUSPENDER_CARDS`] and [`SUSPENDER_ENCHANTMENTS`] listeners.
+pub const SUSPENDER_CARD_STAGES: u8 = 0x01;
 
 /// C# class names of every entry above, for reports.
 pub const SUSPENDER_CLASSES: &[&str] = &[

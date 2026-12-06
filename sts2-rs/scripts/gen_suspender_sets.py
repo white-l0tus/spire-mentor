@@ -15,6 +15,14 @@ Scanned command families (in-combat only; deck selects run out of combat):
 Monsters are scanned for any in-combat CardSelectCmd call in the whole class
 (their move bodies are not hook overrides).
 
+Per-stage view (Phase 1.4): each overriding hook is classified into a stage
+(STAGES: turn boundary, in action, draw, shuffle, on hit, on kill, monster
+move; an unclassified hook name fails the run), and each (class, hook) entry is
+an *opener* when it calls a select or auto-play command, a draw-only listener
+otherwise. The file gets one PowerKindSet / RelicKindSet per stage, for all
+listeners and for openers (`SUSPENDER_[OPENER_]{POWERS,RELICS}_BY_STAGE`);
+`sts2-core/src/suspend_potential.rs` builds the capture gates on them.
+
 Limits: a hook override that reaches a command only through a helper method of
 another class is not seen. Potion `OnUse` and card `OnPlay` bodies are action
 bodies (category 1), not state listeners, so they are not part of the sets.
@@ -47,6 +55,66 @@ SELECT = re.compile(
 )
 SIG = re.compile(r"^\t(?:public|protected|internal|private)[^\n(]*\boverride\b[^\n(]*?\b(\w+)\s*\(")
 OUT_OF_COMBAT_HOOKS = {"AfterObtained", "AfterRemoved", "AfterRoomEntered"}
+
+# Hook stages (refactoring plan §3.1.3, Phase 1.4): the part of a combat flow a
+# hook fires in. A gate asks only about the stages the flow it guards can run,
+# so a turn-start-only listener (Gambling Chip, Toasty Mittens) never arms a
+# capture around a card play. Bit order is the generated `STAGE_*` bits. Every
+# hook a scanned override names must be classified here: an unknown hook name
+# fails the generation instead of silently landing in no stage.
+STAGES = [
+    ("TURN_BOUNDARY", "a side's turn start / end, hand draw, the auto pre/post play phases", [
+        "AfterPlayerTurnStart", "AfterPlayerTurnStartEarly", "AfterPlayerTurnStartLate",
+        "BeforeHandDraw", "BeforeHandDrawLate", "AfterModifyingHandDraw",
+        "BeforeSideTurnStart", "AfterSideTurnStart", "AfterSideTurnStartLate",
+        "BeforeSideTurnEndVeryEarly", "BeforeSideTurnEndEarly", "BeforeSideTurnEnd",
+        "AfterSideTurnEnd", "AfterSideTurnEndLate", "AfterTakingExtraTurn",
+        "AfterAutoPrePlayPhaseEntered", "AfterAutoPrePlayPhaseEnteredEarly",
+        "AfterAutoPrePlayPhaseEnteredLate", "AfterAutoPostPlayPhaseEntered",
+        "AfterEnergyReset", "AfterEnergyResetLate", "AfterBlockCleared",
+        "AfterPreventingBlockClear", "BeforeFlush", "BeforeFlushLate", "AfterFlush",
+        "BeforeCombatStart", "BeforeCombatStartLate",
+    ]),
+    ("IN_ACTION", "inside a card play, a potion or another action's effects", [
+        "BeforeCardPlayed", "BeforeCardAutoPlayed", "AfterCardPlayed", "AfterCardPlayedLate",
+        "AfterCardExhausted", "AfterCardDiscarded", "AfterCardChangedPiles",
+        "AfterCardChangedPilesLate", "AfterCardEnteredCombat", "AfterCardGeneratedForCombat",
+        "AfterHandEmptied", "BeforePowerAmountChanged", "AfterPowerAmountChanged",
+        "AfterModifyingPowerAmountGiven", "AfterModifyingPowerAmountReceived",
+        "BeforePotionUsed", "AfterPotionUsed", "AfterPotionDiscarded", "AfterPotionProcured",
+        "BeforeBlockGained", "AfterBlockGained", "AfterModifyingBlockAmount",
+        "AfterEnergySpent", "AfterModifyingEnergyGain", "AfterModifyingCardPlayCount",
+        "AfterModifyingCardPlayResultLocation", "AfterOrbChanneled", "AfterOrbEvoked",
+        "AfterModifyingOrbPassiveTriggerCount", "AfterStarsGained", "AfterStarsSpent",
+        "AfterSummon", "AfterOstyRevived", "AfterForge", "AfterArrowShot",
+        "AfterArrowImpaled", "AfterArrowDislodged", "BeforeAttack", "AfterAttack",
+        "AfterCreatureAddedToCombat", "AfterPreventingDraw", "AfterTargetingBlockedVfx",
+    ]),
+    ("DRAW", "per drawn card, in any draw (an action's, the hand draw, the enemy side's)", [
+        "AfterCardDrawnEarly", "AfterCardDrawn",
+    ]),
+    ("SHUFFLE", "a draw's reshuffle of the discard pile", [
+        "AfterShuffle",
+    ]),
+    ("ON_HIT", "a hit: damage received or given", [
+        "BeforeDamageReceived", "AfterDamageReceived", "AfterDamageReceivedLate",
+        "AfterDamageGiven", "AfterModifyingDamageAmount", "AfterBlockBroken",
+        "AfterCurrentHpChanged", "AfterModifyingHpLostBeforeOsty",
+        "AfterModifyingHpLostAfterOsty",
+    ]),
+    ("ON_KILL", "a death", [
+        "BeforeDeath", "AfterDeath", "AfterDiedToDoom", "AfterPreventingDeath",
+    ]),
+    ("MONSTER_MOVE", "a monster's move body (the enemy side)", [
+        "(move bodies)",
+    ]),
+]
+STAGE_OF = {h: i for i, (_, _, hooks) in enumerate(STAGES) for h in hooks}
+assert len(STAGE_OF) == sum(len(h) for _, _, h in STAGES), "a hook is in two stages"
+# Commands that open a select themselves or auto-play a card (which may
+# select); the rest (Draw, ShuffleIfNecessary, DiscardAndDraw) only draw, and a
+# draw opens a select only through a DRAW- or SHUFFLE-stage opener.
+OPENER = re.compile(r"^(CardSelectCmd\.|CardCmd\.AutoPlay$|CardPileCmd\.AutoPlayFromDrawPile$)")
 
 
 def overrides(src):
@@ -127,36 +195,12 @@ def render(sets):
             out.append(f"    {enum}::{kind},")
         out.append("];")
         out.append("")
-    # Hooks that fire only at a turn boundary (turn start, hand draw, the
-    # auto pre/post play phases, side turn end), never inside a card play.
-    turn_start = {
-        "AfterPlayerTurnStart", "BeforeHandDraw", "AfterSideTurnEnd",
-        "AfterAutoPrePlayPhaseEntered", "AfterAutoPrePlayPhaseEnteredEarly",
-        "AfterAutoPrePlayPhaseEnteredLate", "AfterAutoPostPlayPhaseEntered",
-    }
-    for const, enum, rows in (
-        ("SUSPENDER_ACTION_POWER_LIST", "PowerKind", sets["powers"]),
-        ("SUSPENDER_ACTION_RELIC_LIST", "RelicKind", sets["relics"]),
-    ):
-        keep = [kind for kind, _, hooks in rows if set(hooks) - turn_start]
-        out.append(f"/// The {enum} listeners above with a hook outside the turn boundaries")
-        out.append("/// (turn start, hand draw, auto pre/post play phases, side turn end): those")
-        out.append("/// that can open a select inside a card play, a potion or an enemy move.")
-        out.append(f"pub const {const}: &[{enum}] = &[")
-        out.extend(f"    {enum}::{kind}," for kind in keep)
-        out.append("];")
-        out.append("")
     out.append("/// [`SUSPENDER_POWER_LIST`] as a presence mask.")
     out.append("pub const SUSPENDER_POWERS: PowerKindSet = PowerKindSet::from_kinds(SUSPENDER_POWER_LIST);")
     out.append("/// [`SUSPENDER_RELIC_LIST`] as an owned-kind mask.")
     out.append("pub const SUSPENDER_RELICS: RelicKindSet = RelicKindSet::from_kinds(SUSPENDER_RELIC_LIST);")
-    out.append("/// [`SUSPENDER_ACTION_POWER_LIST`] as a presence mask.")
-    out.append("pub const SUSPENDER_ACTION_POWERS: PowerKindSet =")
-    out.append("    PowerKindSet::from_kinds(SUSPENDER_ACTION_POWER_LIST);")
-    out.append("/// [`SUSPENDER_ACTION_RELIC_LIST`] as an owned-kind mask.")
-    out.append("pub const SUSPENDER_ACTION_RELICS: RelicKindSet =")
-    out.append("    RelicKindSet::from_kinds(SUSPENDER_ACTION_RELIC_LIST);")
     out.append("")
+    out += render_stages(sets)
     out.append("/// C# class names of every entry above, for reports.")
     out.append("pub const SUSPENDER_CLASSES: &[&str] = &[")
     for key in ("powers", "relics", "monsters", "cards", "enchantments"):
@@ -164,6 +208,93 @@ def render(sets):
             out.append(f'    "{cls}",')
     out.append("];")
     return "\n".join(out) + "\n"
+
+
+def stage_of(cls, hook):
+    if hook not in STAGE_OF:
+        sys.exit(f"suspender sets: {cls}.{hook} names a hook with no stage; classify it in STAGES")
+    return STAGE_OF[hook]
+
+
+def render_stages(sets):
+    """The per-stage view of the sets (Phase 1.4): stage bits, and for powers
+    and relics one kind list and mask per stage, all listeners and openers."""
+    n = len(STAGES)
+    out = [
+        "// ---- Per-stage view (plan §3.1.3, Phase 1.4) ----",
+        "//",
+        "// A listener is in stage S's set when one of its hooks of stage S calls a",
+        "// scanned command; an *opener* there when that hook opens a select itself",
+        "// (`CardSelectCmd`) or auto-plays a card (`CardCmd.AutoPlay`,",
+        "// `CardPileCmd.AutoPlayFromDrawPile`). A listener that only draws opens a",
+        "// select only through a DRAW- or SHUFFLE-stage opener (a reshuffle grid,",
+        "// a drawn card auto-played).",
+        "",
+        "/// Number of hook stages.",
+        f"pub const SUSPEND_STAGE_COUNT: usize = {n};",
+    ]
+    for i, (name, doc, hooks) in enumerate(STAGES):
+        out.append(f"/// Stage bit {i}: {doc}.")
+        out.append(f"/// Hooks: {', '.join(hooks)}.")
+        out.append(f"pub const STAGE_{name}: u8 = 1 << {i};")
+    out.append("/// Stage names, by bit index.")
+    out.append("pub const SUSPEND_STAGE_NAMES: [&str; SUSPEND_STAGE_COUNT] = [")
+    out.extend(f'    "{name.lower()}",' for name, _, _ in STAGES)
+    out.append("];")
+    out.append("")
+
+    def per_stage(rows):
+        allk = [[] for _ in range(n)]
+        opk = [[] for _ in range(n)]
+        for kind, cls, hooks in rows:
+            seen, seen_op = set(), set()
+            for hook, calls in sorted(hooks.items()):
+                st = stage_of(cls, hook)
+                seen.add(st)
+                if any(OPENER.match(c) for c in calls):
+                    seen_op.add(st)
+            for st in sorted(seen):
+                allk[st].append(kind)
+            for st in sorted(seen_op):
+                opk[st].append(kind)
+        return allk, opk
+
+    for fam, enum, setty, rows in (
+        ("POWER", "PowerKind", "PowerKindSet", sets["powers"]),
+        ("RELIC", "RelicKind", "RelicKindSet", sets["relics"]),
+    ):
+        allk, opk = per_stage(rows)
+        for label, lists, doc in (
+            ("", allk, "listeners"),
+            ("OPENER_", opk, "openers (select / auto-play commands)"),
+        ):
+            out.append(f"/// {enum} {doc} by stage bit index.")
+            out.append(f"pub const SUSPENDER_{label}{fam}_LISTS_BY_STAGE: [&[{enum}]; SUSPEND_STAGE_COUNT] = [")
+            for i, kinds in enumerate(lists):
+                body = ", ".join(f"{enum}::{k}" for k in kinds)
+                out.append(f"    &[{body}], // {STAGES[i][0].lower()}")
+            out.append("];")
+            out.append(f"/// [`SUSPENDER_{label}{fam}_LISTS_BY_STAGE`] as masks.")
+            out.append(f"pub const SUSPENDER_{label}{fam}S_BY_STAGE: [{setty}; SUSPEND_STAGE_COUNT] = [")
+            for i in range(n):
+                out.append(f"    {setty}::from_kinds(SUSPENDER_{label}{fam}_LISTS_BY_STAGE[{i}]),")
+            out.append("];")
+            out.append("")
+
+    def union_bits(keys):
+        bits = 0
+        for key in keys:
+            for _, cls, hooks in sets[key]:
+                for hook in hooks:
+                    bits |= 1 << stage_of(cls, hook)
+        return bits
+
+    out.append("/// Stages of the [`SUSPENDER_MONSTERS`] listeners.")
+    out.append(f"pub const SUSPENDER_MONSTER_STAGES: u8 = {union_bits(['monsters']):#04x};")
+    out.append("/// Stages of the [`SUSPENDER_CARDS`] and [`SUSPENDER_ENCHANTMENTS`] listeners.")
+    out.append(f"pub const SUSPENDER_CARD_STAGES: u8 = {union_bits(['cards', 'enchantments']):#04x};")
+    out.append("")
+    return out
 
 
 def main():

@@ -8622,6 +8622,7 @@ fn begin_enemy_side_capture(state: &mut CombatState) {
 #[cold]
 #[inline(never)]
 fn begin_enemy_side_capture_slow(state: &mut CombatState) {
+    crate::parity_counters::bump(crate::parity_counters::Counter::CaptureCloneEnemySide);
     let snapshot = Box::new(state.clone());
     state.enemy_side_capture = Some(Box::new(crate::EnemySideCapture {
         snapshot,
@@ -8757,6 +8758,7 @@ fn enemy_side_answer(state: &mut CombatState) -> Option<smallvec::SmallVec<[u8; 
         return Some(answer.clone());
     }
     if capture.captured.is_none() {
+        crate::parity_counters::bump(crate::parity_counters::Counter::CaptureSelect);
         let mut capture = state.enemy_side_capture.take().expect("checked above");
         capture.captured = Some(Box::new(state.clone()));
         state.enemy_side_capture = Some(capture);
@@ -9491,6 +9493,7 @@ pub(crate) fn begin_action_capture(
     if !action_capture_possible(state) {
         return false;
     }
+    crate::parity_counters::bump(crate::parity_counters::Counter::CaptureCloneAction);
     let snapshot = Box::new(state.clone());
     state.combat_log.card_death_capture = Some(Box::new(crate::EnemySideCapture {
         snapshot,
