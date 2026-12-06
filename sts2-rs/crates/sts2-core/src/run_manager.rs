@@ -29,6 +29,7 @@
 use crate::act_selection::ActVariant;
 use crate::characters::{character_starter, CharacterStarter};
 use crate::potions::CharacterId;
+use crate::run_phase::StepFlow;
 use crate::runstate::RunState;
 use crate::CombatState;
 
@@ -759,6 +760,15 @@ impl core::fmt::Debug for ContentCallbacks {
             .field("blitz_room_potion", &self.blitz_room_potion.is_some())
             .finish()
     }
+}
+
+/// The map move's room-entry state shared by its
+/// [`crate::run_phase::RoomEntryStep`]s.
+struct RoomEntryCx {
+    coord: crate::map::MapCoord,
+    point_type: crate::map::MapPointType,
+    /// The concrete room type ([`crate::run_phase::RoomEntryStep::ResolveRoomType`]).
+    resolved: crate::runstate::RoomType,
 }
 
 /// Top-level run orchestrator. Owns the run-side state ([`RunState`])
@@ -3418,106 +3428,145 @@ impl RunManager {
         if off_path {
             self.run_state.winged_boots_record_off_path();
         }
-        let coord = point.coord;
-        let point_type = point.point_type;
-        // Resolve Unknown → concrete (consuming the same RNG as
-        // `enter_room_for_point`), then enter the *coord-bearing* room
-        // through `enter_room` so the map-traversal trackers
-        // (`visited_map_coords`, `act_floor`, `total_floor`,
-        // `map_point_history`) bump and `after_room_entered` fires once
-        // with the player's actual position. Previously this entered a
-        // coord-less `Room::new` (no floor bump) and then overwrote
-        // `current_room` by direct assignment, which also skipped
-        // `add_visited_coord` — so every run reported `total_floor == 0`
-        // and an empty visit history. Setting a coord-bearing room is
-        // still required so subsequent `next_map_children_cols` /
-        // `do_map_move` calls see the real map position (bead
-        // `sts2-rs-rbb10`).
-        let resolved = if point_type == crate::map::MapPointType::Unknown {
-            let blacklist = self.build_unknown_room_blacklist(coord);
-            self.run_state.resolve_unknown_room(blacklist)
-        } else {
-            point_type.to_room_type()
+        let mut cx = RoomEntryCx {
+            coord: point.coord,
+            point_type: point.point_type,
+            resolved: crate::runstate::RoomType::Unknown,
         };
-        // C# `RunManager.CreateRoom` pulls an event room's event
-        // (`ActModel.PullNextEvent` → `IsAllowed`) before the room is pushed
-        // and entered, so `AfterRoomEntered` heals (Planisphere on a `?`
-        // node) come after the eligibility check (LS05276 floor 39: Thermae
-        // Nonupeipe needs HP <= 75% and was picked at 61/83; Planisphere then
-        // healed to 66). Bind it here, after the floor bump the map move
-        // records (`add_visited_coord` does not count a coord twice).
-        if resolved == crate::runstate::RoomType::Event {
-            let _ = self
-                .run_state
-                .add_visited_coord(coord, Some(point_type), Some(resolved));
-            self.phase = Phase::Event;
-            if self.run_state.current_event.is_none() {
-                if let Some(bind) = self.callbacks.bind_pending_event {
-                    // `bind_event` takes the room-entry snapshot (HP and
-                    // gold) before the room-entry hooks below.
-                    bind(&mut self.run_state);
-                }
+        for step in crate::run_phase::RoomEntryStep::MAP_MOVE {
+            if let StepFlow::Done(result) = self.room_entry_step(step, &mut cx) {
+                return result;
             }
         }
-        // v0.111.0 (GH #793): `Hook.BeforeRoomEntered` runs after the room is
-        // pushed and before it is entered (decomp RunManager.cs:1228-1231);
-        // its one card listener is the Dowsing quest (Dowsing.cs:43-60).
-        if self.run_state.game_version >= crate::GameVersion::V0_111_0
-            && point_type == crate::map::MapPointType::Unknown
-        {
-            self.run_state.tick_dowsing_quests_v0111();
-        }
-        self.run_state
-            .enter_room(crate::runstate::Room::at(coord, point_type, resolved));
-        // Dispatch by resolved room type.
-        match resolved {
-            crate::runstate::RoomType::Monster
-            | crate::runstate::RoomType::Elite
-            | crate::runstate::RoomType::Boss => self.enter_combat_phase(resolved),
-            crate::runstate::RoomType::Shop if self.run_state.game_mode.is_blitz() => {
-                // C# `MerchantSynchronizer` builds `CreateForBlitzMerchant`
-                // for the player on entering the room
-                // (`MerchantSynchronizer.cs:51`): six free wares, no cards,
-                // relics, potions or removal, so none of the standard
-                // inventory's draws.
-                self.blitz_shop = self
-                    .callbacks
-                    .generate_blitz_merchant
-                    .map(|f| f(&mut self.run_state));
-                self.phase = Phase::Shop;
-                ActionResult::Advanced
+        unreachable!("RoomEntryStep::MAP_MOVE ends with OpenRoom")
+    }
+
+    /// Run one [`crate::run_phase::RoomEntryStep`] of the map move's room
+    /// entry.
+    fn room_entry_step(
+        &mut self,
+        step: crate::run_phase::RoomEntryStep,
+        cx: &mut RoomEntryCx,
+    ) -> StepFlow<ActionResult> {
+        use crate::run_phase::RoomEntryStep as S;
+        match step {
+            S::ResolveRoomType => {
+                // Resolve Unknown → concrete (consuming the same RNG as
+                // `enter_room_for_point`), then enter the *coord-bearing* room
+                // through `enter_room` so the map-traversal trackers
+                // (`visited_map_coords`, `act_floor`, `total_floor`,
+                // `map_point_history`) bump and `after_room_entered` fires once
+                // with the player's actual position. Previously this entered a
+                // coord-less `Room::new` (no floor bump) and then overwrote
+                // `current_room` by direct assignment, which also skipped
+                // `add_visited_coord` — so every run reported `total_floor == 0`
+                // and an empty visit history. Setting a coord-bearing room is
+                // still required so subsequent `next_map_children_cols` /
+                // `do_map_move` calls see the real map position (bead
+                // `sts2-rs-rbb10`).
+                cx.resolved = if cx.point_type == crate::map::MapPointType::Unknown {
+                    let blacklist = self.build_unknown_room_blacklist(cx.coord);
+                    self.run_state.resolve_unknown_room(blacklist)
+                } else {
+                    cx.point_type.to_room_type()
+                };
             }
-            crate::runstate::RoomType::Shop => {
-                // Bead sts2-rs-if6ry (W3): build the active inventory
-                // via the content callback. When unwired (legacy thin-
-                // slice tests, pre-W3 callers), leave `shop_inventory`
-                // None — get_available_actions falls back to
-                // `[LeaveShop]` so existing behavior is preserved.
-                self.shop_inventory = self
-                    .callbacks
-                    .generate_shop_inventory
-                    .map(|f| f(&mut self.run_state));
-                self.phase = Phase::Shop;
-                if let Some(inv) = self.shop_inventory.as_mut() {
-                    let _ = crate::run_effects::dispatch_after_shop_inventory_generated(
-                        &mut self.run_state,
-                        inv,
+            S::BindEvent => {
+                // C# `RunManager.CreateRoom` pulls an event room's event
+                // (`ActModel.PullNextEvent` → `IsAllowed`) before the room is pushed
+                // and entered, so `AfterRoomEntered` heals (Planisphere on a `?`
+                // node) come after the eligibility check (LS05276 floor 39: Thermae
+                // Nonupeipe needs HP <= 75% and was picked at 61/83; Planisphere then
+                // healed to 66). Bind it here, after the floor bump the map move
+                // records (`add_visited_coord` does not count a coord twice).
+                if cx.resolved == crate::runstate::RoomType::Event {
+                    let _ = self.run_state.add_visited_coord(
+                        cx.coord,
+                        Some(cx.point_type),
+                        Some(cx.resolved),
                     );
+                    self.phase = Phase::Event;
+                    if self.run_state.current_event.is_none() {
+                        if let Some(bind) = self.callbacks.bind_pending_event {
+                            // `bind_event` takes the room-entry snapshot (HP and
+                            // gold) before the room-entry hooks below.
+                            bind(&mut self.run_state);
+                        }
+                    }
                 }
-                self.lords_parasol_purchase_everything();
-                ActionResult::Advanced
             }
-            crate::runstate::RoomType::RestSite => {
-                self.enter_rest_site();
-                ActionResult::Advanced
+            S::BeforeRoomEntered => {
+                // v0.111.0 (GH #793): `Hook.BeforeRoomEntered` runs after the room is
+                // pushed and before it is entered (decomp RunManager.cs:1228-1231);
+                // its one card listener is the Dowsing quest (Dowsing.cs:43-60).
+                if self.run_state.game_version >= crate::GameVersion::V0_111_0
+                    && cx.point_type == crate::map::MapPointType::Unknown
+                {
+                    self.run_state.tick_dowsing_quests_v0111();
+                }
             }
-            crate::runstate::RoomType::Treasure => self.resolve_treasure_room(),
-            crate::runstate::RoomType::Event => {
-                self.phase = Phase::Event;
-                ActionResult::Advanced
+            S::EnterRoom => {
+                self.run_state.enter_room(crate::runstate::Room::at(
+                    cx.coord,
+                    cx.point_type,
+                    cx.resolved,
+                ));
             }
-            crate::runstate::RoomType::Unknown => ActionResult::InvalidForPhase,
+            S::OpenRoom => {
+                return StepFlow::Done({
+                    // Dispatch by resolved room type.
+                    match cx.resolved {
+                        crate::runstate::RoomType::Monster
+                        | crate::runstate::RoomType::Elite
+                        | crate::runstate::RoomType::Boss => self.enter_combat_phase(cx.resolved),
+                        crate::runstate::RoomType::Shop if self.run_state.game_mode.is_blitz() => {
+                            // C# `MerchantSynchronizer` builds `CreateForBlitzMerchant`
+                            // for the player on entering the room
+                            // (`MerchantSynchronizer.cs:51`): six free wares, no cards,
+                            // relics, potions or removal, so none of the standard
+                            // inventory's draws.
+                            self.blitz_shop = self
+                                .callbacks
+                                .generate_blitz_merchant
+                                .map(|f| f(&mut self.run_state));
+                            self.phase = Phase::Shop;
+                            ActionResult::Advanced
+                        }
+                        crate::runstate::RoomType::Shop => {
+                            // Bead sts2-rs-if6ry (W3): build the active inventory
+                            // via the content callback. When unwired (legacy thin-
+                            // slice tests, pre-W3 callers), leave `shop_inventory`
+                            // None — get_available_actions falls back to
+                            // `[LeaveShop]` so existing behavior is preserved.
+                            self.shop_inventory = self
+                                .callbacks
+                                .generate_shop_inventory
+                                .map(|f| f(&mut self.run_state));
+                            self.phase = Phase::Shop;
+                            if let Some(inv) = self.shop_inventory.as_mut() {
+                                let _ = crate::run_effects::dispatch_after_shop_inventory_generated(
+                                    &mut self.run_state,
+                                    inv,
+                                );
+                            }
+                            self.lords_parasol_purchase_everything();
+                            ActionResult::Advanced
+                        }
+                        crate::runstate::RoomType::RestSite => {
+                            self.enter_rest_site();
+                            ActionResult::Advanced
+                        }
+                        crate::runstate::RoomType::Treasure => self.resolve_treasure_room(),
+                        crate::runstate::RoomType::Event => {
+                            self.phase = Phase::Event;
+                            ActionResult::Advanced
+                        }
+                        crate::runstate::RoomType::Unknown => ActionResult::InvalidForPhase,
+                    }
+                });
+            }
         }
+        StepFlow::Next
     }
 
     /// C# treasure room, as the (BUG-016-patched) headless plays it —
@@ -4109,10 +4158,6 @@ impl RunManager {
     }
 
     fn exit_combat_and_transition(&mut self) -> ActionResult {
-        // Phase 2.6: what the finished combat leaves on screen afterwards.
-        if let Some(combat) = self.combat.as_ref() {
-            self.run_state.obs_shadow.note_combat_end(combat);
-        }
         // A reward-screen run (GH #1620): generate the room's set as always,
         // capturing what auto-collect would grant, then open the screen.
         if !(self.run_state.reward_screen && self.combat_reward_screen_due()) {
@@ -4147,87 +4192,130 @@ impl RunManager {
     }
 
     fn exit_combat_and_offer_rewards(&mut self) -> ActionResult {
-        let combat = self.combat.as_ref().expect("combat slot set");
-        let player_won = combat.player_won;
-        if let Some(exit) = self.callbacks.exit_combat {
-            // Take ownership of combat ref-share via clone-free split: the
-            // callback only reads combat + mutates rs, no aliasing on
-            // RunManager itself.
-            let mut combat_ref = self.combat.take().expect("combat slot set");
-            exit(&mut self.run_state, &combat_ref);
-            // The exit callback settles SwipePower steals into `master_deck`
-            // (removing each un-reclaimed stolen card exactly once). Clear the
-            // ledger so any deck view that subtracts in-progress steals (the
-            // sts2-py `effective_master_deck_indices` serialization) stops
-            // re-subtracting already-flushed entries during the reward screen —
-            // with a duplicate-identity deck that double-subtract ate the
-            // player's surviving copy (shadow census seed 1034, 2×Stampede).
-            combat_ref.swipe_stolen.clear();
-            self.combat = Some(combat_ref);
-        }
-        if !player_won {
-            // Player died.
-            self.run_state.is_over = true;
-            self.run_state.player_won = false;
-            self.phase = Phase::RunOver;
-            return ActionResult::Advanced;
-        }
-        // C# `Hook.AfterCombatEnd` fires for the RUN-side relic models on
-        // every combat end (`CombatManager.cs:784` — ChosenCheese's +1 max
-        // HP, etc.), before the rewards screen. Fired here AFTER the
-        // combat→run HP write-back so listener HP mutations stick — and only
-        // on a WON combat: the C# hook runs on loss too, but the dead
-        // player's post-hook HP is unobservable (the headless pins death at
-        // 0), and a +1 max-HP bump on a dead run made Rust report hp=1
-        // where C# shows 0. Ordering caveat: C# runs this BEFORE
-        // `AfterCombatVictory` (BurningBlood's heal), Rust models the
-        // victory heal combat-side — the swap only matters when the victory
-        // heal saturates at max HP in the same combat a max-HP listener
-        // fires (a 1-HP skew; revisit if a sweep pins it).
-        let _ = crate::run_effects::dispatch_after_combat_end(&mut self.run_state);
-        // Guilty's own AfterCombatEnd counts the combat and removes the curse
-        // after its fifth (decomp `Models.Cards/Guilty.cs:46`, identical in
-        // v0.107.1 and v0.111.0, so both builds: GH #806). Deck cards come
-        // after the relics in `IterateHookListeners`, so it runs after the
-        // relic listeners above (FishingRod's random upgrade, …).
-        let _ = self.run_state.tick_guilty_after_combat_end();
-        // C# `Hook.AfterCombatVictory` for the run-side relic models, fired
-        // right after `AfterCombatEnd` (`CombatManager.cs:991-1002`): Sword of
-        // Stone's replacement by Sword of Jade at its fifth elite
-        // (`SwordOfStone.cs:40-51` — the combat side counted the elite down
-        // and the exit callback flushed the count) and War Hammer's four
-        // elite upgrades (`WarHammer.cs:19-31`, a `Rng.Niche` shuffle). Before
-        // this, the channel had no production firing site and neither relic
-        // ever acted. Fired before the event-combat resume: C# fires the hook
-        // for every won combat room.
-        let is_elite = self.combat.as_ref().is_some_and(CombatState::is_elite);
-        let _ = crate::run_effects::dispatch_after_combat_victory_run(
-            &mut self.run_state,
-            &crate::run_effects::CombatVictoryRunCtx { is_elite },
-        );
-        // A killed SwipePower thief's card comes back through its
-        // `SpecialCardReward` (`SwipePower.cs:50-67`), whose `OnSelect` is a
-        // hooked `CardPileCmd.Add(_card, PileType.Deck)`
-        // (`SpecialCardReward.cs:82-92`): on the reward screen, so after the
-        // hooks above (Pael's Tooth's return lands first), and with the
-        // deck-add listeners (Lucky Fysh's +15 gold). The harness auto-takes
-        // it. One reward per stolen card, so one add each.
-        for card in std::mem::take(&mut self.run_state.pending_swipe_returns) {
-            if let Some(capture) = self.run_state.reward_capture.as_mut() {
-                capture.push(crate::runstate::ScreenReward::SpecialCard(card));
-                continue;
+        let player_won = self.combat.as_ref().expect("combat slot set").player_won;
+        for step in crate::run_phase::CombatEndStep::EXIT {
+            if let StepFlow::Done(result) = self.combat_end_step(step, player_won) {
+                return result;
             }
-            self.run_state
-                .add_card_to_deck_with_hooks(card, crate::relic_effects::AddSource::Reward);
         }
-        // Event→combat resume (bead `sts2-rs-ck9z6`, GH #166): if this fight
-        // was launched from an event option (`EnterCombatWithoutExitingEvent`),
-        // route back through the event instead of the normal combat-reward
-        // chain. A player death already short-circuited to `Phase::RunOver`
-        // above, so this is reached only on a WON (incl. timed-out) fight.
-        if let Some(req) = self.run_state.event_combat.take() {
-            return self.finish_event_combat(req);
+        unreachable!("CombatEndStep::EXIT ends with RoomRewards")
+    }
+
+    /// Run one [`crate::run_phase::CombatEndStep`] of leaving a finished
+    /// combat (`player_won` read before the write-back).
+    fn combat_end_step(
+        &mut self,
+        step: crate::run_phase::CombatEndStep,
+        player_won: bool,
+    ) -> StepFlow<ActionResult> {
+        use crate::run_phase::CombatEndStep as S;
+        match step {
+            S::NoteObsShadow => {
+                // Phase 2.6: what the finished combat leaves on screen
+                // afterwards.
+                if let Some(combat) = self.combat.as_ref() {
+                    self.run_state.obs_shadow.note_combat_end(combat);
+                }
+            }
+            S::WriteBack => {
+                if let Some(exit) = self.callbacks.exit_combat {
+                    // Take ownership of combat ref-share via clone-free split: the
+                    // callback only reads combat + mutates rs, no aliasing on
+                    // RunManager itself.
+                    let mut combat_ref = self.combat.take().expect("combat slot set");
+                    exit(&mut self.run_state, &combat_ref);
+                    // The exit callback settles SwipePower steals into `master_deck`
+                    // (removing each un-reclaimed stolen card exactly once). Clear the
+                    // ledger so any deck view that subtracts in-progress steals (the
+                    // sts2-py `effective_master_deck_indices` serialization) stops
+                    // re-subtracting already-flushed entries during the reward screen —
+                    // with a duplicate-identity deck that double-subtract ate the
+                    // player's surviving copy (shadow census seed 1034, 2×Stampede).
+                    combat_ref.swipe_stolen.clear();
+                    self.combat = Some(combat_ref);
+                }
+            }
+            S::Defeat => {
+                if !player_won {
+                    // Player died.
+                    self.run_state.is_over = true;
+                    self.run_state.player_won = false;
+                    self.phase = Phase::RunOver;
+                    return StepFlow::Done(ActionResult::Advanced);
+                }
+            }
+            S::AfterCombatEnd => {
+                // C# `Hook.AfterCombatEnd` fires for the RUN-side relic models on
+                // every combat end (`CombatManager.cs:784` — ChosenCheese's +1 max
+                // HP, etc.), before the rewards screen. Fired here AFTER the
+                // combat→run HP write-back so listener HP mutations stick — and only
+                // on a WON combat: the C# hook runs on loss too, but the dead
+                // player's post-hook HP is unobservable (the headless pins death at
+                // 0), and a +1 max-HP bump on a dead run made Rust report hp=1
+                // where C# shows 0. Ordering caveat: C# runs this BEFORE
+                // `AfterCombatVictory` (BurningBlood's heal), Rust models the
+                // victory heal combat-side — the swap only matters when the victory
+                // heal saturates at max HP in the same combat a max-HP listener
+                // fires (a 1-HP skew; revisit if a sweep pins it).
+                let _ = crate::run_effects::dispatch_after_combat_end(&mut self.run_state);
+                // Guilty's own AfterCombatEnd counts the combat and removes the curse
+                // after its fifth (decomp `Models.Cards/Guilty.cs:46`, identical in
+                // v0.107.1 and v0.111.0, so both builds: GH #806). Deck cards come
+                // after the relics in `IterateHookListeners`, so it runs after the
+                // relic listeners above (FishingRod's random upgrade, …).
+                let _ = self.run_state.tick_guilty_after_combat_end();
+            }
+            S::AfterCombatVictory => {
+                // C# `Hook.AfterCombatVictory` for the run-side relic models, fired
+                // right after `AfterCombatEnd` (`CombatManager.cs:991-1002`): Sword of
+                // Stone's replacement by Sword of Jade at its fifth elite
+                // (`SwordOfStone.cs:40-51` — the combat side counted the elite down
+                // and the exit callback flushed the count) and War Hammer's four
+                // elite upgrades (`WarHammer.cs:19-31`, a `Rng.Niche` shuffle). Before
+                // this, the channel had no production firing site and neither relic
+                // ever acted. Fired before the event-combat resume: C# fires the hook
+                // for every won combat room.
+                let is_elite = self.combat.as_ref().is_some_and(CombatState::is_elite);
+                let _ = crate::run_effects::dispatch_after_combat_victory_run(
+                    &mut self.run_state,
+                    &crate::run_effects::CombatVictoryRunCtx { is_elite },
+                );
+            }
+            S::SwipeReturns => {
+                // A killed SwipePower thief's card comes back through its
+                // `SpecialCardReward` (`SwipePower.cs:50-67`), whose `OnSelect` is a
+                // hooked `CardPileCmd.Add(_card, PileType.Deck)`
+                // (`SpecialCardReward.cs:82-92`): on the reward screen, so after the
+                // hooks above (Pael's Tooth's return lands first), and with the
+                // deck-add listeners (Lucky Fysh's +15 gold). The harness auto-takes
+                // it. One reward per stolen card, so one add each.
+                for card in std::mem::take(&mut self.run_state.pending_swipe_returns) {
+                    if let Some(capture) = self.run_state.reward_capture.as_mut() {
+                        capture.push(crate::runstate::ScreenReward::SpecialCard(card));
+                        continue;
+                    }
+                    self.run_state
+                        .add_card_to_deck_with_hooks(card, crate::relic_effects::AddSource::Reward);
+                }
+            }
+            S::EventResume => {
+                // Event→combat resume (bead `sts2-rs-ck9z6`, GH #166): if this fight
+                // was launched from an event option (`EnterCombatWithoutExitingEvent`),
+                // route back through the event instead of the normal combat-reward
+                // chain. A player death already short-circuited to `Phase::RunOver`
+                // above, so this is reached only on a WON (incl. timed-out) fight.
+                if let Some(req) = self.run_state.event_combat.take() {
+                    return StepFlow::Done(self.finish_event_combat(req));
+                }
+            }
+            S::RoomRewards => return StepFlow::Done(self.offer_room_end_rewards()),
         }
+        StepFlow::Next
+    }
+
+    /// [`crate::run_phase::CombatEndStep::RoomRewards`]: the won room's
+    /// reward set (boss chain or Monster / Elite rewards).
+    fn offer_room_end_rewards(&mut self) -> ActionResult {
         // NOTE: the post-combat victory heal (Ironclad's BurningBlood +6
         // etc.) is now modeled COMBAT-SIDE — `enter_combat_from_roster`
         // mirrors every run-carried relic into combat, and the combat-end
@@ -17403,8 +17491,7 @@ mod potion_belt_tests {
             crate::runstate::RoomType::Monster,
         ));
         assert!(!belt_actions(&rm).contains(&throw));
-        rm.run_state.current_room =
-            Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
+        rm.run_state.current_room = Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
         assert!(belt_actions(&rm).contains(&throw));
         let gold = rm.run_state.gold;
         assert_eq!(rm.take_action(throw), ActionResult::Advanced);
@@ -17415,7 +17502,8 @@ mod potion_belt_tests {
     #[test]
     fn foul_potion_can_be_thrown_from_merchant_rewards() {
         let mut rm = agent_rm(Phase::Rewards, &[PotionKind::FoulPotion]);
-        rm.run_state.current_room = Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
+        rm.run_state.current_room =
+            Some(crate::runstate::Room::new(crate::runstate::RoomType::Shop));
         let gold = rm.run_state.gold;
         assert_eq!(rm.take_action(RunAction::UsePotionOutOfCombat { potion_slot: 0 }), ActionResult::Advanced);
         assert_eq!(rm.run_state.gold, gold + 100);

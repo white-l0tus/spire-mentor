@@ -76,6 +76,7 @@ pub mod exec;
 pub mod turn_clock;
 /// Engine-owned display state (plan §3.5.3).
 pub mod obs_shadow;
+pub mod run_phase;
 pub use turn_clock::{RoundStamp, SideGuard, TurnClock, TurnPhase, TurnStamp};
 pub(crate) use exec::DrawStep;
 pub use host_profile::{ExecDrive, HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
