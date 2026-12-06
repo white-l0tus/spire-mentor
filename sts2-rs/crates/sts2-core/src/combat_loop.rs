@@ -8695,17 +8695,25 @@ pub const END_TURN_PHASE_COUNT: usize = END_TURN_CHAIN.len();
 
 // Each fn handles its own combat-end short-circuit + phase advance, so
 // `end_turn_dispatch` just chains them in Python's tail-call order and
-// propagates the first non-Advanced return up.
-const END_TURN_CHAIN: [fn(&mut CombatState) -> StepResult; 6] = [
-    end_player_turn_phase_one,
-    end_player_turn_phase_two,
-    enemy_turn_start,
-    enemy_turn_exec,
-    enemy_turn_end,
-    // start_player_turn closes the loop — the next Action::PlayCard
-    // expects state.phase == PlayerPlayPhase.
-    start_player_turn,
-];
+// propagates the first non-Advanced return up. The chain is the phase table
+// (Phase 2.4): data, not function pointers, so a `Frame::Turn` names its
+// phase by value.
+const END_TURN_CHAIN: [crate::TurnPhase; 6] = crate::TurnPhase::END_TURN;
+
+/// Run one phase of the turn-boundary table.
+fn run_turn_phase(state: &mut CombatState, phase: crate::TurnPhase) -> StepResult {
+    use crate::TurnPhase as P;
+    match phase {
+        P::PlayerTurnEndOne => end_player_turn_phase_one(state),
+        P::PlayerTurnEndTwo => end_player_turn_phase_two(state),
+        P::EnemyTurnStart => enemy_turn_start(state),
+        P::EnemyTurnExec => enemy_turn_exec(state),
+        P::EnemyTurnEnd => enemy_turn_end(state),
+        // start_player_turn closes the loop — the next Action::PlayCard
+        // expects state.phase == PlayerPlayPhase.
+        P::PlayerTurnStart => start_player_turn(state),
+    }
+}
 
 /// Run phase `phase` (`0..END_TURN_PHASE_COUNT`) of the
 /// [`end_turn_dispatch`] chain alone. Running phases `0..k` one at a time,
@@ -8730,7 +8738,7 @@ fn run_end_turn_step(state: &mut CombatState, phase: usize) -> StepResult {
     if phase == ENEMY_SIDE_FIRST {
         begin_enemy_side_capture(state);
     }
-    let result = END_TURN_CHAIN[phase](state);
+    let result = run_turn_phase(state, END_TURN_CHAIN[phase]);
     if (ENEMY_SIDE_FIRST..=ENEMY_SIDE_LAST).contains(&phase)
         && (phase == ENEMY_SIDE_LAST || !matches!(result, StepResult::Advanced))
     {
@@ -8778,7 +8786,13 @@ fn begin_enemy_side_capture(state: &mut CombatState) {
 #[inline(never)]
 fn begin_enemy_side_capture_slow(state: &mut CombatState) {
     crate::parity_counters::bump(crate::parity_counters::Counter::CaptureCloneEnemySide);
-    let snapshot = Box::new(state.clone());
+    let mut snapshot = Box::new(state.clone());
+    // The snapshot's continuation is the replay from the enemy side's first
+    // phase (`replay_enemy_side`), not the frames it was taken in (the
+    // `Frame::Turn` running this phase, a Void Form play's `Frame::PlayCard`
+    // under it). Under the inline drive the stack is empty here and this
+    // does nothing.
+    snapshot.exec.clear_frames();
     state.enemy_side_capture = Some(Box::new(crate::EnemySideCapture {
         snapshot,
         play: None,
@@ -8932,14 +8946,23 @@ fn enemy_side_answer(state: &mut CombatState) -> Option<smallvec::SmallVec<[u8; 
 /// END_TURN_PHASE_COUNT` runs nothing), with the same first-non-`Advanced`
 /// short-circuit. `first == 0` is `end_turn_dispatch`.
 pub fn end_turn_dispatch_from(state: &mut CombatState, first: usize) -> StepResult {
+    if state.host.drive.frames() && first < END_TURN_CHAIN.len() {
+        return crate::exec::turn_framed(state, END_TURN_CHAIN[first]);
+    }
     for phase in first..END_TURN_CHAIN.len() {
-        let result = run_end_turn_step(state, phase);
-        // A joint search seated a teammate to play: the turn is not over.
-        if !matches!(result, StepResult::Advanced) || state.coop.joint_acting.is_some() {
+        if let Some(result) = turn_phase_step(state, END_TURN_CHAIN[phase]) {
             return result;
         }
     }
     StepResult::Advanced
+}
+
+/// One step of the [`end_turn_dispatch`] chain (both drives): run `phase`;
+/// `Some` when the chain stops there with that result.
+pub(crate) fn turn_phase_step(state: &mut CombatState, phase: crate::TurnPhase) -> Option<StepResult> {
+    let result = run_end_turn_step(state, phase.index());
+    // A joint search seated a teammate to play: the turn is not over.
+    (!matches!(result, StepResult::Advanced) || state.coop.joint_acting.is_some()).then_some(result)
 }
 
 /// `end_player_turn_phase_two` granted an extra player turn and left the phase

@@ -107,6 +107,71 @@ impl CombatState {
     }
 }
 
+/// One phase of the turn-boundary table (plan §3.4 "페이즈 표", Phase 2.4):
+/// C# `CombatManager`'s order from the player's end of turn to the next
+/// player turn's play phase. It is the state of
+/// [`crate::exec::Frame::Turn`], and [`Self::END_TURN`] is the chain
+/// `Action::EndTurn` runs (`combat_loop::end_turn_dispatch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TurnPhase {
+    /// `EndPlayerTurnPhaseOneInternal` (`combat_loop::end_player_turn_phase_one`).
+    PlayerTurnEndOne,
+    /// `EndPlayerTurnPhaseTwoInternal` (`combat_loop::end_player_turn_phase_two`).
+    PlayerTurnEndTwo,
+    /// The enemy side's start (`combat_loop::enemy_turn_start`).
+    EnemyTurnStart,
+    /// `ExecuteEnemyTurn` (`combat_loop::enemy_turn_exec`).
+    EnemyTurnExec,
+    /// `EndEnemyTurnInternal` (`combat_loop::enemy_turn_end`).
+    EnemyTurnEnd,
+    /// The next player turn's start (`combat_loop::start_player_turn`).
+    PlayerTurnStart,
+}
+
+impl TurnPhase {
+    /// The `EndTurn` chain, in order. Its indices are the phase numbers of
+    /// `combat_loop::end_turn_phase` / `end_turn_dispatch_from`.
+    pub const END_TURN: [Self; 6] = [
+        Self::PlayerTurnEndOne,
+        Self::PlayerTurnEndTwo,
+        Self::EnemyTurnStart,
+        Self::EnemyTurnExec,
+        Self::EnemyTurnEnd,
+        Self::PlayerTurnStart,
+    ];
+
+    /// The phase's index in [`Self::END_TURN`].
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The phase after this one, `None` after the last.
+    #[inline]
+    #[must_use]
+    pub const fn next(self) -> Option<Self> {
+        let i = self.index() + 1;
+        if i < Self::END_TURN.len() {
+            Some(Self::END_TURN[i])
+        } else {
+            None
+        }
+    }
+
+    /// Whether the phase is part of the enemy side (the span an enemy-side
+    /// capture covers).
+    #[inline]
+    #[must_use]
+    pub const fn is_enemy_side(self) -> bool {
+        matches!(
+            self,
+            Self::EnemyTurnStart | Self::EnemyTurnExec | Self::EnemyTurnEnd
+        )
+    }
+}
+
 /// Which creatures a turn-boundary hook fires for (plan §3.4). The guard is
 /// part of the registration, so a body cannot forget it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -160,6 +225,20 @@ mod tests {
         assert_eq!(clock.player_turn, TurnStamp::new(4));
         assert_eq!(clock.extra_turns, 1);
         assert!(!clock.player_turn.is_first());
+    }
+
+    #[test]
+    fn turn_phase_table_is_in_index_order() {
+        for (i, p) in TurnPhase::END_TURN.iter().enumerate() {
+            assert_eq!(p.index(), i);
+            assert_eq!(p.next(), TurnPhase::END_TURN.get(i + 1).copied(), "{p:?}");
+        }
+        let enemy: Vec<_> = TurnPhase::END_TURN
+            .iter()
+            .filter(|p| p.is_enemy_side())
+            .map(|p| p.index())
+            .collect();
+        assert_eq!(enemy, [2, 3, 4]);
     }
 
     #[test]

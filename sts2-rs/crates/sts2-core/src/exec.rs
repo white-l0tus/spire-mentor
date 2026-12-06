@@ -58,6 +58,10 @@
 //! `CreatureCmd.Kill` for one felled creature (`BeforeDeath`, the player
 //! side's `AfterDeath`, the enemy half, the death power's tail).
 //!
+//! Phase 2.4 adds `Turn`: the turn-boundary chain `EndTurn` runs, one
+//! [`TurnPhase`] per step, the phases a table of values
+//! ([`TurnPhase::END_TURN`]) instead of function pointers.
+//!
 //! # Parked walks (Phase 2.2)
 //!
 //! A walk whose listener surfaced a select is the one continuation that
@@ -77,7 +81,7 @@ use crate::calc::CardSource;
 use crate::cards::{CardId, CardTags, CardType};
 use crate::damage::{DamageOutcome, DamageRec, DamageStage, KillCursor};
 use crate::monsters::Intent;
-use crate::{CardUid, CombatState, CreatureUid, StepResult};
+use crate::{CardUid, CombatState, CreatureUid, StepResult, TurnPhase};
 
 /// What one step of the per-card draw loop did
 /// ([`CombatState::draw_loop_step`]).
@@ -383,6 +387,9 @@ pub enum Frame {
     Damage { stage: DamageStage },
     /// C# `CreatureCmd.Kill` for one felled creature (`damage::kill_step`).
     Kill(KillCursor),
+    /// The turn-boundary chain (`combat_loop::end_turn_dispatch_from`): the
+    /// phase to run next. Returns the chain's `StepResult`.
+    Turn { phase: TurnPhase },
 }
 
 const _: () = assert!(
@@ -964,6 +971,17 @@ pub fn step(st: &mut CombatState) {
             });
         }
         Frame::Damage { stage } => damage_step(st, stage),
+        Frame::Turn { phase } => match crate::combat_loop::turn_phase_step(st, phase) {
+            // A stop, including an enemy-side capture that replaced the
+            // state (its stack is empty then, so this pops nothing).
+            Some(r) => st.exec.pop_returning(step_result_code(r)),
+            None => match phase.next() {
+                Some(phase) => st.exec.set_top(Frame::Turn { phase }),
+                None => st
+                    .exec
+                    .pop_returning(step_result_code(StepResult::Advanced)),
+            },
+        },
         Frame::Kill(mut k) => {
             if crate::damage::kill_step(st, &mut k) {
                 st.exec.set_top(Frame::Kill(k));
@@ -1164,6 +1182,16 @@ pub(crate) fn damage_framed(st: &mut CombatState, rec: DamageRec) -> DamageOutco
         .unwrap_or(crate::damage::NO_DAMAGE)
 }
 
+/// Frame drive of the turn-boundary chain from `first`
+/// (`combat_loop::end_turn_dispatch_from`).
+pub(crate) fn turn_framed(st: &mut CombatState, first: TurnPhase) -> StepResult {
+    let base = st.exec.depth();
+    st.exec.push(Frame::Turn { phase: first });
+    fuzz::note_push(st, base, fuzz::Kind::Turn);
+    run_to(st, base);
+    step_result_of(st.exec.take_ret())
+}
+
 /// Frame drive of one `Kill` (`damage::run_kill`).
 pub(crate) fn kill_framed(st: &mut CombatState, k: KillCursor) {
     let base = st.exec.depth();
@@ -1350,6 +1378,7 @@ pub mod fuzz {
         Attack = 3,
         Damage = 4,
         Kill = 5,
+        Turn = 6,
     }
 
     std::thread_local! {
@@ -1548,6 +1577,24 @@ pub mod fuzz {
         }
         parity_counters::restore(saved);
         bump_n(Counter::ExecPathMismatch, bad);
+        (1, bad)
+    }
+
+    /// Z-2 / I-A4 for `Frame::Turn` (Phase 2.4): the turn-boundary chain
+    /// `EndTurn` runs, stopped after every phase. Returns `(turns tried,
+    /// mismatches)`.
+    pub fn z2_turn(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let Some((start, base)) = capture(st, crate::Action::EndTurn, Kind::Turn) else {
+            parity_counters::restore(saved);
+            return (0, 0);
+        };
+        let bad = z2_from(&start, base, "z2 turn");
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
         (1, bad)
     }
 
