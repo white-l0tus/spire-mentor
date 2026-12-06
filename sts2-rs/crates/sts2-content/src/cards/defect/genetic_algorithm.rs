@@ -9,6 +9,7 @@ use super::prelude::*;
 /// same CardInstance gain more. The Python pin
 /// (`sts2-rl-agent@01c094d:sts2_env/cards/defect.py:687-697`) started at
 /// 0 — the C# decomp is authoritative. Bead `sts2-rs-y71z`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_genetic_algorithm(
     state: &mut CombatState,
     _t: Option<CreatureUid>,

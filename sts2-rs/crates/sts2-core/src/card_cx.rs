@@ -68,7 +68,7 @@ impl<'a> CardCx<'a> {
     /// [`crate::card_effects::dispatch`] (tests, card-less callers) states
     /// no card; its context keeps the legacy resolving source.
     #[inline]
-    #[allow(deprecated)]
+    #[allow(deprecated, clippy::disallowed_methods)]
     pub fn resolving(st: &'a mut CombatState) -> Self {
         let src = match st.resolving_card {
             Some(uid) => Src::play(uid),

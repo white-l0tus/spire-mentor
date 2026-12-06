@@ -178,6 +178,7 @@ pub(crate) fn play_wah_ki(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> Eff
 
 /// `Timber.cs`: attack (20, +5); if that hit killed the target, a second
 /// attack on all opponents with `OnKillDamage` (30, +5).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_timber(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Timber");
     let dmg = current_damage(state);

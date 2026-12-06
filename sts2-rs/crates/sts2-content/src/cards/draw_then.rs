@@ -72,6 +72,7 @@ fn after_each_exhaust(state: &mut CombatState, tail: DrawThen) {
 }
 
 /// The code an exhaust loop's card runs once every exhaust is done.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn after_exhaust_loop(state: &mut CombatState, tail: DrawThen) {
     match tail {
         // `base.IsUpgraded` is read after the exhausts (Stoke.cs:28-33): an

@@ -11555,6 +11555,7 @@ pub(crate) fn tally_hardened_shell_damage(
 /// `tally_hardened_shell` is false on the `apply_damage` path, which tallies
 /// HardenedShell itself AFTER `AfterDamageGiven` (see
 /// [`tally_hardened_shell_damage`]).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn after_damage_received_lanes(
     state: &mut CombatState,
     ctx: &DamageCtx,
@@ -15469,6 +15470,7 @@ const BEFORE_CARD_PLAYED_POWERS_KINDS: crate::PowerKindSet = crate::PowerKindSet
 /// attack command (`GigantificationPower.cs:27-50`). The latched card uid is
 /// kept in the power's `counter` (0 = not latched). Called on each powered hit
 /// by the player or the Osty; a no-op once latched.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn latch_gigantification(state: &mut CombatState) {
     if !power_kind_live(state, PowerKind::Gigantification) {
         return;

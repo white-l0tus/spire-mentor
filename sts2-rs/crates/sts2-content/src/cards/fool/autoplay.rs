@@ -11,6 +11,7 @@ use sts2_core::{CardUid, CombatState, CreatureUid};
 /// `CardCmd.AutoPlay` the first. Both shuffles read the stream even when
 /// empty; an empty hand plays nothing but the loop goes on. A surfaced select
 /// parks the iterations still owed (Catastrophe's shape).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_the_fool(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let Some(me) = card_effects::resolving_card_uid(state) else {
         return EffectResult::Resolved;

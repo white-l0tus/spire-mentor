@@ -4,6 +4,7 @@ use super::prelude::*;
 /// Momentum Strike. Cost 1. Deal `base_damage`. Pin
 /// `sts2-rl-agent@01c094d:sts2_env/cards/defect.py::momentum_strike` is a
 /// straight `apply_damage` — no per-orb scaling at this pin.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_momentum_strike(
     state: &mut CombatState,
     target: Option<CreatureUid>,

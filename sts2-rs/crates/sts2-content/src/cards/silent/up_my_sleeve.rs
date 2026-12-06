@@ -15,6 +15,7 @@ use super::prelude::*;
 ///
 /// The `TimesPlayedThisCombat` counter is purely cosmetic (hover-tip only at
 /// `UpMySleeve.cs:18-26`), so it stays unmodeled.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_up_my_sleeve(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     let count = if current_card_upgraded(state) { 4 } else { 3 };
     for _ in 0..count {

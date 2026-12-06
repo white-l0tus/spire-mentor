@@ -77,6 +77,7 @@ impl CardSource {
     /// one [`crate::card_effects::resolving_card_uid`] call.
     #[inline]
     #[must_use]
+    #[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
     pub fn uid(self, state: &CombatState) -> Option<CardUid> {
         match self {
             Self::Resolving => crate::card_effects::resolving_card_uid(state),
@@ -185,6 +186,10 @@ impl Src {
     /// query is lowered to a [`BlockCtx`], as
     /// `card_effects::modify_player_block_move` always did.
     #[must_use]
+    #[deprecated(
+        note = "the implicit play.last()-inferred source (I-D1); state it with Src::play / \
+                preview / power / relic / monster / forwarded"
+    )]
     pub const fn legacy_resolving(dealer: CreatureRef) -> Self {
         Self {
             dealer,

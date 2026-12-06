@@ -164,6 +164,7 @@ fn all_props() -> Vec<ValueProps> {
 }
 
 #[test]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn legacy_src_equals_modify_damage() {
     let mut rng = Rng(0xCA1C_0001);
     for _ in 0..300 {
@@ -307,6 +308,7 @@ fn block_bases() -> impl Iterator<Item = i32> {
 }
 
 #[test]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn block_parts_equal_modify_player_block_move_at_every_base() {
     let mut rng = Rng(0xCA1C_0004);
     let mut non_unit = 0usize;
@@ -407,6 +409,7 @@ fn stretch_preview_override_equals_the_staged_clone() {
 }
 
 #[test]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn hit_results_match_block_then_modify_hp_lost() {
     let mut rng = Rng(0xCA1C_0006);
     for _ in 0..200 {
@@ -440,6 +443,7 @@ fn hit_results_match_block_then_modify_hp_lost() {
 }
 
 #[test]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn card_source_reads_match_the_legacy_helpers() {
     let mut rng = Rng(0xCA1C_0007);
     for _ in 0..200 {

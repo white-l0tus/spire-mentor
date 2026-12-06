@@ -1018,6 +1018,7 @@ fn pen_nib_doubles(
 /// carries no card, so the listener saw Thrash. As the 9th attack the fold is
 /// x2 in C# and x1 in the listener; as the marked 10th it is the other way
 /// round. `(1, 1)` without a live Pen Nib.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn pen_nib_fold_rescale(
     state: &CombatState,
     fold_source: sts2_core::CardUid,

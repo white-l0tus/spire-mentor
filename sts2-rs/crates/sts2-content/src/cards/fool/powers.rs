@@ -230,6 +230,7 @@ pub(crate) fn play_mythic_form(state: &mut CardCx<'_>, _t: Option<CreatureUid>) 
 /// IncreasedAim` (the card's `Generic` var), then the Instanced
 /// `ShowOffPower` 2 (+1) with `ShowOffInstance = this`: the new instance's
 /// `counter` holds the card's uid, for the power's fatal-kill `IncreaseAim`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_show_off(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let uid = card_effects::resolving_card_uid(state);
     let increased = card_effects::resolving_card_inst(state)

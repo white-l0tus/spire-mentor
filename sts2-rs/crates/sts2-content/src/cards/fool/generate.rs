@@ -161,6 +161,7 @@ pub(crate) fn play_growth(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> Ef
 /// `Growth.cs` (v0.114.0): `GainBlock` (8, +3); then, when the hand holds
 /// Sadness, `StableShuffle(Rng.CombatCardSelection)` them and transform the
 /// first into a clone of this Growth.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn play_growth_v0114(state: &mut CombatState) -> EffectResult {
     card_effects::gain_block_player(state, current_block(state));
     let mut sadness = sadness_in_hand(state);

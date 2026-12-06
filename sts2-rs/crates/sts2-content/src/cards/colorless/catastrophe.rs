@@ -9,6 +9,7 @@ use super::prelude::*;
 /// keyword machinery routed through a non-hand source pile, which is
 /// Phase 7 work. Registered as a marker for coverage census.
 /// Bead `sts2-rs-2h42`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_catastrophe(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     // C# `Catastrophe.cs` `OnPlay`: `for i in 0..Cards: chosen =
     // Draw.Where(!Unplayable).StableShuffle(Shuffle).FirstOrDefault();

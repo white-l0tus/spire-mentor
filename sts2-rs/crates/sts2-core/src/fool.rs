@@ -613,6 +613,7 @@ fn remove_impaled_if_no_arrows(state: &mut CombatState, target: CreatureUid) {
 /// stuck in `target`. A `DestroyAfterImpaled` arrow is destroyed silently;
 /// otherwise `Hook.AfterArrowDislodged` runs and the arrow is retrieved.
 /// Does NOT remove an emptied `ImpaledPower` (callers do, as in C#).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn dislodge_first(state: &mut CombatState, target: CreatureUid) {
     dislodge_first_from(state, target, crate::card_effects::resolving_card_uid(state));
 }
@@ -650,6 +651,7 @@ pub fn dislodge_arrow(state: &mut CombatState, target: CreatureUid) {
 }
 
 /// `ImpaledPower.DislodgeAllArrows` + `PowerCmd.Remove`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn dislodge_all(state: &mut CombatState, target: CreatureUid) {
     dislodge_all_from(state, target, crate::card_effects::resolving_card_uid(state));
 }
@@ -666,6 +668,7 @@ fn dislodge_all_from(state: &mut CombatState, target: CreatureUid, source: Optio
 /// `ImpaledPower.AfterDamageReceived`: a powered attack hit from the
 /// applier (the player) on the impaled creature ticks `HitCounter`; at 0 it
 /// resets to 3, dislodges one arrow and drops an emptied power.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn on_damage_received(
     state: &mut CombatState,
     target: CreatureUid,

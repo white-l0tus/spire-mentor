@@ -18,6 +18,7 @@ use super::prelude::*;
 /// auto-discard without a prompt (FirstOrDefault precedent). The
 /// start-of-turn Shiv listener is the `PowerKind::InfiniteBlades` arm in
 /// `hooks.rs` (bead `sts2-rs-m4kb`).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_hidden_daggers(
     state: &mut CombatState,
     _t: Option<CreatureUid>,

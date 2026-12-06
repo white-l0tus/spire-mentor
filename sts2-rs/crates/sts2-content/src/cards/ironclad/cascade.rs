@@ -21,6 +21,7 @@ use super::prelude::*;
 /// used by Havoc, `ironclad.rs:461`); Cascade loops it `count`
 /// times to mirror Python `auto_play_from_draw(owner, count)`. Bead
 /// `sts2-rs-1vv5`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_cascade(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     // Pull `energy_spent` + `upgraded` off the just-played card. The
     // Play pile's last entry is this Cascade instance (mirrors the

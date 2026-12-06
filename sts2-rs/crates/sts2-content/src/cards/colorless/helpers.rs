@@ -232,6 +232,7 @@ pub const HIDDEN_GEM_REPLAY_UPGRADED: i32 = 3;
 /// turn (Bolas / ThrummingHatchet `BeforeHandDraw`). C# `CombatHistoryEntry`
 /// stamps `PlayerCombatState.TurnNumber` (`CombatHistoryEntry.cs:55`), which
 /// an extra turn bumps but the round does not. Bead `sts2-rs-219ds`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn stamp_return_if_played(state: &mut CombatState) {
     if let Some(played) = sts2_core::card_effects::resolving_card_uid(state) {
         sts2_core::card_effects::set_card_var(
@@ -1585,6 +1586,7 @@ pub fn mad_science_variant_of(card: &sts2_core::cards::Card) -> (CardType, Tinke
 
 /// [`mad_science_variant_of`] for the MadScience currently resolving on the
 /// top of the Play pile.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn mad_science_variant(state: &CombatState) -> (CardType, TinkerTimeRider) {
     sts2_core::card_effects::resolving_card_inst(state).map_or(
         (CardType::Attack, TinkerTimeRider::None),

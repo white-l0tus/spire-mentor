@@ -17,6 +17,7 @@ use super::prelude::*;
 /// `energy_spent_this_turn` and subtracting it would under-count by one play.
 /// The subtraction is therefore keyed to whether THIS card is the one
 /// resolving, which is exactly when the energy has already been spent.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn preview_helix_drill(
     state: &CombatState,
     card: &Card,

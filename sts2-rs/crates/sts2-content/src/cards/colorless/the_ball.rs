@@ -14,6 +14,7 @@ use super::prelude::*;
 /// `sts2_core::coop::hand_over_played_card` when it leaves Play (GH #1017). The
 /// per-play growth mutates this instance's damage base, which moves with the
 /// card and survives a downgrade exactly like C#'s `AfterDowngraded` re-add.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_the_ball(state: &mut CombatState, target: Option<CreatureUid>) -> EffectResult {
     let t = target.expect("TheBall: Enemy-targeted");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));

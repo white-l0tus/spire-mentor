@@ -16,6 +16,7 @@ pub(crate) fn current_block(state: &CombatState) -> i32 {
 /// Currently-resolving card's `CardUid` (1-based index into `state.cards`),
 /// or `None` when no card is resolving (GH #422 — an effect can move the
 /// resolving card off the Play pile while its plays are still owed).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn current_card_uid(state: &CombatState) -> Option<sts2_core::CardUid> {
     sts2_core::card_effects::resolving_card_uid(state)
 }

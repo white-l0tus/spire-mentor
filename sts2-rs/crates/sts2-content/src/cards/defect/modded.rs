@@ -34,6 +34,7 @@ pub(crate) fn play_modded(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 /// Modded's `EnergyCost.AddThisCombat(1)` on the just-played card
 /// (Modded.cs:28): pays off a below-zero cost debt first, as C#'s unclamped
 /// Relative does.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn modded_cost_up(state: &mut CombatState) {
     if let Some(uid) = sts2_core::card_effects::resolving_card_uid(state) {
         state.add_card_cost_this_combat(uid, 1);

@@ -484,6 +484,7 @@ pub fn apply_damage(
 /// when the proximate source isn't the top-of-`Play` card (e.g. a relic
 /// listener that passes an explicit `card_id`). Bead `sts2-rs-nwz1n`.
 #[inline]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn originating_card_uid(state: &CombatState, card: Option<CardId>) -> Option<crate::CardUid> {
     let card_id = card?;
     let uid = crate::card_effects::resolving_card_uid(state)?;
@@ -712,6 +713,7 @@ pub fn flash_damage_amount_modifiers_src(
 /// up-front (see that fn's note on C# loop-then-Kill ordering);
 /// [`apply_damage_full`] composes the two for the single-hit path. Bead
 /// `sts2-rs-8gzvn`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn apply_damage_with_final(
     state: &mut CombatState,
     dealer: CreatureRef,
@@ -760,6 +762,7 @@ fn describe_dealer(state: &CombatState, dealer: CreatureRef) -> String {
     }
 }
 
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn apply_damage_with_final_impl(
     state: &mut CombatState,
     dealer: CreatureRef,

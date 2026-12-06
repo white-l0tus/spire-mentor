@@ -82,6 +82,7 @@ pub(crate) type PreviewFn = fn(&CombatState, &Card, Option<CreatureUid>) -> i32;
 /// in-flight card the handler's old `current_damage()` / `current_upgraded()`
 /// reads were implicitly about. Returns 0 when nothing is resolving, matching
 /// those helpers' own behaviour.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn resolving_preview(
     state: &CombatState,
     f: PreviewFn,

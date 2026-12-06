@@ -9,6 +9,7 @@ use super::prelude::*;
 ///
 /// **Bead `sts2-rs-j9x8`**: shipped the late-effect bus and wired
 /// MakeItSo as the first consumer.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_make_it_so(
     state: &mut CombatState,
     target: Option<CreatureUid>,

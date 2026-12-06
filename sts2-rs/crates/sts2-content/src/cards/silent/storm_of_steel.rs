@@ -6,6 +6,7 @@ use super::prelude::*;
 /// spawned Shiv when the card itself is upgraded
 /// (`if (IsUpgraded) foreach (item) CardCmd.Upgrade(item)`). Bead
 /// `sts2-rs-i9zl7` adds the upgrade rider that the prior port dropped.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_storm_of_steel(
     state: &mut CombatState,
     _t: Option<CreatureUid>,
