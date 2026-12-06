@@ -37,13 +37,27 @@
 //! # Frames
 //!
 //! Only the frames with a step function exist; plan §3.1.2 lists the rest
-//! (`Turn`, `PlayCard`, `HookWalk`, `Attack`, `Damage`, `Kill`, …), each
-//! added with its driver step. `Draw` is the first vertical slice (Phase
-//! 2.1): C# `CardPileCmd.Draw`'s per-card loop.
+//! (`Turn`, `PlayCard`, `Attack`, `Damage`, `Kill`, …), each added with its
+//! driver step. `Draw` is the first vertical slice (Phase 2.1): C#
+//! `CardPileCmd.Draw`'s per-card loop. `HookWalk` (Phase 2.2) is a resumed
+//! `Hook.AfterCardPlayed` listener walk.
+//!
+//! # Parked walks (Phase 2.2)
+//!
+//! A walk whose listener surfaced a select is the one continuation that
+//! already outlives an [`apply`](crate::apply) return as a *value*: a
+//! [`HookWalk`] cursor (event and listener range, `Copy`) parked on the
+//! stack with its listener snapshot in the shared [`ExecStack::walk_buf`].
+//! Parked walks are not frames (the driver never steps them); resuming one
+//! moves it onto the frame stack as [`Frame::HookWalk`]. Phase 3 merges the
+//! two once frames stop unwinding.
+
+use std::num::NonZeroU32;
 
 use smallvec::SmallVec;
 
-use crate::CombatState;
+use crate::cards::{CardTags, CardType};
+use crate::{CardUid, CombatState};
 
 /// What one step of the per-card draw loop did
 /// ([`CombatState::draw_loop_step`]).
@@ -78,6 +92,70 @@ impl DrawFlags {
     }
 }
 
+/// Which hook a [`HookWalk`] walks. Only `AfterCardPlayed` parks today
+/// (plan §6.2 item 2.2 starts there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookId {
+    /// C# `Hook.AfterCardPlayed`.
+    AfterCardPlayed,
+}
+
+/// One listener of a walk's snapshot (plan §3.3 `ListenerRef`): the power
+/// instance and the per-play amount its arming handed the walk when it
+/// parked (C# `amountsForPlayedCards`, keyed by card; `0` when the listener
+/// owns none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ListenerRef {
+    pub uid: NonZeroU32,
+    pub owned: i32,
+}
+
+/// The `AfterCardPlayed` event a walk delivers (the parts of C# `CardPlay`
+/// its listeners read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CardPlayEv {
+    /// The play's sequence number: the innermost (largest) parked play
+    /// resumes first.
+    pub seq: u32,
+    /// The played card (Stretch's latch).
+    pub card: Option<CardUid>,
+    /// The played card's tags.
+    pub tags: CardTags,
+    /// The played card's type: Storm / Subroutine fire for a Power, Master
+    /// Planner for a Skill.
+    pub card_type: Option<CardType>,
+    /// Whether the played card is an Attack (Calamity).
+    pub is_attack: bool,
+    /// Whether the played card is a Soul (Haunt, Devour Life).
+    pub is_soul: bool,
+}
+
+/// A hook walk's cursor state (plan §3.1.2 `HookWalk`): the hook, its event
+/// and the walk's listener snapshot, a range of [`ExecStack::walk_buf`].
+/// `Copy` and at most 20 bytes, so it rides in a [`Frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HookWalk {
+    pub hook: HookId,
+    pub ev: CardPlayEv,
+    start: u8,
+    len: u8,
+}
+
+impl HookWalk {
+    /// Listeners in the walk's snapshot.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
 /// pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,11 +167,19 @@ pub enum Frame {
         moved: u32,
         flags: DrawFlags,
     },
+    /// A resumed hook walk: `next` is the cursor into `walk`'s listener
+    /// snapshot. Returns `1` when a listener surfaced a select again (the
+    /// rest parked), else `0`.
+    HookWalk { walk: HookWalk, next: u8 },
 }
 
 const _: () = assert!(
     core::mem::size_of::<Frame>() <= 32,
     "Frame must stay <= 32 bytes"
+);
+const _: () = assert!(
+    core::mem::size_of::<HookWalk>() <= 20,
+    "HookWalk must stay <= 20 bytes"
 );
 
 /// Inline frame capacity: the deepest frame nesting the engine reaches
@@ -108,21 +194,29 @@ pub struct ExecStack {
     /// The return value of the frame that popped last (a frame's result is
     /// read by the code that pushed it, right after [`run_to`]).
     ret: u32,
+    /// Listener snapshots of the parked walks and the `HookWalk` frames,
+    /// each a range (plan §3.1.2 `walk_buf`).
+    walk_buf: SmallVec<[ListenerRef; 4]>,
+    /// Walks parked behind a surfaced select, in park order (see the module
+    /// docs). Resumed innermost play first.
+    parked: SmallVec<[HookWalk; 1]>,
 }
 
 impl Clone for ExecStack {
     #[inline]
     fn clone(&self) -> Self {
-        // `Frame: Copy`: one memcpy, and nothing at all at rest.
+        // Every element is `Copy`: memcpys, and nothing at all at rest.
         Self {
             frames: SmallVec::from_slice(&self.frames),
             ret: self.ret,
+            walk_buf: SmallVec::from_slice(&self.walk_buf),
+            parked: SmallVec::from_slice(&self.parked),
         }
     }
 }
 
 const _: () = assert!(
-    core::mem::size_of::<ExecStack>() <= 32 * INLINE_FRAMES + 24,
+    core::mem::size_of::<ExecStack>() <= 32 * INLINE_FRAMES + 96,
     "ExecStack grew past its inline budget"
 );
 
@@ -132,6 +226,107 @@ impl ExecStack {
         Self {
             frames: SmallVec::new(),
             ret: 0,
+            walk_buf: SmallVec::new(),
+            parked: SmallVec::new(),
+        }
+    }
+
+    /// Drop every frame and its buffers, keeping the parked walks: a state
+    /// cloned mid-command whose continuation is a snapshot replay, not
+    /// these frames (Z-1, `combat_loop`'s enemy-side capture).
+    pub fn clear_frames(&mut self) {
+        while let Some(f) = self.frames.pop() {
+            if let Frame::HookWalk { walk, .. } = f {
+                self.remove_walk_range(walk.start, walk.len);
+            }
+        }
+        self.ret = 0;
+    }
+
+    // ── parked walks (Phase 2.2) ──
+
+    /// Whether any walk is parked behind a select.
+    #[inline]
+    #[must_use]
+    pub fn has_parked_walks(&self) -> bool {
+        !self.parked.is_empty()
+    }
+
+    /// The parked walks, in park order.
+    #[inline]
+    #[must_use]
+    pub fn parked_walks(&self) -> &[HookWalk] {
+        &self.parked
+    }
+
+    /// The listener snapshot of `walk` (a parked walk or a frame's).
+    #[inline]
+    #[must_use]
+    pub fn listeners(&self, walk: &HookWalk) -> &[ListenerRef] {
+        let s = walk.start as usize;
+        &self.walk_buf[s..s + walk.len as usize]
+    }
+
+    /// Append `slots` to the snapshot buffer as a new walk's range.
+    fn alloc_walk(&mut self, hook: HookId, ev: CardPlayEv, slots: &[ListenerRef]) -> HookWalk {
+        let start = u8::try_from(self.walk_buf.len()).expect("walk_buf overflow");
+        let len = u8::try_from(slots.len()).expect("walk listener overflow");
+        self.walk_buf.extend_from_slice(slots);
+        HookWalk {
+            hook,
+            ev,
+            start,
+            len,
+        }
+    }
+
+    /// Park a walk with listener snapshot `slots` (pushed last, like the
+    /// pre-2.2 `deferred_walks.push`).
+    pub fn park_walk(&mut self, hook: HookId, ev: CardPlayEv, slots: &[ListenerRef]) {
+        let w = self.alloc_walk(hook, ev, slots);
+        self.parked.push(w);
+    }
+
+    /// Remove the parked walk at `i` and its snapshot range, returning the
+    /// cursor and a copy of its listeners.
+    fn unpark_at(&mut self, i: usize) -> (HookWalk, SmallVec<[ListenerRef; 4]>) {
+        let w = self.parked.remove(i);
+        let slots = SmallVec::from_slice(self.listeners(&w));
+        self.remove_walk_range(w.start, w.len);
+        (w, slots)
+    }
+
+    /// Take the parked walk of the innermost play (the largest `seq`; the
+    /// last of equals, as `Iterator::max_by_key`).
+    pub fn take_innermost_walk(&mut self) -> Option<(HookWalk, SmallVec<[ListenerRef; 4]>)> {
+        let i = (0..self.parked.len()).max_by_key(|&i| self.parked[i].ev.seq)?;
+        Some(self.unpark_at(i))
+    }
+
+    /// Take the first parked walk of the play with sequence `seq`.
+    pub fn take_walk_of(&mut self, seq: u32) -> Option<(HookWalk, SmallVec<[ListenerRef; 4]>)> {
+        let i = self.parked.iter().position(|w| w.ev.seq == seq)?;
+        Some(self.unpark_at(i))
+    }
+
+    /// Cut `[start, start + len)` out of the snapshot buffer and shift every
+    /// range above it (parked walks and `HookWalk` frames) down.
+    fn remove_walk_range(&mut self, start: u8, len: u8) {
+        if len == 0 {
+            return;
+        }
+        let (s, n) = (start as usize, len as usize);
+        self.walk_buf.drain(s..s + n);
+        let fix = |w: &mut HookWalk| {
+            if w.start > start {
+                w.start -= len;
+            }
+        };
+        self.parked.iter_mut().for_each(fix);
+        for f in &mut self.frames {
+            if let Frame::HookWalk { walk, .. } = f {
+                fix(walk);
+            }
         }
     }
 
@@ -174,10 +369,14 @@ impl ExecStack {
         }
     }
 
-    /// Pop the top frame, recording its return value.
+    /// Pop the top frame, recording its return value and releasing its
+    /// buffer range.
     #[inline]
     fn pop_returning(&mut self, ret: u32) {
-        self.frames.pop();
+        match self.frames.pop() {
+            Some(Frame::HookWalk { walk, .. }) => self.remove_walk_range(walk.start, walk.len),
+            _ => {}
+        }
         self.ret = ret;
     }
 
@@ -216,6 +415,31 @@ pub fn step(st: &mut CombatState) {
                 _ => st.exec.pop_returning(mv),
             }
         }
+        Frame::HookWalk { walk, next } => {
+            if next >= walk.len {
+                st.exec.pop_returning(0);
+                return;
+            }
+            let slot = st.exec.walk_buf[walk.start as usize + next as usize];
+            let suspended = crate::fool::walk_listener_step(st, &walk.ev, slot);
+            // Re-read the cursor: a nested walk that finished below this
+            // one shifted its range.
+            let Some(Frame::HookWalk { walk, .. }) = st.exec.top() else {
+                unreachable!("a nested command left its frame on the stack");
+            };
+            if suspended {
+                // Unwind (transition rule): the rest parks, as inline.
+                let rest: SmallVec<[ListenerRef; 4]> =
+                    SmallVec::from_slice(&st.exec.listeners(&walk)[next as usize + 1..]);
+                st.exec.pop_returning(1);
+                crate::fool::park_after_card_played(st, walk.ev, &rest);
+            } else {
+                st.exec.set_top(Frame::HookWalk {
+                    walk,
+                    next: next + 1,
+                });
+            }
+        }
     }
 }
 
@@ -241,15 +465,94 @@ pub(crate) fn draw_framed(st: &mut CombatState, n: i32, from_hand_draw: bool) ->
     st.exec.take_ret() as usize
 }
 
+/// Frame drive of a resumed walk (`fool::run_walk`): returns whether a
+/// listener surfaced a select again.
+pub(crate) fn walk_framed(st: &mut CombatState, walk: HookWalk, slots: &[ListenerRef]) -> bool {
+    let base = push_walk(st, walk, slots);
+    run_to(st, base);
+    st.exec.take_ret() != 0
+}
+
+/// Push a `HookWalk` frame over `slots`; returns the stack base to drive to.
+fn push_walk(st: &mut CombatState, walk: HookWalk, slots: &[ListenerRef]) -> usize {
+    let base = st.exec.depth();
+    let walk = st.exec.alloc_walk(walk.hook, walk.ev, slots);
+    st.exec.push(Frame::HookWalk { walk, next: 0 });
+    base
+}
+
 /// Rust-only fuzzers over the frame drive (plan §5.3 Z-2, Z-6). They clone
 /// the state they are given and leave the caller's state and this thread's
 /// [`crate::parity_counters`] untouched, except for bumping the mismatch
 /// counters ([`crate::parity_counters::Counter::ExecResumeMismatch`],
 /// [`crate::parity_counters::Counter::ExecPathMismatch`]).
 pub mod fuzz {
-    use super::{draw_framed, run_to, step, DrawFlags, Frame};
+    use super::{draw_framed, push_walk, run_to, step, DrawFlags, Frame};
     use crate::parity_counters::{self, Counter};
     use crate::{CombatState, ExecDrive};
+
+    fn bump_n(c: Counter, n: u32) {
+        for _ in 0..n {
+            parity_counters::bump(c);
+        }
+    }
+
+    /// Z-6 / I-X1 for a parked walk (Phase 2.2): resuming the parked
+    /// `AfterCardPlayed` walks inline and through `Frame::HookWalk` reach
+    /// equal states. Only states with a parked walk count; returns
+    /// `(states tried, mismatches)`.
+    pub fn z6_walk(st: &CombatState) -> (u32, u32) {
+        if !st.exec.has_parked_walks() {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let mut a = with_drive(st, ExecDrive::Inline);
+        let ra = crate::fool::run_deferred_walks(&mut a);
+        let mut b = with_drive(st, ExecDrive::Frames);
+        let rb = crate::fool::run_deferred_walks(&mut b);
+        b.host.drive = ExecDrive::Inline;
+        let bad = u32::from(ra != rb || a != b || !b.exec.is_empty());
+        if bad != 0 {
+            report_diff("z6 walk", &a, &b);
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecPathMismatch, bad);
+        (1, bad)
+    }
+
+    /// Z-2 / I-A4 for `Frame::HookWalk`: stop the innermost parked walk at
+    /// every listener boundary, resume on a clone, compare. Returns
+    /// `(states tried, mismatches)`.
+    pub fn z2_walk(st: &CombatState) -> (u32, u32) {
+        let mut start = with_drive(st, ExecDrive::Frames);
+        let Some((walk, slots)) = start.exec.take_innermost_walk() else {
+            return (0, 0);
+        };
+        let saved = parity_counters::save();
+        let mut want = start.clone();
+        let want_ret = super::walk_framed(&mut want, walk, &slots);
+        let mut bad = 0;
+        for k in 1..=slots.len() + 1 {
+            let mut b = start.clone();
+            let base = push_walk(&mut b, walk, &slots);
+            for _ in 0..k {
+                if b.exec.depth() <= base {
+                    break;
+                }
+                step(&mut b);
+            }
+            let mut c = b.clone();
+            drop(b);
+            run_to(&mut c, base);
+            if (c.exec.take_ret() != 0) != want_ret || c != want {
+                report_diff(&format!("z2 walk k={k}"), &want, &c);
+                bad += 1;
+            }
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
+        (1, bad)
+    }
 
     /// Draw sizes the fuzzers try from each state: one card, a typical card
     /// draw, and enough to force a reshuffle from a starting-size pile.
@@ -377,6 +680,59 @@ mod tests {
         let c = s.clone();
         assert_eq!(c, s);
         assert!(c.top().is_some());
+    }
+
+    fn ev(seq: u32) -> CardPlayEv {
+        CardPlayEv {
+            seq,
+            card: None,
+            tags: CardTags::default(),
+            card_type: None,
+            is_attack: false,
+            is_soul: false,
+        }
+    }
+
+    fn slots(uids: &[u32]) -> SmallVec<[ListenerRef; 4]> {
+        uids.iter()
+            .map(|&u| ListenerRef {
+                uid: NonZeroU32::new(u).unwrap(),
+                owned: i32::try_from(u).unwrap() * 10,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parked_walks_keep_their_snapshots_across_removals() {
+        let mut s = ExecStack::new();
+        s.park_walk(HookId::AfterCardPlayed, ev(1), &slots(&[1, 2]));
+        s.park_walk(HookId::AfterCardPlayed, ev(3), &slots(&[]));
+        s.park_walk(HookId::AfterCardPlayed, ev(2), &slots(&[3, 4, 5]));
+        // A HookWalk frame above them, as a resumed walk.
+        let w = s.alloc_walk(HookId::AfterCardPlayed, ev(9), &slots(&[6]));
+        s.push(Frame::HookWalk { walk: w, next: 0 });
+        // Innermost play first: seq 3 (the empty one).
+        let (w3, l3) = s.take_innermost_walk().unwrap();
+        assert_eq!((w3.ev.seq, l3.len()), (3, 0));
+        let (w1, l1) = s.take_walk_of(1).unwrap();
+        assert_eq!(w1.ev.seq, 1);
+        assert_eq!(&l1[..], &slots(&[1, 2])[..]);
+        // The survivors still read their own listeners.
+        assert_eq!(s.listeners(&s.parked_walks()[0]), &slots(&[3, 4, 5])[..]);
+        let Some(Frame::HookWalk { walk, .. }) = s.top() else {
+            panic!()
+        };
+        assert_eq!(s.listeners(&walk), &slots(&[6])[..]);
+        // Dropping the frames keeps the parked walk and its range only.
+        s.clear_frames();
+        assert!(s.is_empty());
+        assert_eq!(s.walk_buf.len(), 3);
+        let c = s.clone();
+        assert_eq!(c, s);
+        let (w2, l2) = s.take_innermost_walk().unwrap();
+        assert_eq!((w2.ev.seq, &l2[..]), (2, &slots(&[3, 4, 5])[..]));
+        assert!(!s.has_parked_walks() && s.walk_buf.is_empty());
+        assert_eq!(s, ExecStack::new());
     }
 
     #[test]

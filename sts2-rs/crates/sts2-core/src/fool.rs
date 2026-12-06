@@ -125,13 +125,6 @@ pub struct FoolState {
     /// The card whose current play has begun an arrow attack command (see
     /// [`attack_skipped`]); cleared at every play start.
     pub attacked_card: Option<CardUid>,
-    /// `AfterCardPlayed` powers still owed to plays whose Lost Lute auto-play
-    /// surfaced a select, innermost last: the powers after the Lost Lute in
-    /// walk order ([`walk_defers`]), the card's tags, its play sequence and
-    /// whether it is an Attack. C# awaits the auto-play inside
-    /// `LostLutePower.AfterCardPlayed`, so the listeners after it (Motif's
-    /// draw, Calamity's card) run once the select is answered.
-    pub deferred_walks: SmallVec<[DeferredWalk; 1]>,
 }
 
 /// Index of a melody note in the per-note arrays.
@@ -1285,31 +1278,6 @@ pub const AFTER_CARD_PLAYED_KINDS: [PowerKind; 6] = [
     PowerKind::Tune,
 ];
 
-/// A parked `AfterCardPlayed` walk (see [`FoolState::deferred_walks`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DeferredWalk {
-    /// The power listeners after the Lost Lute, in walk order.
-    pub uids: SmallVec<[std::num::NonZeroU32; 4]>,
-    /// The played card's tags.
-    pub tags: CardTags,
-    /// The play's sequence number: the innermost (largest) play resumes first.
-    pub seq: u32,
-    /// Whether the played card is an Attack (Calamity).
-    pub is_attack: bool,
-    /// The played card (Stretch's latch).
-    pub card: Option<CardUid>,
-    /// The played card's type: Storm / Subroutine fire for a Power, Master
-    /// Planner for a Skill.
-    pub card_type: Option<crate::cards::CardType>,
-    /// Whether the played card is a Soul (Haunt, Devour Life).
-    pub is_soul: bool,
-    /// The per-play amounts the deferred listeners own, taken from their
-    /// arming when the walk parked ([`take_walk_snapshots`]). C# keys these
-    /// by card (`amountsForPlayedCards`), so the auto-played card that
-    /// surfaced the select re-arms and spends its own entry first.
-    pub snapshots: SmallVec<[(std::num::NonZeroU32, i32); 2]>,
-}
-
 /// The listeners a surfaced Lost Lute / Motif select holds back. C#
 /// `Hook.AfterCardPlayed` awaits each listener in `IterateHookListeners`
 /// order, so every seated-player power after the one that opened the select
@@ -1406,81 +1374,166 @@ pub fn walk_suspended(state: &CombatState, kind: PowerKind, surfaced_before: boo
     }
 }
 
+/// The `AfterCardPlayed` kinds C# v0.114.0 overrides on a power
+/// (`sts2-wiki/decompiled/v0.114.0`, every `*Power.cs` with
+/// `override Task AfterCardPlayed(`, test-only `MockCloneCardsOnPlayPower`
+/// excluded). A parked walk holds back only those of them that
+/// [`walk_defers`] lists; the rest run in their lanes before the select is
+/// answered (audit A-3, ledger candidate). [`count_walk_defer_gap`] counts
+/// them.
+pub const CS_AFTER_CARD_PLAYED_KINDS: [PowerKind; 39] = [
+    PowerKind::Afterimage,
+    PowerKind::BlackHole,
+    PowerKind::Calamity,
+    PowerKind::CurlUp,
+    PowerKind::DevourLifePower,
+    PowerKind::EchoForm,
+    PowerKind::Encore,
+    PowerKind::Enrage,
+    PowerKind::Ensemble,
+    PowerKind::Galvanic,
+    PowerKind::Gravity,
+    PowerKind::Haunt,
+    PowerKind::ImitationLearning,
+    PowerKind::Juggling,
+    PowerKind::LostLute,
+    PowerKind::Lullaby,
+    PowerKind::MasterPlanner,
+    PowerKind::Monologue,
+    PowerKind::Motif,
+    PowerKind::Oblivion,
+    PowerKind::PaleBlueDot,
+    PowerKind::Panache,
+    PowerKind::Rage,
+    PowerKind::Rupture,
+    PowerKind::SerpentForm,
+    PowerKind::Slow,
+    PowerKind::Smoggy,
+    PowerKind::Sneaky,
+    PowerKind::SongPath,
+    PowerKind::Storm,
+    PowerKind::Strangle,
+    PowerKind::Stretch,
+    PowerKind::Subroutine,
+    PowerKind::Tender,
+    PowerKind::Tune,
+    PowerKind::ViolentChord,
+    PowerKind::VitalSpark,
+    PowerKind::VoidForm,
+    PowerKind::WitheringPresence,
+];
+
+/// Count the walk-order listeners `after` a surfaced select that C# would
+/// hold back (a [`CS_AFTER_CARD_PLAYED_KINDS`] power) but this walk does not
+/// park (outside [`walk_defers`], or a lane kind when lanes do not defer).
+/// A meter for the ledger candidate (Phase 2.2); it changes nothing.
+pub fn count_walk_defer_gap(
+    state: &CombatState,
+    after: &[std::num::NonZeroU32],
+    defer_lanes: bool,
+) {
+    for &uid in after {
+        let Some(kind) = state.powers.get_by_id(uid).map(|p| p.kind) else {
+            continue;
+        };
+        let parked = walk_defers(kind) && (defer_lanes || !lane_defers(kind));
+        if !parked && CS_AFTER_CARD_PLAYED_KINDS.contains(&kind) {
+            crate::parity_counters::bump(crate::parity_counters::Counter::WalkDeferGap);
+        }
+    }
+}
+
+/// Park an `AfterCardPlayed` walk with listener snapshot `slots` on the exec
+/// stack ([`crate::exec::ExecStack::park_walk`]). Before Phase 2.2 the walk
+/// lived on `FoolState::deferred_walks`; the Fool state is still created
+/// here, as that push did.
+pub fn park_after_card_played(
+    state: &mut CombatState,
+    ev: crate::exec::CardPlayEv,
+    slots: &[crate::exec::ListenerRef],
+) {
+    let _ = fool_mut(state);
+    state
+        .exec
+        .park_walk(crate::exec::HookId::AfterCardPlayed, ev, slots);
+}
+
 /// Run the Fool `AfterCardPlayed` walks a surfaced Lost Lute auto-play
 /// deferred, innermost first. Returns `true` when one surfaced again (the
 /// rest stays owed).
 pub fn run_deferred_walks(state: &mut CombatState) -> bool {
-    loop {
-        // Innermost play first: a nested auto-play's walk can park before
-        // the play that auto-played it, so the order is by play sequence.
-        let Some(frame) = state.player.fool.as_mut().and_then(|f| {
-            let i = (0..f.deferred_walks.len()).max_by_key(|&i| f.deferred_walks[i].seq)?;
-            Some(f.deferred_walks.remove(i))
-        }) else {
-            return false;
-        };
-        if run_walk_frame(state, frame) {
+    // Innermost play first: a nested auto-play's walk can park before the
+    // play that auto-played it, so the order is by play sequence.
+    while let Some((walk, slots)) = state.exec.take_innermost_walk() {
+        if run_walk(state, walk, &slots) {
             return true;
         }
     }
+    false
 }
 
 /// Run the parked walk of the play with sequence `seq`, if any: an
 /// auto-played card's tail resuming (`TailResume::AfterPlayedWalk`). Returns
 /// `true` when it surfaced again.
 pub fn run_deferred_walk_of(state: &mut CombatState, seq: u32) -> bool {
-    let frame = state.player.fool.as_mut().and_then(|f| {
-        let i = f.deferred_walks.iter().position(|w| w.seq == seq)?;
-        Some(f.deferred_walks.remove(i))
-    });
-    frame.is_some_and(|frame| run_walk_frame(state, frame))
+    state
+        .exec
+        .take_walk_of(seq)
+        .is_some_and(|(walk, slots)| run_walk(state, walk, &slots))
 }
 
-fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
-    let DeferredWalk {
-        uids,
-        tags,
-        seq,
-        is_attack,
-        card,
-        card_type,
-        is_soul,
-        snapshots,
-    } = frame;
-    let owned = |uid| snapshots.iter().find(|(u, _)| *u == uid).map_or(0, |(_, v)| *v);
-    for (i, &uid) in uids.iter().enumerate() {
-        let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
-            continue;
-        };
-        let before = state.pending_choice.is_some();
-        match kind {
-            PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, is_attack),
-            PowerKind::Stretch => release_stretch(state, card),
-            PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
-            PowerKind::Panache => crate::hooks::panache_after_card_played(state, uid),
-            k if walk_defers_extra(k) || lane_defers(k) => crate::hooks::deferred_after_card_played(
-                state,
-                crate::hooks::DeferredListener { uid, kind: k, amount, owned: owned(uid), is_attack, is_soul, card, card_type },
-            ),
-            _ => after_card_played_power_for(state, kind, amount, tags, seq),
-        }
-        if walk_suspended(state, kind, before) {
-            let rest: SmallVec<[std::num::NonZeroU32; 4]> = uids[i + 1..].iter().copied().collect();
-            let snapshots = snapshots.iter().copied().filter(|(u, _)| rest.contains(u)).collect();
-            fool_mut(state).deferred_walks.push(DeferredWalk {
-                uids: rest,
-                tags,
-                seq,
-                is_attack,
-                card,
-                card_type,
-                is_soul,
-                snapshots,
-            });
+/// Walk `slots` (one step function, two drivers): the inline loop, or
+/// `Frame::HookWalk` under the frame drive.
+fn run_walk(
+    state: &mut CombatState,
+    walk: crate::exec::HookWalk,
+    slots: &[crate::exec::ListenerRef],
+) -> bool {
+    if state.host.drive.frames() {
+        return crate::exec::walk_framed(state, walk, slots);
+    }
+    for (i, &slot) in slots.iter().enumerate() {
+        if walk_listener_step(state, &walk.ev, slot) {
+            park_after_card_played(state, walk.ev, &slots[i + 1..]);
             return true;
         }
     }
     false
+}
+
+/// One listener of a resumed walk. Returns `true` when it surfaced a select
+/// (the caller parks the listeners after it).
+pub(crate) fn walk_listener_step(
+    state: &mut CombatState,
+    ev: &crate::exec::CardPlayEv,
+    slot: crate::exec::ListenerRef,
+) -> bool {
+    let uid = slot.uid;
+    let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
+        return false;
+    };
+    let before = state.pending_choice.is_some();
+    match kind {
+        PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, ev.is_attack),
+        PowerKind::Stretch => release_stretch(state, ev.card),
+        PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
+        PowerKind::Panache => crate::hooks::panache_after_card_played(state, uid),
+        k if walk_defers_extra(k) || lane_defers(k) => crate::hooks::deferred_after_card_played(
+            state,
+            crate::hooks::DeferredListener {
+                uid,
+                kind: k,
+                amount,
+                owned: slot.owned,
+                is_attack: ev.is_attack,
+                is_soul: ev.is_soul,
+                card: ev.card,
+                card_type: ev.card_type,
+            },
+        ),
+        _ => after_card_played_power_for(state, kind, amount, ev.tags, ev.seq),
+    }
+    walk_suspended(state, kind, before)
 }
 
 /// One Fool power's `AfterCardPlayed`, for the owner's play of a card with

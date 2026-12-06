@@ -82,11 +82,15 @@ pub enum Counter {
     /// I-X1 (Phase 2.1, fuzzer Z-6): the inline drive and the frame drive of
     /// one command reached different states.
     ExecPathMismatch,
+    /// Phase 2.2 meter (not an invariant; a ledger candidate): a listener
+    /// after a parked `AfterCardPlayed` walk's select that C# would hold back
+    /// but the walk allowlist lets run now (`fool::count_walk_defer_gap`).
+    WalkDeferGap,
 }
 
 impl Counter {
     /// Every counter, in index order.
-    pub const ALL: [Counter; 12] = [
+    pub const ALL: [Counter; 13] = [
         Counter::SrcFallbackPlayLast,
         Counter::UncapturedEnemySideSelect,
         Counter::UncapturedActionSelect,
@@ -99,6 +103,7 @@ impl Counter {
         Counter::AttackCleanedUp,
         Counter::ExecResumeMismatch,
         Counter::ExecPathMismatch,
+        Counter::WalkDeferGap,
     ];
 
     /// An invariant counter (I-*: should stay at its baseline), as opposed
@@ -133,6 +138,7 @@ impl Counter {
             Counter::AttackCleanedUp => "ib1_attack_cleaned_up",
             Counter::ExecResumeMismatch => "ia4_exec_resume_mismatch",
             Counter::ExecPathMismatch => "ix1_exec_path_mismatch",
+            Counter::WalkDeferGap => "l_walk_defer_gap",
         }
     }
 }
@@ -373,14 +379,7 @@ fn rest_slots(state: &CombatState) -> [(&'static str, bool); 22] {
         ("parked_hook_choices", log.parked_hook_choices.is_some()),
         // I-B1 / I-A2 (Phase 1.7): every attack record reached Cleanup.
         ("attack_rec", state.attacks.is_open()),
-        (
-            "deferred_walks",
-            state
-                .player
-                .fool
-                .as_ref()
-                .is_some_and(|f| !f.deferred_walks.is_empty()),
-        ),
+        ("deferred_walks", state.exec.has_parked_walks()),
     ]
 }
 
@@ -681,6 +680,7 @@ mod tests {
                 ("ib1_attack_cleaned_up", 0),
                 ("ia4_exec_resume_mismatch", 0),
                 ("ix1_exec_path_mismatch", 0),
+                ("l_walk_defer_gap", 0),
             ]
         );
         reset();

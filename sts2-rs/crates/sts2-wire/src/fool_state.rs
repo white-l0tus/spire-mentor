@@ -70,9 +70,6 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         last_finished_seq,
         lullaby_turn,
         attacked_card,
-        // Only non-empty while a Lost Lute auto-play's select is open; the
-        // wire format does not carry mid-select listener walks.
-        deferred_walks: _,
     } = f;
     let MelodyTurn {
         stamp,

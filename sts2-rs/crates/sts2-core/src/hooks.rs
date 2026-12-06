@@ -17295,24 +17295,42 @@ fn dispatch_after_card_played_ordered_enemy_hits_body(
                         })
                         .map(|u| u.0)
                         .collect();
+                    // Phase 2.2 meter: the C# listeners after this one that
+                    // the allowlist lets run now (ledger candidate).
+                    let after: smallvec::SmallVec<[std::num::NonZeroU32; 8]> = ordered_walk_uids
+                        [walk_i + 1..]
+                        .iter()
+                        .map(|u| u.0)
+                        .collect();
+                    crate::fool::count_walk_defer_gap(state, &after, defer_lanes);
                     // Pushed even with nothing left in the walk: an
                     // auto-played card's relic tail joins this frame
                     // (`combat_loop::after_card_played_buses_from`).
                     fool_walk_deferred = !rest.is_empty();
                     let snapshots = crate::fool::take_walk_snapshots(state, &rest, is_power);
                     parked.extend(rest.iter().copied());
-                    crate::fool::fool_mut(state)
-                        .deferred_walks
-                        .push(crate::fool::DeferredWalk {
-                            uids: rest,
-                            tags: ctx.card_tags,
+                    let slots: smallvec::SmallVec<[crate::exec::ListenerRef; 4]> = rest
+                        .iter()
+                        .map(|&uid| crate::exec::ListenerRef {
+                            uid,
+                            owned: snapshots
+                                .iter()
+                                .find(|(u, _)| *u == uid)
+                                .map_or(0, |(_, v)| *v),
+                        })
+                        .collect();
+                    crate::fool::park_after_card_played(
+                        state,
+                        crate::exec::CardPlayEv {
                             seq: play_seq,
-                            is_attack,
                             card: ctx.card_uid,
+                            tags: ctx.card_tags,
                             card_type: ctx.card_type,
+                            is_attack,
                             is_soul,
-                            snapshots,
-                        });
+                        },
+                        &slots,
+                    );
                 }
             }
             // Tender (HunterKiller TENDERIZING_GOOP debuff): C#

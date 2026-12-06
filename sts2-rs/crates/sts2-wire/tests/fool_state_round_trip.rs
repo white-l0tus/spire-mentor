@@ -52,7 +52,6 @@ fn fool_state_round_trips() {
         last_finished_seq: 6,
         lullaby_turn: Some(sts2_core::TurnStamp::new(round)),
         attacked_card: Some(card),
-        deferred_walks: smallvec![],
     };
     st.player.fool = Some(Box::new(f.clone()));
     let latches = sts2_core::attack::AttackLatches {

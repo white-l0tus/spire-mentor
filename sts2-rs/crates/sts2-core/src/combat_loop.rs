@@ -8877,7 +8877,7 @@ fn enemy_side_answer(state: &mut CombatState) -> Option<smallvec::SmallVec<[u8; 
         // (a `Frame::Draw` whose reshuffle opened this select). Under the
         // inline drive that continuation is the discarded native stack, so the
         // stack is empty here as it is at any rest (I-X1, Z-1 shadow).
-        shown.exec = crate::exec::ExecStack::new();
+        shown.exec.clear_frames();
         capture.captured = Some(shown);
         state.enemy_side_capture = Some(capture);
     }
@@ -9222,8 +9222,11 @@ fn after_card_played_buses_from(
         && walk_seq != 0
         && state.combat_log.after_played_is_auto_play
         && state.pending_choice.is_some()
-        && crate::fool::fool(state)
-            .is_some_and(|f| f.deferred_walks.iter().any(|w| w.seq == walk_seq))
+        && state
+            .exec
+            .parked_walks()
+            .iter()
+            .any(|w| w.ev.seq == walk_seq)
     {
         return Some(DEFERRED_AFTER_PLAYED_TAIL);
     }
