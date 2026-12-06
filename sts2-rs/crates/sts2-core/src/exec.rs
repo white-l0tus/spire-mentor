@@ -429,17 +429,22 @@ const _: () = assert!(
 const INLINE_FRAMES: usize = 4;
 
 /// The frame stack (plan §3.1.2). Lives on [`CombatState::exec`].
-#[derive(Debug, Default, PartialEq, Eq, Hash)]
+///
+/// Equality, hashing and cloning see an empty buffer box as no box
+/// ([`Self::live_aux`]): the box stays allocated while a command runs (its
+/// frames take records out and put them back every step) and is dropped
+/// when the outermost drive returns, so the two forms are the same state.
+#[derive(Debug, Default)]
 pub struct ExecStack {
     frames: SmallVec<[Frame; INLINE_FRAMES]>,
     /// The return value of the frame that popped last (a frame's result is
     /// read by the code that pushed it, right after [`run_to`]).
     ret: u32,
-    /// The walk and auto-play buffers. `None` whenever all of them are
-    /// empty (always at rest without a parked walk, and always under the
+    /// The walk and auto-play buffers. `None` at rest whenever all of them
+    /// are empty (always at rest without a parked walk, and always under the
     /// inline drive without one), so a resting state pays one pointer of
-    /// size and nothing to clone; two equal stacks never differ by an empty
-    /// box ([`Self::trim`]).
+    /// size and nothing to clone. Mid-command an empty box may stay
+    /// allocated ([`Self::trim`] runs when the outermost drive returns).
     aux: Option<Box<ExecAux>>,
 }
 
@@ -484,6 +489,16 @@ impl ExecAux {
     }
 }
 
+std::thread_local! {
+    /// One empty [`ExecAux`] kept per thread by [`ExecStack::trim`] for the
+    /// next [`ExecStack::aux_mut`]: under the frame drive nearly every
+    /// player action needs the buffers once (a `PlayCard` or `Damage`
+    /// record), and a fresh box plus its record vectors cost several
+    /// allocations per action. Only empty boxes go in, so which box a stack
+    /// gets is unobservable.
+    static SPARE_AUX: core::cell::Cell<Option<Box<ExecAux>>> = const { core::cell::Cell::new(None) };
+}
+
 impl Clone for ExecStack {
     #[inline]
     fn clone(&self) -> Self {
@@ -491,8 +506,26 @@ impl Clone for ExecStack {
         Self {
             frames: SmallVec::from_slice(&self.frames),
             ret: self.ret,
-            aux: self.aux.clone(),
+            aux: self.live_aux().map(|a| Box::new(a.clone())),
         }
+    }
+}
+
+impl PartialEq for ExecStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.frames == other.frames && self.ret == other.ret && self.live_aux() == other.live_aux()
+    }
+}
+
+impl Eq for ExecStack {}
+
+impl core::hash::Hash for ExecStack {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        // The derived hash of the fields, with an empty box hashed as `None`
+        // (`Option<&T>` and `Option<Box<T>>` hash alike).
+        self.frames.hash(state);
+        self.ret.hash(state);
+        self.live_aux().hash(state);
     }
 }
 
@@ -511,16 +544,25 @@ impl ExecStack {
         }
     }
 
+    /// The buffers, `None` when there are none or all are empty.
     #[inline]
-    fn aux_mut(&mut self) -> &mut ExecAux {
-        self.aux.get_or_insert_with(Box::default)
+    fn live_aux(&self) -> Option<&ExecAux> {
+        self.aux.as_deref().filter(|a| !a.is_empty())
     }
 
-    /// Drop the buffers once they are all empty.
+    #[inline]
+    fn aux_mut(&mut self) -> &mut ExecAux {
+        self.aux
+            .get_or_insert_with(|| SPARE_AUX.with(core::cell::Cell::take).unwrap_or_default())
+    }
+
+    /// Drop the buffers once they are all empty (into this thread's spare
+    /// slot, so the next command's frames reuse the box and its capacity).
     #[inline]
     fn trim(&mut self) {
         if self.aux.as_deref().is_some_and(ExecAux::is_empty) {
-            self.aux = None;
+            let spare = self.aux.take();
+            SPARE_AUX.with(|c| c.set(spare));
         }
     }
 
@@ -704,15 +746,12 @@ impl ExecStack {
         match self.frames.pop() {
             Some(Frame::HookWalk { walk, .. }) => {
                 self.remove_walk_range(walk.start, walk.len);
-                self.trim();
             }
             Some(Frame::AutoPlay { start, .. }) => {
                 self.aux_mut().card_buf.truncate(start as usize);
-                self.trim();
             }
             Some(Frame::EnemyMoves { start, .. }) => {
                 self.aux_mut().move_buf.truncate(start as usize);
-                self.trim();
             }
             _ => {}
         }
@@ -733,7 +772,6 @@ impl ExecStack {
             .as_deref_mut()
             .and_then(|a| a.plays.pop())
             .expect("PlayCard frame without its record");
-        self.trim();
         rec
     }
 
@@ -751,7 +789,6 @@ impl ExecStack {
             .as_deref_mut()
             .and_then(|a| a.damages.pop())
             .expect("Damage frame without its record");
-        self.trim();
         rec
     }
 
@@ -771,7 +808,6 @@ impl ExecStack {
             .as_deref_mut()
             .and_then(|a| a.scopes.pop())
             .expect("ReplayScope frame without its action");
-        self.trim();
         a
     }
 
@@ -779,7 +815,9 @@ impl ExecStack {
     #[inline]
     fn take_damage_out(&mut self) -> Option<DamageOutcome> {
         let out = self.aux.as_deref_mut().and_then(|a| a.damage_out.take());
-        self.trim();
+        if self.frames.is_empty() {
+            self.trim();
+        }
         out
     }
 
@@ -1100,6 +1138,11 @@ fn damage_step(st: &mut CombatState, stage: DamageStage) {
 pub fn run_to(st: &mut CombatState, base: usize) {
     while st.exec.depth() > base {
         step(st);
+    }
+    // The buffer box lives as long as the outermost command (its frames
+    // take records out and put them back every step); drop it once empty.
+    if base == 0 {
+        st.exec.trim();
     }
 }
 
