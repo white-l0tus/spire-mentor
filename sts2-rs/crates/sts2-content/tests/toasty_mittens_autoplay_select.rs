@@ -145,12 +145,28 @@ fn mittens_waits_for_the_auto_played_strikes_select_before_the_hand_draw() {
         "no hand draw under the select"
     );
 
-    let _ = apply(
-        &mut state,
-        Action::ResolveChoice {
-            selection: smallvec::smallvec![0],
-        },
-    );
+    // The relic walk waits behind the auto-play's resume.
+    assert!(state.pending_relic_hand_draw_resume.is_some());
+    assert!(state.pending_autoplay_resume.is_some());
+
+    // Phase 3 slice 5: after the auto-play's tail, the relic walk re-enters
+    // as `Frame::Turn { PlayerTurnStart, Some(RelicHandDraw) }` under the
+    // frame drive; the inline drive reaches the same state.
+    let mut inline = state.clone();
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Inline);
+    sts2_core::exec::fuzz::set_drive(&mut state, sts2_core::ExecDrive::Frames);
+    for s in [&mut state, &mut inline] {
+        let _ = apply(
+            s,
+            Action::ResolveChoice {
+                selection: smallvec::smallvec![0],
+            },
+        );
+    }
+    assert!(state.exec.is_idle() && inline.exec.is_idle());
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Frames);
+    assert!(state == inline, "the two drives diverged after the resume");
+    assert!(state.pending_relic_hand_draw_resume.is_none());
     assert!(state.pending_choice.is_none());
     assert!(
         state.player.discard.contains(&seeker),

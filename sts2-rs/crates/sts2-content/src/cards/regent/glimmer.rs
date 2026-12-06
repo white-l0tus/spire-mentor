@@ -25,7 +25,13 @@ pub(crate) fn play_glimmer(state: &mut CombatState, _t: Option<CreatureUid>) -> 
     if state.player.hand.is_empty() || sts2_core::combat_loop::combat_is_ending(state) {
         return EffectResult::Resolved;
     }
-    state.open_put_back_from_hand(CardId::Glimmer);
+    // The same segment the suspended draw's resume runs (Phase 3 slice 5).
+    let _ = sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::PutBackFromHand,
+        sts2_core::exec::BodySeg::card_operand(CardId::Glimmer),
+        0,
+    );
     EffectResult::Resolved
 }
 

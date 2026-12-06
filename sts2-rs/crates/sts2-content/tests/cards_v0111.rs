@@ -964,6 +964,96 @@ fn photon_cut_put_back_waits_for_a_suspended_draw_v0107() {
     );
 }
 
+/// Phase 3 slice 5: the put-back is the suspending card-body segment
+/// `BodySeg::PutBackFromHand` (`Frame::CardBody` under the frame drive), on
+/// the unsuspended play and in the Stratagem-suspended draw's resume alike.
+/// Both drives open the same select, and answering it reaches the same state.
+#[test]
+fn the_put_back_segment_is_the_same_under_both_drives() {
+    use sts2_core::exec::fuzz::set_drive;
+    use sts2_core::ExecDrive;
+    fn both(state: &CombatState, act: impl Fn(&mut CombatState)) -> CombatState {
+        let mut framed = state.clone();
+        set_drive(&mut framed, ExecDrive::Frames);
+        let mut inline = state.clone();
+        set_drive(&mut inline, ExecDrive::Inline);
+        act(&mut framed);
+        act(&mut inline);
+        assert!(framed.exec.is_idle() && inline.exec.is_idle());
+        set_drive(&mut inline, ExecDrive::Frames);
+        assert!(framed == inline, "the two drives diverged");
+        framed
+    }
+    fn answer(state: &mut CombatState) {
+        let _ = sts2_core::apply(
+            state,
+            sts2_core::Action::ResolveChoice {
+                selection: smallvec::smallvec![0],
+            },
+        );
+    }
+    let cases = [
+        (V107, CharacterId::Necrobinder, CardId::ThinkingAhead, None),
+        (V111, CharacterId::Regent, CardId::Glimmer, None),
+        (V107, CharacterId::Regent, CardId::PhotonCut, Some(0)),
+    ];
+    for (version, character, card, target) in cases {
+        for suspend in [false, true] {
+            let mut state = fresh(version, character);
+            for _ in 0..2 {
+                let _ = push_hand(&mut state, CardId::DefendRegent, false);
+            }
+            let pile = [
+                CardId::Footwork,
+                CardId::Accelerant,
+                CardId::Backflip,
+                CardId::DefendRegent,
+            ];
+            for id in pile {
+                let uid = new_card(&mut state, id, false);
+                if suspend {
+                    state.player.discard.push(uid);
+                } else {
+                    state.player.draw.push(uid);
+                }
+            }
+            if suspend {
+                add_player_power(&mut state, 50, PowerKind::Stratagem, 1);
+            }
+            let i = push_hand(&mut state, card, false);
+            let mut state = both(&state, |s| {
+                let _ = sts2_core::combat_loop::play_card(s, i, target);
+            });
+            if suspend {
+                let pc = state.pending_choice.as_ref().expect("Stratagem's pick");
+                assert_eq!(
+                    pc.kind,
+                    sts2_core::ChoiceKind::AddFromDrawToHand,
+                    "{card:?}"
+                );
+                assert!(state
+                    .pending_draw_resume
+                    .is_some_and(|p| p.then_put_back_from_hand == Some(card)));
+                state = both(&state, answer);
+            }
+            let pc = state.pending_choice.as_ref().expect("the put-back");
+            assert_eq!(
+                pc.kind,
+                sts2_core::ChoiceKind::PutBack,
+                "{card:?} suspend={suspend}"
+            );
+            let chosen = pc.options[0].card_uid.expect("a hand card");
+            let state = both(&state, answer);
+            assert!(state.pending_choice.is_none(), "{card:?} suspend={suspend}");
+            assert_eq!(
+                state.player.draw.first(),
+                Some(&chosen),
+                "{card:?} suspend={suspend}"
+            );
+        }
+    }
+}
+
 /// `ParticleWall.GetResultPileTypeForCardPlay` (ParticleWall.cs:31-39) turns
 /// the Discard result into Hand for AUTO-plays too (`OnPlayWrapper` asks the
 /// card either way); a full hand overflows to Discard (Regent loadout v0.107.1

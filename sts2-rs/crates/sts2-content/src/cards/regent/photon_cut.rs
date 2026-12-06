@@ -40,7 +40,13 @@ pub(crate) fn play_photon_cut(
     // (CardSelectCmd.cs:713); `open_put_back_from_hand` does exactly that and
     // only surfaces the pick for 2+ cards (act23 Regent 1015: the lone card
     // stayed in hand behind a phantom select).
-    state.open_put_back_from_hand(CardId::PhotonCut);
+    // The same segment the suspended draw's resume runs (Phase 3 slice 5).
+    let _ = sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::PutBackFromHand,
+        sts2_core::exec::BodySeg::card_operand(CardId::PhotonCut),
+        0,
+    );
     EffectResult::Resolved
 }
 

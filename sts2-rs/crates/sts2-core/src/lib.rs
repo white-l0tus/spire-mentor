@@ -4057,6 +4057,20 @@ pub enum EndTurnResume {
         /// `AfterSideTurnStart` already fired at the pause.
         side_fired: bool,
     },
+    /// The turn start's relic `BeforeHandDraw` walk paused on a select a
+    /// relic opened (Toolbox, or the walk's tail: Knowledge Demon's screen at
+    /// `next_relic == u8::MAX`) and the pick is in
+    /// ([`CombatState::pending_relic_hand_draw_resume`]): the walk from equip
+    /// index `next_relic` on, then the rest of the setup
+    /// (`combat_loop::resume_before_hand_draw_relics`), are owed.
+    RelicHandDraw {
+        /// The hand draw's card count.
+        draw_count: i32,
+        /// Equip index the relic walk re-enters at.
+        next_relic: u8,
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
+    },
 }
 
 /// Continuation that re-enters a re-selection auto-play loop for its
@@ -10128,8 +10142,12 @@ impl CombatState {
             );
         }
         if let Some(card) = pdr.then_put_back_from_hand {
-            self.open_put_back_from_hand(card);
-            if self.pending_choice.is_some() {
+            if crate::exec::card_body(
+                self,
+                crate::exec::BodySeg::PutBackFromHand,
+                crate::exec::BodySeg::card_operand(card),
+                0,
+            ) {
                 return Some(StepResult::PendingChoice);
             }
         }
@@ -12760,7 +12778,8 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         // parked here; route them like those slots do.
         at @ (EndTurnResume::TurnSetup
         | EndTurnResume::HandDraw { .. }
-        | EndTurnResume::FinishSetup { .. }) => {
+        | EndTurnResume::FinishSetup { .. }
+        | EndTurnResume::RelicHandDraw { .. }) => {
             Some(crate::combat_loop::resume_player_turn_start(state, at))
         }
     }
@@ -13237,8 +13256,14 @@ fn resolve_choice_atomic(
                         }
                     }
                 }
-                return crate::combat_loop::resume_before_hand_draw_relics(
-                    state, draw_count, next_relic, side_fired,
+                // The rest of the turn start (`Frame::Turn` under the frame drive).
+                return crate::combat_loop::resume_player_turn_start(
+                    state,
+                    EndTurnResume::RelicHandDraw {
+                        draw_count,
+                        next_relic,
+                        side_fired,
+                    },
                 );
             }
         }
@@ -13556,8 +13581,13 @@ fn resolve_choice_atomic(
                 if let Some((draw_count, next_relic, side_fired)) =
                     state.pending_relic_hand_draw_resume.take()
                 {
-                    return crate::combat_loop::resume_before_hand_draw_relics(
-                        state, draw_count, next_relic, side_fired,
+                    return crate::combat_loop::resume_player_turn_start(
+                        state,
+                        EndTurnResume::RelicHandDraw {
+                            draw_count,
+                            next_relic,
+                            side_fired,
+                        },
                     );
                 }
             }

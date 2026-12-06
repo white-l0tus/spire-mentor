@@ -47,7 +47,13 @@ pub(crate) fn play_thinking_ahead(
         pdr.then_put_back_from_hand = Some(CardId::ThinkingAhead);
         return EffectResult::Resolved;
     }
-    state.open_put_back_from_hand(CardId::ThinkingAhead);
+    // The same segment the suspended draw's resume runs (Phase 3 slice 5).
+    let _ = sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::PutBackFromHand,
+        sts2_core::exec::BodySeg::card_operand(CardId::ThinkingAhead),
+        0,
+    );
     EffectResult::Resolved
 }
 

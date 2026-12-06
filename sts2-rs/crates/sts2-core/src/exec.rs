@@ -72,6 +72,17 @@
 //! exists once. While frames still unwind, the owed amount waits on the
 //! legacy `PendingDrawResume` field and its merge rule.
 //!
+//! A segment may *suspend*: open a player choice that the rest of the body
+//! waits on (Phase 3 slice 5, [`BodySeg::PutBackFromHand`]). The convention:
+//! the segment returns `true` when it leaves a choice open, its frame pops in
+//! the same step all the same (frames do not outlive a choice yet) and
+//! returns `1`, and [`card_body`] hands `true` back. The caller then stops
+//! where the old inline code stopped (`StepResult::PendingChoice` out of the
+//! draw's resume) and runs nothing after the segment. What the choice still
+//! owes is the choice's own resolver's (the `PutBack` arm), or a slot the
+//! caller filled before the call. A non-suspending segment always returns
+//! `false`.
+//!
 //! `ReplayScope` (Phase 2.5, plan §3.1.4) is the fallback for a body not
 //! yet in segments: a player action run under its dormant capture
 //! (`lib::run_captured_action`), the action whole in a `Body` step and the
@@ -363,17 +374,26 @@ pub enum BodySeg {
     /// without a player creature, fall back to the legacy player power (the
     /// `PostChoiceEffect::GainStrength` form the resume used).
     ToastyMittensStrength,
+    /// Thinking Ahead, Glimmer and Photon Cut after their awaited `Draw`
+    /// (ThinkingAhead.cs, Glimmer.cs, PhotonCut.cs `OnPlay`): the hand
+    /// put-back select `CardSelectCmd.FromHand`
+    /// ([`CombatState::open_put_back_from_hand`]) for card `a` (a
+    /// [`CardId`](crate::cards::CardId) as `i32`). Suspending: `true` when
+    /// a choice is open afterwards.
+    PutBackFromHand,
 }
 
-/// One registered segment body: `(state, a, b)`.
-type SegFn = fn(&mut CombatState, i32, i32);
+/// One registered segment body: `(state, a, b)`, returning whether it
+/// suspended (a choice is open; see the module docs).
+type SegFn = fn(&mut CombatState, i32, i32) -> bool;
 
 impl BodySeg {
     /// Every segment, in registry order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::EscapePlanBlock,
         Self::BrightestFlameMaxHp,
         Self::ToastyMittensStrength,
+        Self::PutBackFromHand,
     ];
 
     /// [`Self::EscapePlanBlock`]'s `a` for "the resolving card's block, read
@@ -381,20 +401,46 @@ impl BodySeg {
     pub const LIVE_BLOCK: i32 = i32::MIN;
 
     /// The segment registry: entry `seg as usize` runs `seg`.
-    const REGISTRY: [SegFn; 3] = [
+    const REGISTRY: [SegFn; 4] = [
         seg_escape_plan_block,
         seg_brightest_flame_max_hp,
         seg_toasty_mittens_strength,
+        seg_put_back_from_hand,
     ];
 
-    /// Run this segment (both drives).
+    /// Run this segment (both drives); `true` when it suspended.
     #[inline]
-    pub fn run(self, st: &mut CombatState, a: i32, b: i32) {
-        Self::REGISTRY[self as usize](st, a, b);
+    pub fn run(self, st: &mut CombatState, a: i32, b: i32) -> bool {
+        Self::REGISTRY[self as usize](st, a, b)
+    }
+
+    /// A [`CardId`](crate::cards::CardId) as a segment operand.
+    #[must_use]
+    pub const fn card_operand(card: crate::cards::CardId) -> i32 {
+        card as i32
+    }
+
+    /// The [`CardId`](crate::cards::CardId) a segment operand names.
+    ///
+    /// # Panics
+    ///
+    /// If `a` is no card's operand.
+    #[must_use]
+    pub fn operand_card(a: i32) -> crate::cards::CardId {
+        let all = crate::cards::CardId::all();
+        // `all()` lists the cards in declaration order; the scan is the
+        // fallback should that ever change.
+        usize::try_from(a)
+            .ok()
+            .and_then(|i| all.get(i))
+            .copied()
+            .filter(|&c| Self::card_operand(c) == a)
+            .or_else(|| all.iter().copied().find(|&c| Self::card_operand(c) == a))
+            .unwrap_or_else(|| panic!("segment operand {a} names no card"))
     }
 }
 
-fn seg_escape_plan_block(st: &mut CombatState, a: i32, b: i32) {
+fn seg_escape_plan_block(st: &mut CombatState, a: i32, b: i32) -> bool {
     let skill = u32::try_from(b)
         .ok()
         .and_then(NonZeroU32::new)
@@ -408,15 +454,17 @@ fn seg_escape_plan_block(st: &mut CombatState, a: i32, b: i32) {
         };
         crate::card_effects::gain_block_player(st, block);
     }
+    false
 }
 
-fn seg_brightest_flame_max_hp(st: &mut CombatState, a: i32, _b: i32) {
+fn seg_brightest_flame_max_hp(st: &mut CombatState, a: i32, _b: i32) -> bool {
     if let Some(player_uid) = st.player.creature_uid {
         let _ = st.creature_lose_max_hp_from(player_uid, a, true);
     }
+    false
 }
 
-fn seg_toasty_mittens_strength(st: &mut CombatState, a: i32, b: i32) {
+fn seg_toasty_mittens_strength(st: &mut CombatState, a: i32, b: i32) -> bool {
     if let Some(player_uid) = st.player.creature_uid {
         crate::card_effects::apply_power_to_creature(
             st,
@@ -427,20 +475,26 @@ fn seg_toasty_mittens_strength(st: &mut CombatState, a: i32, b: i32) {
     } else if b != 0 {
         crate::apply_player_power_legacy(st, crate::powers::PowerKind::Strength, a);
     }
+    false
+}
+
+fn seg_put_back_from_hand(st: &mut CombatState, a: i32, _b: i32) -> bool {
+    st.open_put_back_from_hand(BodySeg::operand_card(a));
+    st.pending_choice.is_some()
 }
 
 /// Run card-body segment `seg` with operands `a`, `b`: under the frame drive
 /// as a `Frame::CardBody`, under the inline drive by a direct call. The
-/// segment cannot suspend, so the frame pops in its one step.
-pub fn card_body(st: &mut CombatState, seg: BodySeg, a: i32, b: i32) {
+/// frame pops in its one step. `true`: the segment suspended (a choice is
+/// open) and the caller runs nothing after it (module docs).
+pub fn card_body(st: &mut CombatState, seg: BodySeg, a: i32, b: i32) -> bool {
     if !st.host.drive.frames() {
-        seg.run(st, a, b);
-        return;
+        return seg.run(st, a, b);
     }
     let base = st.exec.depth();
     st.exec.push(Frame::CardBody { seg, a, b });
     run_to(st, base);
-    st.exec.take_ret();
+    st.exec.take_ret() != 0
 }
 
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
@@ -1218,8 +1272,8 @@ pub fn step(st: &mut CombatState) {
             },
         },
         Frame::CardBody { seg, a, b } => {
-            seg.run(st, a, b);
-            st.exec.pop_returning(0);
+            let suspended = seg.run(st, a, b);
+            st.exec.pop_returning(u32::from(suspended));
         }
         Frame::Kill(mut k) => {
             if crate::damage::kill_step(st, &mut k) {

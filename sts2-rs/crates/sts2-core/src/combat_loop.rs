@@ -4759,6 +4759,11 @@ pub(crate) fn turn_resume_step(state: &mut CombatState, at: crate::EndTurnResume
             resume_after_foregone_select(state, draw_count, side_fired)
         }
         R::FinishSetup { side_fired } => finish_player_turn_setup(state, side_fired),
+        R::RelicHandDraw {
+            draw_count,
+            next_relic,
+            side_fired,
+        } => resume_before_hand_draw_relics(state, draw_count, next_relic, side_fired),
         R::AutoPostPlay { .. } | R::AutoPostPlaySimpleton { .. } | R::AfterBeforeTurnEnd => {
             unreachable!("phase one's resume runs the rest of the chain itself")
         }
@@ -19712,6 +19717,45 @@ mod tests {
     fn body_segments_index_the_registry_in_order() {
         for (i, seg) in crate::exec::BodySeg::ALL.into_iter().enumerate() {
             assert_eq!(seg as usize, i);
+        }
+    }
+
+    /// Every card survives the trip through a segment operand.
+    #[test]
+    fn a_card_segment_operand_names_its_card() {
+        use crate::exec::BodySeg;
+        for &card in crate::cards::CardId::all() {
+            assert_eq!(BodySeg::operand_card(BodySeg::card_operand(card)), card);
+        }
+    }
+
+    /// Phase 3 slice 5: the put-back segment suspends (a select is open after
+    /// it) and its frame pops all the same; under either drive `card_body`
+    /// says so, and with one hand card it moves the card without a select.
+    #[test]
+    fn the_put_back_segment_suspends_and_leaves_the_stack_idle() {
+        use crate::exec::{card_body, BodySeg};
+        let a = BodySeg::card_operand(crate::cards::CardId::Glimmer);
+        for drive in [crate::ExecDrive::Frames, crate::ExecDrive::Inline] {
+            for hand in [1u32, 2] {
+                // A live combat: the select is skipped once combat is ending.
+                let mut state = state_for_end_turn_phase_one(0);
+                crate::exec::fuzz::set_drive(&mut state, drive);
+                for raw in 1..=hand {
+                    let uid = CardUid::new(raw).expect("nz");
+                    state.cards.push(crate::cards::Card {
+                        uid,
+                        card_id: crate::cards::CardId::StrikeIronclad,
+                        ..crate::cards::Card::pod_defaults()
+                    });
+                    state.player.hand.push(uid);
+                }
+                let suspended = card_body(&mut state, BodySeg::PutBackFromHand, a, 0);
+                assert_eq!(suspended, hand > 1, "{drive:?} hand {hand}");
+                assert_eq!(state.pending_choice.is_some(), hand > 1);
+                assert!(state.exec.is_idle());
+                assert_eq!(state.player.draw.len(), if hand > 1 { 0 } else { 1 });
+            }
         }
     }
 
