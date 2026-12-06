@@ -13210,6 +13210,24 @@ pub(crate) fn modify_damage_with_relic_additive_inline(
     damage_parts_apply(&parts, base_damage)
 }
 
+/// [`modify_damage_with_relic_additive_inline`] with the hit's card source
+/// stated (`src`); `CardSource::Resolving` is the same fold.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+#[must_use]
+pub(crate) fn modify_damage_with_relic_additive_src_inline(
+    state: &CombatState,
+    base_damage: i32,
+    relic_additive: i32,
+    ctx: &DamageCtx,
+    src: CardSource,
+) -> i32 {
+    let mut parts =
+        damage_parts_kernel::<false>(state, ctx, src, &crate::calc::Overrides::NONE);
+    parts.additive = parts.additive.saturating_add(relic_additive);
+    damage_parts_apply(&parts, base_damage)
+}
+
 /// The base-dependent tail of the damage pipeline over already-folded
 /// `parts`: single floor, cap, clamp at 0. Shared by the per-hit path and
 /// [`crate::calc::damage`].
@@ -13486,6 +13504,18 @@ pub fn damage_amount_flashes(
     base_damage: i32,
     ctx: &DamageCtx,
 ) -> smallvec::SmallVec<[(CreatureRef, PowerKind); 4]> {
+    damage_amount_flashes_src(state, base_damage, ctx, CardSource::Resolving)
+}
+
+/// [`damage_amount_flashes`] with the hit's card source stated for the cap
+/// stage's fold (`src`).
+#[must_use]
+pub fn damage_amount_flashes_src(
+    state: &CombatState,
+    base_damage: i32,
+    ctx: &DamageCtx,
+    src: CardSource,
+) -> smallvec::SmallVec<[(CreatureRef, PowerKind); 4]> {
     let mut out: smallvec::SmallVec<[(CreatureRef, PowerKind); 4]> = smallvec::SmallVec::new();
     let rows = power_listener_owner_rows(state);
 
@@ -13507,7 +13537,7 @@ pub fn damage_amount_flashes(
     }
 
     // Cap stage: `num` starts at the post-multiplicative amount, as a rational.
-    let parts = modify_damage_parts(state, ctx);
+    let parts = damage_parts_kernel::<false>(state, ctx, src, &crate::calc::Overrides::NONE);
     let folded_cap = parts.cap;
     let (mut num_n, mut num_d) = parts.value_frac(base_damage);
     debug_assert!(num_d > 0, "DamageMul::den is constructed positive");

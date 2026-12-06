@@ -4965,10 +4965,25 @@ pub fn execute_turn_end_in_hand_effect(
     card_id: cards::CardId,
     cards_in_hand_at_turn_end: i32,
 ) -> i32 {
+    // C# `OnTurnEndInHand` bodies damage their owner with the card itself as
+    // `cardSource` (`Burn.cs`, `Decay.cs`: `CreatureCmd.Damage(ctx, owner,
+    // Damage, this, null)`). The card was just moved Hand -> Play, so the
+    // legacy `play.last()` inference named it too; stating it is the same
+    // value (I-D1, plan §5.1). Left implicit when the card is not on top of
+    // the Play pile (a card a listener already moved there), where the
+    // inference may name another card.
+    let src = if state.resolving_card.is_none() && state.player.play.last() == Some(&card_uid) {
+        crate::calc::CardSource::Card {
+            uid: card_uid,
+            energy_spent: None,
+        }
+    } else {
+        crate::calc::CardSource::Resolving
+    };
     match card_id {
         // 6 unblockable HP loss (Python `combat.py:2369-2378`).
         cards::CardId::Beckon => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 6,
@@ -4976,6 +4991,7 @@ pub fn execute_turn_end_in_hand_effect(
                     .union(ValueProps::UNPOWERED)
                     .union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             6
         }
@@ -4983,12 +4999,13 @@ pub fn execute_turn_end_in_hand_effect(
         // `deal_damage(props=UNPOWERED|MOVE)` at `combat.py:2381-2389`,
         // so the player's own block can absorb).
         cards::CardId::Burn => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 2,
                 ValueProps::UNPOWERED.union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             2
         }
@@ -4997,12 +5014,13 @@ pub fn execute_turn_end_in_hand_effect(
         // DamageVar(5m, Unpowered|Move))`. No UNBLOCKABLE, so the
         // player's own block absorbs — Burn-class.
         cards::CardId::Toxic => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 5,
                 ValueProps::UNPOWERED.union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             5
         }
@@ -5010,18 +5028,19 @@ pub fn execute_turn_end_in_hand_effect(
         // (Models.Cards/Infection.cs) -> `CreatureCmd.Damage(owner,
         // DamageVar(3m, Unpowered|Move))`. Burn-class (no UNBLOCKABLE).
         cards::CardId::Infection => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 3,
                 ValueProps::UNPOWERED.union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             3
         }
         // 13 unblockable HP loss (Python `combat.py:2391-2400`).
         cards::CardId::BadLuck => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 13,
@@ -5029,6 +5048,7 @@ pub fn execute_turn_end_in_hand_effect(
                     .union(ValueProps::UNPOWERED)
                     .union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             13
         }
@@ -5051,12 +5071,13 @@ pub fn execute_turn_end_in_hand_effect(
         // 2 self-damage, identical shape to BURN (Python
         // `combat.py:2407-2415`).
         cards::CardId::Decay => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 2,
                 ValueProps::UNPOWERED.union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             2
         }
@@ -5078,7 +5099,7 @@ pub fn execute_turn_end_in_hand_effect(
         // is taken BEFORE any other end-of-turn discard touches the
         // hand, so each REGRET in the same hand sees the same count.
         cards::CardId::Regret => {
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 cards_in_hand_at_turn_end,
@@ -5086,6 +5107,7 @@ pub fn execute_turn_end_in_hand_effect(
                     .union(ValueProps::UNPOWERED)
                     .union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             cards_in_hand_at_turn_end
         }
@@ -5109,12 +5131,13 @@ pub fn execute_turn_end_in_hand_effect(
                 .get(card_uid.0.get() as usize - 1)
                 .map_or(0, |c| c.combat_var(cards::VarKey::WitherFakeUpgradeLevel));
             let dmg = 3 + 3 * level.max(0);
-            let _ = apply_damage_to_player(
+            let _ = apply_damage_to_player_src(
                 state,
                 CreatureRef::Player,
                 dmg,
                 ValueProps::UNPOWERED.union(ValueProps::MOVE),
                 Some(card_id),
+                src,
             );
             dmg
         }
@@ -6891,6 +6914,7 @@ fn player_damage_base_after_relic_additive(
     raw_damage: i32,
     props: ValueProps,
     card: Option<crate::cards::CardId>,
+    src: crate::calc::CardSource,
 ) -> i32 {
     let Some(target_uid) = CreatureRef::Player.to_creature_uid(state) else {
         return raw_damage;
@@ -6906,7 +6930,7 @@ fn player_damage_base_after_relic_additive(
         props,
         card,
         card_uid: card.and_then(|cid| {
-            crate::card_effects::resolving_card_uid(state).filter(|u| {
+            src.uid(state).filter(|u| {
                 state
                     .cards
                     .get(u.0.get() as usize - 1)
@@ -6927,6 +6951,28 @@ pub fn preview_damage_to_player(
     props: ValueProps,
     card: Option<crate::cards::CardId>,
 ) -> i32 {
+    preview_damage_to_player_src(
+        state,
+        dealer,
+        raw_damage,
+        props,
+        card,
+        crate::calc::CardSource::Resolving,
+    )
+}
+
+/// [`preview_damage_to_player`] with the hit's card source stated (`src`)
+/// instead of re-derived at each listener read.
+#[inline]
+#[must_use]
+pub fn preview_damage_to_player_src(
+    state: &CombatState,
+    dealer: CreatureRef,
+    raw_damage: i32,
+    props: ValueProps,
+    card: Option<crate::cards::CardId>,
+    src: crate::calc::CardSource,
+) -> i32 {
     let target_ref = CreatureRef::Player;
     let ctx = DamageCtx {
         dealer,
@@ -6934,11 +6980,12 @@ pub fn preview_damage_to_player(
         props,
     };
     // `hooks::modify_damage` (relic additive 0), inlined on this per-hit path.
-    let previewed = hooks::modify_damage_with_relic_additive_inline(
+    let previewed = hooks::modify_damage_with_relic_additive_src_inline(
         state,
-        player_damage_base_after_relic_additive(state, dealer, raw_damage, props, card),
+        player_damage_base_after_relic_additive(state, dealer, raw_damage, props, card, src),
         0,
         &ctx,
+        src,
     );
     // C# clamps the telegraph with `Math.Max(0, …)`; a fully-Weakened 1-damage
     // multi-hit really does display 0 (Exoskeleton, TrackerRubyRaider).
@@ -7080,6 +7127,28 @@ pub fn apply_damage_to_player(
     props: ValueProps,
     card: Option<crate::cards::CardId>,
 ) -> Option<StepResult> {
+    apply_damage_to_player_src(
+        state,
+        dealer,
+        raw_damage,
+        props,
+        card,
+        crate::calc::CardSource::Resolving,
+    )
+}
+
+/// [`apply_damage_to_player`] with the hit's card source stated (`src`) for
+/// the amount calculation (`ModifyDamage` and its `AfterModifyingDamageAmount`
+/// flashes). The listeners that run once the damage lands still read the
+/// legacy resolving source.
+pub fn apply_damage_to_player_src(
+    state: &mut CombatState,
+    dealer: CreatureRef,
+    raw_damage: i32,
+    props: ValueProps,
+    card: Option<crate::cards::CardId>,
+    src: crate::calc::CardSource,
+) -> Option<StepResult> {
     // Co-op: a dead player is never targeted (C# skips dead creatures).
     if crate::coop::is_out(state) {
         return None;
@@ -7114,7 +7183,7 @@ pub fn apply_damage_to_player(
     // Bead sts2-rs-4nh5 threads `card` from the caller (monster intents pass
     // `None`); bead sts2-rs-nwz1n resolves the played instance uid from
     // top-of-`Play`. Both now live in the shared helper.
-    let final_damage = preview_damage_to_player(state, dealer, raw_damage, props, card);
+    let final_damage = preview_damage_to_player_src(state, dealer, raw_damage, props, card, src);
 
     // Step 1b: `Hook.AfterModifyingDamageAmount` (`CreatureCmd.cs:262`), which
     // C# dispatches between `ModifyDamage` and `BeforeDamageReceived`. It lands
@@ -7127,12 +7196,13 @@ pub fn apply_damage_to_player(
     // second relic-additive pass) when it is not recording —
     // `flash_damage_amount_modifiers` returns at once in that case anyway.
     if crate::event_log::armed(state) {
-        crate::damage::flash_damage_amount_modifiers(
+        crate::damage::flash_damage_amount_modifiers_src(
             state,
             dealer,
             target_ref,
-            player_damage_base_after_relic_additive(state, dealer, raw_damage, props, card),
+            player_damage_base_after_relic_additive(state, dealer, raw_damage, props, card, src),
             props,
+            src,
         );
     }
 

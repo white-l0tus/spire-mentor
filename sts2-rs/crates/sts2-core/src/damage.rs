@@ -664,6 +664,25 @@ pub fn flash_damage_amount_modifiers(
     base_after_relic_additive: i32,
     props: ValueProps,
 ) {
+    flash_damage_amount_modifiers_src(
+        state,
+        dealer,
+        target,
+        base_after_relic_additive,
+        props,
+        crate::calc::CardSource::Resolving,
+    );
+}
+
+/// [`flash_damage_amount_modifiers`] with the hit's card source stated.
+pub fn flash_damage_amount_modifiers_src(
+    state: &mut CombatState,
+    dealer: CreatureRef,
+    target: CreatureRef,
+    base_after_relic_additive: i32,
+    props: ValueProps,
+    src: crate::calc::CardSource,
+) {
     if !crate::event_log::armed(state) {
         return;
     }
@@ -672,7 +691,7 @@ pub fn flash_damage_amount_modifiers(
         target,
         props,
     };
-    for (owner, kind) in hooks::damage_amount_flashes(state, base_after_relic_additive, &ctx) {
+    for (owner, kind) in hooks::damage_amount_flashes_src(state, base_after_relic_additive, &ctx, src) {
         match owner {
             CreatureRef::Player => crate::event_log::flash_player_power(state, kind),
             CreatureRef::Enemy(uid) => crate::event_log::flash_power(state, uid, kind),
