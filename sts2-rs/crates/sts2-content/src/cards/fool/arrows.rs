@@ -1,6 +1,8 @@
 //! Fool cards built on the arrow mechanic (`sts2_core::fool`, core lane):
 //! the Shoot attacks, the impale readers and the dislodgers. Values from
 //! the v0.113.0 decomp `Models.Cards/<Name>.cs`.
+use sts2_core::attack::Attack;
+use sts2_core::card_cx::CardCx;
 use smallvec::SmallVec;
 use sts2_core::card_effects::{self, deal_damage_player_to_enemy, EffectResult};
 use sts2_core::cards::{CardTag, PileKind};
@@ -17,56 +19,53 @@ fn target(t: Option<CreatureUid>, card: &str) -> CreatureUid {
 /// `ArrowCmd.ShootArrowAtTarget` with one `FromArrow` attack of the card's
 /// damage: FoolishShot, QuickShot, HeavyShot (its doubled Aim is in the
 /// core `AimPower` arm), SkyShot, DivineShot.
-pub(crate) fn play_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "shot");
-    let dmg = current_damage(state);
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, 1);
+    let dmg = state.base_damage();
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).arrow());
     EffectResult::Resolved
 }
 
 /// `RapidShot.cs`: one shot, 3 (+1) hits of 3.
-pub(crate) fn play_rapid_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_rapid_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RapidShot");
-    let dmg = current_damage(state);
-    let hits = card_effects::resolving_card_attack_hits_u32(
-        state,
-        u32::try_from(var(state, 3, 4)).unwrap_or(0),
-    );
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, hits);
+    let dmg = state.base_damage();
+    let hits = state.attack_hits(u32::try_from(state.var(3, 4)).unwrap_or(0));
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).hits(hits).arrow());
     EffectResult::Resolved
 }
 
 /// `TwinShot.cs` (v0.114.0): one shot of 2 hits of 7 (+3).
-pub(crate) fn play_twin_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_twin_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "TwinShot");
-    let dmg = current_damage(state);
-    let hits = card_effects::resolving_card_attack_hits_u32(state, 2);
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, hits);
+    let dmg = state.base_damage();
+    let hits = state.attack_hits(2);
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).hits(hits).arrow());
     EffectResult::Resolved
 }
 
 /// `RepeatShot.cs`: X-cost; when X > 0, one shot of X hits.
-pub(crate) fn play_repeat_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_repeat_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RepeatShot");
-    let x = card_effects::resolving_card_x_value(state);
+    let x = state.x_value();
     if x > 0 {
-        let dmg = current_damage(state);
-        let hits = card_effects::resolving_card_attack_hits(state, x);
-        let _ = fool::shoot_arrow_at_target(state, t, dmg, u32::try_from(hits).unwrap_or(0));
+        let dmg = state.base_damage();
+        let hits = state.attack_hits(u32::try_from(x).unwrap_or(0));
+        let _ = state.shoot(Attack::single(t).per_hit(dmg).hits(hits).arrow());
     } else {
         // No AttackCommand at X == 0: the latched Vigor/Gigantification stay.
-        fool::attack_skipped(state);
+        state.attack_skipped();
     }
     EffectResult::Resolved
 }
 
 /// `HobblingShot.cs`: shoot; only if an arrow was shot, Weak then
 /// Vulnerable 1 (+1) on the target.
-pub(crate) fn play_hobbling_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_hobbling_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "HobblingShot");
-    let dmg = current_damage(state);
-    if fool::shoot_arrow_at_target(state, t, dmg, 1) {
-        let n = var(state, 1, 2);
+    let dmg = state.base_damage();
+    if state.shoot(Attack::single(t).per_hit(dmg).arrow()) {
+        let n = state.var(1, 2);
         apply_to_enemy(state, t, PowerKind::Weak, n);
         apply_to_enemy(state, t, PowerKind::Vulnerable, n);
     }
@@ -74,63 +73,58 @@ pub(crate) fn play_hobbling_shot(state: &mut CombatState, t: Option<CreatureUid>
 }
 
 /// `MelodicShot.cs`: one shot of `1 + MelodiesThisTurn` hits.
-pub(crate) fn play_melodic_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_melodic_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "MelodicShot");
-    let dmg = current_damage(state);
-    let hits = card_effects::resolving_card_attack_hits_u32(
-        state,
-        1 + u32::try_from(fool::melodies_this_turn(state)).unwrap_or(0),
-    );
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, hits);
+    let dmg = state.base_damage();
+    let hits =
+        state.attack_hits(1 + u32::try_from(fool::melodies_this_turn(state)).unwrap_or(0));
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).hits(hits).arrow());
     EffectResult::Resolved
 }
 
 /// `TheShot.cs`: one shot of `10 (+3) x CardsExhaustedByFlorescence`
 /// (`CalculationBase` 0), the count kept in the card's `Generic` var.
-pub(crate) fn play_the_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "TheShot");
     // v0.114.0 `TheShot.cs`: a flat `DamageVar` 20 (+5).
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
-        let dmg = current_damage(state);
-        let _ = fool::shoot_arrow_at_target(state, t, dmg, 1);
+        let dmg = state.base_damage();
+        let _ = state.shoot(Attack::single(t).per_hit(dmg).arrow());
         return EffectResult::Resolved;
     }
-    let count = card_effects::resolving_card_inst(state)
+    let count = state
+        .card()
         .map_or(0, |c| c.combat_var(sts2_core::cards::VarKey::Generic));
-    let dmg = var(state, 10, 13).saturating_mul(count);
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, 1);
+    let dmg = state.var(10, 13).saturating_mul(count);
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).arrow());
     EffectResult::Resolved
 }
 
 /// `BlossomShot.cs`: on a living target, shoot; the action is one
 /// `FromArrow` attack, then `Apply<StretchPower>(TotalDamage +
 /// OverkillDamage)`.
-pub(crate) fn play_blossom_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_blossom_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "BlossomShot");
-    let dmg = current_damage(state);
-    let _ = fool::shoot_arrow_at_target_with(state, t, |state| {
-        fool::begin_arrow_attack(state);
-        let card = card_effects::originating_card_id(state);
-        let out = sts2_core::damage::apply_damage_full(
-            state,
-            CreatureRef::Player,
-            t,
-            dmg,
-            ValueProps::MOVE.union(ValueProps::FROM_ARROW),
-            card,
-        );
-        fool::end_arrow_attack(state);
-        apply_to_player(state, PowerKind::Stretch, out.total_damage + out.overkill);
-    });
+    let dmg = state.base_damage();
+    let Some(slot) = state.try_shoot(t) else {
+        return EffectResult::Resolved;
+    };
+    let mut scope = state.attack_scope();
+    let out = scope.hit(t, dmg);
+    scope.finish();
+    state.apply_power_to_self(PowerKind::Stretch, out.total_damage + out.overkill);
+    // `ArrowCmd.ImpaleTarget` after the action (see `fool::shoot_arrow_at_target_with`).
+    sts2_core::hooks::grant_latched_skittish(state);
+    fool::impale(state, t, slot);
     EffectResult::Resolved
 }
 
 /// `BowSmack.cs` / `KiHop.cs`: read `CreatureIsImpaledByArrow` before the
 /// attack, attack, then energy 1 / `Draw(2 (+1))` if it was impaled.
-pub(crate) fn play_bow_smack(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_bow_smack(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "BowSmack");
     let was = fool::creature_is_impaled(state, t);
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     if was {
         state.gain_energy(1);
     }
@@ -138,10 +132,10 @@ pub(crate) fn play_bow_smack(state: &mut CombatState, t: Option<CreatureUid>) ->
 }
 
 /// See [`play_bow_smack`].
-pub(crate) fn play_ki_hop(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_ki_hop(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "KiHop");
     let was = fool::creature_is_impaled(state, t);
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     if was {
         let n = var(state, 2, 3);
         let was_suspended = state.pending_draw_resume.is_some();
@@ -153,15 +147,15 @@ pub(crate) fn play_ki_hop(state: &mut CombatState, t: Option<CreatureUid>) -> Ef
 
 /// `Nail.cs`: only against an impaled target: attack, then Weak and
 /// Vulnerable 2 (+1).
-pub(crate) fn play_nail(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_nail(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Nail");
     if fool::creature_is_impaled(state, t) {
-        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
-        let n = var(state, 2, 3);
+        let _ = state.damage(t, state.base_damage());
+        let n = state.var(2, 3);
         apply_to_enemy(state, t, PowerKind::Weak, n);
         apply_to_enemy(state, t, PowerKind::Vulnerable, n);
     } else {
-        fool::attack_skipped(state);
+        state.attack_skipped();
     }
     EffectResult::Resolved
 }
@@ -184,7 +178,7 @@ fn dislodge_until_free(state: &mut CombatState, t: CreatureUid) -> bool {
 }
 
 /// `Uproot.cs`: dislodge every arrow, then Vulnerable 3 (+1).
-pub(crate) fn play_uproot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_uproot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Uproot");
     if dislodge_until_free(state, t) {
         let n = var(state, 3, 4);
@@ -194,7 +188,7 @@ pub(crate) fn play_uproot(state: &mut CombatState, t: Option<CreatureUid>) -> Ef
 }
 
 /// `Wrest.cs`: dislodge every arrow, then `Draw(2 (+1))`.
-pub(crate) fn play_wrest(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_wrest(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Wrest");
     if dislodge_until_free(state, t) {
         let n = var(state, 2, 3);
@@ -284,9 +278,9 @@ pub(super) fn discard_pick_to_draw_top(state: &mut CombatState) {
 
 /// `ArrowStab.cs`: attack; then, with an arrow ready and room in hand, a
 /// Shoot card from the discard pile to hand.
-pub(crate) fn play_arrow_stab(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_arrow_stab(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "ArrowStab");
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     // v0.114.0 `ArrowStab.cs`: then AimPower 6 (+2) instead of the pick.
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         let n = var(state, 6, 8);
@@ -308,7 +302,7 @@ pub(crate) fn play_arrow_stab(state: &mut CombatState, t: Option<CreatureUid>) -
 
 /// `Recall.cs`: against a target impaled by the player's arrow, dislodge
 /// every arrow, then any discard card to the top of the draw pile.
-pub(crate) fn play_recall(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_recall(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Recall");
     // v0.114.0 `Recall.cs`: only the dislodge.
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
@@ -328,7 +322,7 @@ pub(crate) fn play_recall(state: &mut CombatState, t: Option<CreatureUid>) -> Ef
 }
 
 /// `ChoFirm.cs`: `GainBlock` (6, +2) once, twice with an arrow ready.
-pub(crate) fn play_cho_firm(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_cho_firm(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let gains = if fool::player_has_any_arrows(state) {
         2
     } else {
@@ -342,7 +336,7 @@ pub(crate) fn play_cho_firm(state: &mut CombatState, _t: Option<CreatureUid>) ->
 }
 
 /// `Quiver.cs`: `ArrowCmd.GainArrowSlot` 1 (+1) times.
-pub(crate) fn play_quiver(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_quiver(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // v0.114.0 `Quiver.cs`: `Repeat` 1 (the upgrade adds Innate instead).
     let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         1
@@ -358,7 +352,7 @@ pub(crate) fn play_quiver(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 /// `Florescence.cs`: exhaust every Shoot card outside the Exhaust pile
 /// (`AllCards` order: Hand, Draw, Discard, Play), then a TheShot (upgraded
 /// with Florescence) carrying that count to hand.
-pub(crate) fn play_florescence(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_florescence(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         return play_florescence_v0114(state);
     }
@@ -434,7 +428,7 @@ fn play_florescence_v0114(state: &mut CombatState) -> EffectResult {
 /// `WhistlingArrows.cs` play body: `GainBlock` (3, +1). Its
 /// `AfterArrowShot` discard -> hand hook is the core lane's (`fool.rs`).
 pub(crate) fn play_whistling_arrows(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     let b = current_block(state);
@@ -446,7 +440,7 @@ pub(crate) fn play_whistling_arrows(
 /// Shoot, 1, Rng.CombatCardGeneration)` (the shuffle reads the stream even
 /// when nothing qualifies), the card free this turn, to hand.
 pub(crate) fn play_blot_out_the_sky(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     let Some(own) = state.player.character else {
@@ -464,10 +458,11 @@ pub(crate) fn play_blot_out_the_sky(
             .filter(|s| crate::cards::status::tags_for_card_id(s.id).contains(CardTag::Shoot))
             .map(|s| s.id)
             .collect();
+    let version = state.game_version;
     state
         .run_rng
         .combat_card_generation
-        .shuffle_for(state.game_version, pool.as_mut_slice());
+        .shuffle_for(version, pool.as_mut_slice());
     if let Some(&id) = pool.first() {
         if let Some(mut card) = crate::cards::spec_index::card_pod_from_id(id, false) {
             card.set_to_free_this_turn();
@@ -482,14 +477,14 @@ pub(crate) fn play_blot_out_the_sky(
 /// player had an arrow; the flag for that read is kept in the card's
 /// `Generic` var while it resolves (core `discard_result_goes_to_hand`).
 /// A replay keeps the first play's reading.
-pub(crate) fn play_trick_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_trick_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "TrickShot");
     // v0.114.0 `TrickShot.cs`: no return-to-hand; `Draw(Cards 2 (+1))` when
     // an arrow was shot.
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
-        let dmg = current_damage(state);
-        if fool::shoot_arrow_at_target(state, t, dmg, 1) {
-            let n = var(state, 2, 3);
+        let dmg = state.base_damage();
+        if state.shoot(Attack::single(t).per_hit(dmg).arrow()) {
+            let n = state.var(2, 3);
             let was_suspended = state.pending_draw_resume.is_some();
             let _ = sts2_core::cards::draw_via_state(state, n);
             crate::cards::draw_then::after_draw(state, was_suspended, sts2_core::DrawThen::None);
@@ -497,13 +492,13 @@ pub(crate) fn play_trick_shot(state: &mut CombatState, t: Option<CreatureUid>) -
         return EffectResult::Resolved;
     }
     if fool::player_has_any_arrows(state) {
-        if let Some(uid) = card_effects::resolving_card_uid(state) {
+        if let Some(uid) = state.card_uid() {
             state.cards[uid.0.get() as usize - 1]
                 .set_combat_var(sts2_core::cards::VarKey::Generic, 1);
         }
     }
-    let dmg = current_damage(state);
-    let _ = fool::shoot_arrow_at_target(state, t, dmg, 1);
+    let dmg = state.base_damage();
+    let _ = state.shoot(Attack::single(t).per_hit(dmg).arrow());
     EffectResult::Resolved
 }
 
@@ -512,32 +507,26 @@ pub(crate) fn play_trick_shot(state: &mut CombatState, t: Option<CreatureUid>) -
 /// `PowerCmd.Remove<AimPower>` and `Remove<QuietusPower>`, then
 /// `TotalDamage + OverkillDamage` to every other hittable enemy, `Move`
 /// with `ModifyDamageHookType.Cap` (only damage caps apply).
-pub(crate) fn play_rain_shot(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_rain_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RainShot");
-    let dmg = current_damage(state);
-    let Some(slot) = fool::try_shoot_at_living_target(state, t) else {
+    let dmg = state.base_damage();
+    let Some(slot) = state.try_shoot(t) else {
         return EffectResult::Resolved;
     };
-    fool::begin_arrow_attack(state);
-    let card = card_effects::originating_card_id(state);
-    let out = sts2_core::damage::apply_damage_full(
-        state,
-        CreatureRef::Player,
-        t,
-        dmg,
-        ValueProps::MOVE.union(ValueProps::FROM_ARROW),
-        card,
-    );
-    fool::remove_player_power(state, PowerKind::Aim);
-    fool::remove_player_power(state, PowerKind::Quietus);
+    // RainShot keeps its AttackContext open through the splash, the impale
+    // and its explosion: one attack command scope.
+    let mut scope = state.attack_scope();
+    let out = scope.hit(t, dmg);
+    fool::remove_player_power(&mut scope, PowerKind::Aim);
+    fool::remove_player_power(&mut scope, PowerKind::Quietus);
     let splash = out.total_damage + out.overkill;
-    let others: SmallVec<[CreatureUid; 4]> = state
+    let others: SmallVec<[CreatureUid; 4]> = scope
         .enemy_uids
         .iter()
         .copied()
         .filter(|&e| {
             e != t
-                && state
+                && scope
                     .creatures
                     .iter()
                     .any(|c| c.id == e.0 && c.current_hp > 0)
@@ -553,22 +542,21 @@ pub(crate) fn play_rain_shot(state: &mut CombatState, t: Option<CreatureUid>) ->
                 target: CreatureRef::Enemy(e),
                 props: ValueProps::MOVE,
             };
-            let cap = sts2_core::hooks::dispatch_modify_damage_cap(state, &ctx);
+            let cap = sts2_core::hooks::dispatch_modify_damage_cap(&scope, &ctx);
             (e, splash.min(cap).max(0))
         })
         .collect();
     for (e, amount) in finals {
         let _ = sts2_core::damage::apply_damage_with_final(
-            state,
+            &mut scope,
             CreatureRef::Player,
             e,
             amount,
             ValueProps::MOVE,
         );
     }
-    // RainShot keeps its AttackContext open through the impale and its explosion.
-    fool::impale(state, t, slot);
-    fool::end_arrow_attack(state);
+    scope.impale(t, slot);
+    scope.finish();
     sts2_core::hooks::grant_latched_skittish(state);
     EffectResult::Resolved
 }

@@ -1,5 +1,6 @@
 //! Tarot tokens (MythicFormPower's deck) whose effects use pre-v0.113
 //! mechanics. Values from the v0.113.0 decomp `Models.Cards/<Name>.cs`.
+use sts2_core::card_cx::CardCx;
 use sts2_core::card_effects::{self, EffectResult, PileKind};
 use sts2_core::{CombatState, CreatureUid, DrawThen};
 
@@ -9,7 +10,7 @@ use crate::cards::draw_then::after_draw;
 /// `WheelOfFortune.cs`: `CardCmd.DiscardAndDraw(hand, 7 (+2))` when the hand
 /// has cards, else a plain `Draw(7 (+2))`.
 pub(crate) fn play_wheel_of_fortune(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     let n = var(state, 7, 9);
@@ -27,7 +28,7 @@ pub(crate) fn play_wheel_of_fortune(
 
 /// `TheMoon.cs`: `Shiv.CreateInHand(MaxCardsInHand - hand count)`, each
 /// upgraded afterwards when TheMoon is upgraded (`CardCmd.Upgrade`).
-pub(crate) fn play_the_moon(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_moon(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let count = sts2_core::cards::HAND_LIMIT.saturating_sub(state.player.hand.len());
     if count == 0 || sts2_core::combat_loop::combat_is_ending(state) {
         return EffectResult::Resolved;
@@ -50,7 +51,7 @@ pub(crate) fn play_the_moon(state: &mut CombatState, _t: Option<CreatureUid>) ->
 
 /// `TheMagician.cs`: `OrbCmd.AddSlots(3 (+1))`, then channel that many
 /// `OrbModel.GetRandomOrb(CombatOrbGeneration)` orbs.
-pub(crate) fn play_the_magician(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_magician(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let n = var(state, 3, 4);
     sts2_core::orbs::ensure_character_base_slots(state);
     state.player.orbs.add_slots(usize::try_from(n).unwrap_or(0));
@@ -64,7 +65,7 @@ pub(crate) fn play_the_magician(state: &mut CombatState, _t: Option<CreatureUid>
 /// `TheSun.cs`: `Draw(2 (+1))`, then `GainEnergy(2 (+1))` and one Soot into
 /// the discard pile (`AddToCombatAndPreview<Soot>`, a generated card), parked
 /// as [`DrawThen::FoolTheSun`] when the draw suspends.
-pub(crate) fn play_the_sun(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_sun(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let up = super::helpers::upgraded(state);
     let n = if up { 3 } else { 2 };
     let was_suspended = state.pending_draw_resume.is_some();

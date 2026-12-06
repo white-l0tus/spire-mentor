@@ -1,6 +1,7 @@
 //! Fool cards that move, generate or transform cards with pre-v0.113
 //! machinery: TheWorld, TheHierophant, TheLovers, Judgement, Growth and
 //! PunchOfJoy. Values from the v0.113.0 decomp `Models.Cards/<Name>.cs`.
+use sts2_core::card_cx::CardCx;
 use smallvec::SmallVec;
 use sts2_core::card_effects::{self, deal_damage_player_to_enemy, EffectResult};
 use sts2_core::cards::CardId;
@@ -19,15 +20,16 @@ fn free_hand_slots(state: &CombatState) -> usize {
 /// `TheWorld.cs`: `Discard.TakeRandom(min(5 (+2), free slots),
 /// Rng.CombatCardSelection)` moved to hand. `TakeRandom` shuffles the whole
 /// discard pile (even when nothing is taken) and keeps the first `count`.
-pub(crate) fn play_the_world(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_world(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let count = usize::try_from(var(state, 5, 7))
         .unwrap_or(0)
         .min(free_hand_slots(state));
     let mut pool: SmallVec<[CardUid; 32]> = state.player.discard.iter().copied().collect();
+    let version = state.game_version;
     state
         .run_rng
         .combat_card_selection
-        .shuffle_for(state.game_version, pool.as_mut_slice());
+        .shuffle_for(version, pool.as_mut_slice());
     pool.truncate(count);
     for uid in pool {
         state.move_card_to_hand(uid);
@@ -39,7 +41,7 @@ pub(crate) fn play_the_world(state: &mut CombatState, _t: Option<CreatureUid>) -
 /// Rng.CombatCardGeneration)`; each card costs 1 less this turn or until
 /// played (`EnergyCost.AddThisTurnOrUntilPlayed(-1)`), then goes to hand.
 pub(crate) fn play_the_hierophant(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     let count = usize::try_from(var(state, 3, 4)).unwrap_or(0);
@@ -72,7 +74,7 @@ const ALL_CHARACTERS: [CharacterId; 6] = [
 /// when it is the only one), `GetForCombat(.., MaxCardsInHand - hand,
 /// Rng.CombatCardGeneration)` = one `NextItem` per card over the filtered
 /// concatenation, each upgraded when TheLovers is, then all to hand.
-pub(crate) fn play_the_lovers(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_lovers(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let own = state.player.character;
     let mut pool: SmallVec<[CardId; 512]> = SmallVec::new();
     for ch in ALL_CHARACTERS {
@@ -112,7 +114,7 @@ pub(crate) fn play_the_lovers(state: &mut CombatState, _t: Option<CreatureUid>) 
 /// `CreatureCmd.SetCurrentHp(target, 0)`, which kills it through
 /// `CreatureCmd.Kill` (no damage pipeline: the same direct HP zero as
 /// Doom's kill).
-pub(crate) fn play_judgement(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_judgement(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("Judgement: AnyEnemy-targeted");
     let threshold = var(state, 30, 40);
     let hp = state
@@ -142,7 +144,7 @@ fn sadness_in_hand(state: &CombatState) -> SmallVec<[CardUid; 10]> {
 
 /// `Growth.cs`: exhaust every Sadness in hand, then
 /// `Apply<StretchPower>(4 (+2) x count)` (a 0 amount applies nothing).
-pub(crate) fn play_growth(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_growth(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         return play_growth_v0114(state);
     }
@@ -195,7 +197,7 @@ fn shuffle_sadness(state: &mut CombatState, sadness: &mut [CardUid]) {
 
 /// `Optimism.cs` (v0.114.0): exhaust every Sadness in hand, then
 /// `Draw(count)` when there was any.
-pub(crate) fn play_optimism(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_optimism(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let sadness = sadness_in_hand(state);
     for &uid in &sadness {
         let _ = card_effects::exhaust_card_uid(state, uid);
@@ -212,9 +214,10 @@ pub(crate) fn play_optimism(state: &mut CombatState, _t: Option<CreatureUid>) ->
 /// `PunchOfJoy.cs`: attack (13, +4); then, when the hand holds Sadness,
 /// `StableShuffle(Rng.CombatCardSelection)` them and transform the first
 /// into Joy.
-pub(crate) fn play_punch_of_joy(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_punch_of_joy(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("PunchOfJoy: AnyEnemy-targeted");
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
+    let state: &mut CombatState = state;
     let mut sadness = sadness_in_hand(state);
     if sadness.is_empty() {
         return EffectResult::Resolved;
@@ -279,7 +282,7 @@ pub(crate) fn play_punch_of_joy(state: &mut CombatState, t: Option<CreatureUid>)
 
 /// `LockedIn.cs`: `CardSelectCmd.FromCombatPile(Draw, 1, filter: Shoot tag)`,
 /// the pick to hand (the SecretWeapon shape).
-pub(crate) fn play_locked_in(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_locked_in(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     crate::cards::colorless::helpers::move_card_from_draw_to_hand_where(state, |c| {
         c.has_tag(sts2_core::cards::CardTag::Shoot)
     });
@@ -290,7 +293,7 @@ pub(crate) fn play_locked_in(state: &mut CombatState, _t: Option<CreatureUid>) -
 /// exhausted, anything else discarded; then `Draw(2 (+1))`. A hand of at most
 /// one card resolves without a prompt; a combat already ending opens nothing
 /// (`FromHand` returns empty) and goes straight to the draw.
-pub(crate) fn play_the_hermit(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_hermit(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // v0.114.0 `TheHermit.cs`: `CardsVar(3)` (+1).
     let draw = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         var(state, 3, 4)

@@ -1,6 +1,7 @@
 //! Tarot tokens that auto-play cards: TheFool (random hand cards) and
 //! TheDevil (exhaust the hand, play that many from the draw pile). Values
 //! from the v0.113.0 decomp `Models.Cards/<Name>.cs`.
+use sts2_core::card_cx::CardCx;
 use smallvec::SmallVec;
 use sts2_core::card_effects::{self, EffectResult};
 use sts2_core::{CardUid, CombatState, CreatureUid};
@@ -10,7 +11,7 @@ use sts2_core::{CardUid, CombatState, CreatureUid};
 /// `CardCmd.AutoPlay` the first. Both shuffles read the stream even when
 /// empty; an empty hand plays nothing but the loop goes on. A surfaced select
 /// parks the iterations still owed (Catastrophe's shape).
-pub(crate) fn play_the_fool(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_fool(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let Some(me) = card_effects::resolving_card_uid(state) else {
         return EffectResult::Resolved;
     };
@@ -91,7 +92,7 @@ fn the_fool_resume(state: &mut CombatState, cont: &sts2_core::AutoPlayLoopCont) 
 /// `TheDevil.cs`: `CardCmd.Exhaust` every hand card, then
 /// `AutoPlayFromDrawPile(that many, Top)`, upgrading each card as it is
 /// taken when TheDevil is upgraded.
-pub(crate) fn play_the_devil(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_devil(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let hand: SmallVec<[CardUid; 16]> = state.player.hand.iter().copied().collect();
     for &uid in &hand {
         let _ = card_effects::exhaust_card_uid(state, uid);
