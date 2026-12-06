@@ -52,6 +52,11 @@
 //! monster per child), `MonsterMove` (one monster's `PerformMove`, in a
 //! `Perform` and a `Finish` stage) and `Attack` (a multi-hit attack
 //! command's per-hit loop).
+//! `Damage` is one creature-target `CreatureCmd.Damage` hit in four stages
+//! (`BeforeDamageReceived`, the HP write, the after-hit hooks, the close
+//! after its kill), its record in the `damages` table, and `Kill` is
+//! `CreatureCmd.Kill` for one felled creature (`BeforeDeath`, the player
+//! side's `AfterDeath`, the enemy half, the death power's tail).
 //!
 //! # Parked walks (Phase 2.2)
 //!
@@ -70,6 +75,7 @@ use smallvec::SmallVec;
 use crate::attack::AttackKind;
 use crate::calc::CardSource;
 use crate::cards::{CardId, CardTags, CardType};
+use crate::damage::{DamageOutcome, DamageRec, DamageStage, KillCursor};
 use crate::monsters::Intent;
 use crate::{CardUid, CombatState, CreatureUid, StepResult};
 
@@ -370,6 +376,13 @@ pub enum Frame {
         left: u16,
         total: i32,
     },
+    /// A creature-target `CreatureCmd.Damage` hit
+    /// (`damage::apply_damage_with_final_impl`): the hit's record is the
+    /// topmost of `ExecStack` `damages`. Leaves the hit's `DamageOutcome` in
+    /// the damage return register.
+    Damage { stage: DamageStage },
+    /// C# `CreatureCmd.Kill` for one felled creature (`damage::kill_step`).
+    Kill(KillCursor),
 }
 
 const _: () = assert!(
@@ -420,6 +433,11 @@ struct ExecAux {
     plays: Vec<PlayRecord>,
     /// The acting rosters of the `EnemyMoves` frames, each a range.
     move_buf: SmallVec<[(CreatureUid, Option<Intent>); 4]>,
+    /// The `Damage` records, a stack like `plays`.
+    damages: Vec<DamageRec>,
+    /// The return register of the `Damage` frame that popped last (a
+    /// transient, like `ExecStack::ret`).
+    damage_out: Option<DamageOutcome>,
 }
 
 impl ExecAux {
@@ -429,6 +447,8 @@ impl ExecAux {
             && self.card_buf.is_empty()
             && self.plays.is_empty()
             && self.move_buf.is_empty()
+            && self.damages.is_empty()
+            && self.damage_out.is_none()
     }
 }
 
@@ -506,6 +526,8 @@ impl ExecStack {
             a.card_buf.clear();
             a.plays.clear();
             a.move_buf.clear();
+            a.damages.clear();
+            a.damage_out = None;
         }
         self.trim();
         self.ret = 0;
@@ -680,6 +702,40 @@ impl ExecStack {
             .expect("PlayCard frame without its record");
         self.trim();
         rec
+    }
+
+    /// Push a `Damage` frame's record.
+    #[inline]
+    fn push_damage(&mut self, rec: DamageRec) {
+        self.aux_mut().damages.push(rec);
+    }
+
+    /// Take the topmost `Damage` record out (its frame is stepping).
+    #[inline]
+    fn pop_damage(&mut self) -> DamageRec {
+        let rec = self
+            .aux
+            .as_deref_mut()
+            .and_then(|a| a.damages.pop())
+            .expect("Damage frame without its record");
+        self.trim();
+        rec
+    }
+
+    /// Pop a finished `Damage` frame, leaving its outcome in the damage
+    /// return register.
+    #[inline]
+    fn pop_damage_returning(&mut self, out: DamageOutcome) {
+        self.aux_mut().damage_out = Some(out);
+        self.pop_returning(0);
+    }
+
+    /// Take the damage return register (see [`Self::take_ret`]).
+    #[inline]
+    fn take_damage_out(&mut self) -> Option<DamageOutcome> {
+        let out = self.aux.as_deref_mut().and_then(|a| a.damage_out.take());
+        self.trim();
+        out
     }
 
     /// The acting roster `[s, e)` of an `EnemyMoves` frame.
@@ -907,6 +963,56 @@ pub fn step(st: &mut CombatState) {
                 total: total + d,
             });
         }
+        Frame::Damage { stage } => damage_step(st, stage),
+        Frame::Kill(mut k) => {
+            if crate::damage::kill_step(st, &mut k) {
+                st.exec.set_top(Frame::Kill(k));
+            } else {
+                st.exec.pop_returning(0);
+            }
+        }
+    }
+}
+
+/// One `Damage` stage. The record leaves the table while the stage runs (a
+/// nested hit pushes and pops its own above it) and goes back unless the hit
+/// is done.
+fn damage_step(st: &mut CombatState, stage: DamageStage) {
+    use crate::damage::{damage_apply, damage_hit, hit_tail_close, hit_tail_hooks, hit_tail_open};
+    let mut rec = st.exec.pop_damage();
+    let next = match stage {
+        DamageStage::Hit => damage_hit(st, &mut rec).then_some(DamageStage::Apply),
+        DamageStage::Apply => damage_apply(st, &mut rec).map(|tail| {
+            rec.set_tail(tail);
+            DamageStage::Tail
+        }),
+        DamageStage::Tail => {
+            let tail = rec.owed_tail();
+            let outer = hit_tail_open(st, &tail);
+            rec.set_outer_hit_open(outer);
+            hit_tail_hooks(st, &tail);
+            if tail.runs_kill() {
+                st.exec.push_damage(rec);
+                st.exec.set_top(Frame::Damage {
+                    stage: DamageStage::Close,
+                });
+                st.exec.push(Frame::Kill(tail.kill()));
+                return;
+            }
+            hit_tail_close(st, outer);
+            None
+        }
+        DamageStage::Close => {
+            hit_tail_close(st, rec.outer_hit_open());
+            None
+        }
+    };
+    match next {
+        Some(stage) => {
+            st.exec.push_damage(rec);
+            st.exec.set_top(Frame::Damage { stage });
+        }
+        None => st.exec.pop_damage_returning(rec.outcome),
     }
 }
 
@@ -1038,6 +1144,33 @@ pub(crate) fn attack_framed(
     run_to(st, base);
     #[allow(clippy::cast_possible_wrap)]
     Some(st.exec.take_ret() as i32)
+}
+
+/// Frame drive of one creature-target hit
+/// (`damage::apply_damage_with_final_impl`).
+pub(crate) fn damage_framed(st: &mut CombatState, rec: DamageRec) -> DamageOutcome {
+    let base = st.exec.depth();
+    st.exec.push_damage(rec);
+    st.exec.push(Frame::Damage {
+        stage: DamageStage::Hit,
+    });
+    fuzz::note_push(st, base, fuzz::Kind::Damage);
+    run_to(st, base);
+    // An enemy-side capture that swapped the state mid-hit leaves no
+    // register; its continuation is the snapshot replay (as inline, where
+    // the native stack is dropped).
+    st.exec
+        .take_damage_out()
+        .unwrap_or(crate::damage::NO_DAMAGE)
+}
+
+/// Frame drive of one `Kill` (`damage::run_kill`).
+pub(crate) fn kill_framed(st: &mut CombatState, k: KillCursor) {
+    let base = st.exec.depth();
+    st.exec.push(Frame::Kill(k));
+    fuzz::note_push(st, base, fuzz::Kind::Kill);
+    run_to(st, base);
+    st.exec.take_ret();
 }
 
 /// Push a `PlayCard` frame over `rec`; returns the stack base.
@@ -1215,6 +1348,8 @@ pub mod fuzz {
         PlayCard = 1,
         EnemyMoves = 2,
         Attack = 3,
+        Damage = 4,
+        Kill = 5,
     }
 
     std::thread_local! {
@@ -1341,6 +1476,38 @@ pub mod fuzz {
     /// `(attacks tried, mismatching stops)`.
     pub fn z2_attack(st: &CombatState) -> (u32, u32) {
         z2_hand_plays(st, Kind::Attack, "z2 attack")
+    }
+
+    /// Z-2 / I-A4 for `Frame::Damage` (Phase 2.5): the first creature-target
+    /// hit each hand play runs, stopped at every stage (and inside its
+    /// `Kill`). Returns `(hits tried, mismatching stops)`.
+    pub fn z2_damage(st: &CombatState) -> (u32, u32) {
+        z2_hand_plays(st, Kind::Damage, "z2 damage")
+    }
+
+    /// Z-2 / I-A4 for `Frame::Kill` (Phase 2.5): the first kill each hand
+    /// play runs, stopped at every stage. Returns `(kills tried, mismatching
+    /// stops)`.
+    pub fn z2_kill(st: &CombatState) -> (u32, u32) {
+        z2_hand_plays(st, Kind::Kill, "z2 kill")
+    }
+
+    /// Z-2 / I-A4 for the kills of the enemy turn (Thorns, a dying enemy's
+    /// own damage, Poison at the turn start): the first `Kill` an `EndTurn`
+    /// runs. Returns `(kills tried, mismatching stops)`.
+    pub fn z2_end_turn_kill(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let Some((start, base)) = capture(st, crate::Action::EndTurn, Kind::Kill) else {
+            parity_counters::restore(saved);
+            return (0, 0);
+        };
+        let bad = z2_from(&start, base, "z2 end-turn kill");
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
+        (1, bad)
     }
 
     fn z2_hand_plays(st: &CombatState, kind: Kind, what: &str) -> (u32, u32) {

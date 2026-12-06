@@ -2474,7 +2474,7 @@ pub enum CombatPhase {
 }
 
 /// Which side currently "has" the turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Player,
     Enemy,
