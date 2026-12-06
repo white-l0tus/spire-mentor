@@ -5701,6 +5701,12 @@ fn run_enemy_perform_walk(
     acting_enemies: &[(CreatureUid, Option<Intent>)],
     start_index: usize,
 ) -> StepResult {
+    // One step function, two drivers (plan §3.1.3, Phase 2.5): the inline
+    // loop below, or `Frame::EnemyMoves` / `Frame::MonsterMove` under the
+    // frame drive.
+    if state.host.drive.frames() {
+        return crate::exec::enemy_moves_framed(state, acting_enemies, start_index);
+    }
     // Step 3: per alive enemy, perform their current intent; check
     // combat-end after each perform. The `perform_intent` helper
     // returns `CombatLost` if the player dropped to 0 HP mid-perform;
@@ -5714,146 +5720,21 @@ fn run_enemy_perform_walk(
     // the per-monster move state machine. Without this record, the
     // step-4 roll sees a `last_kind=None` history every turn and
     // multi-state monsters collapse to their turn-0 intent forever.
-    let mut slot = start_index;
-    while slot < acting_enemies.len() {
-        let (enemy_uid, snapshot_intent) = acting_enemies[slot];
-        slot += 1;
-        // C# `Creature.TakeTurn` → `MonsterModel.PerformMove` reads
-        // `NextMove` when THIS monster's turn comes (MonsterModel.cs:583), not
-        // at the start of the enemy side. A monster stunned earlier in this
-        // same walk (a Corpse Slug devouring an ally that Thorns killed during
-        // the ally's own move) must perform the stun, not its stale telegraph
-        // — so re-read the live telegraph, which every stun/force path
-        // re-points. The snapshot only fixes WHO acts, and in what order.
-        // Issue #806.
-        let live = crate::creature_by_id(&state.creatures, enemy_uid.0);
-        // A monster killed earlier in this same walk (NecroMastery's AoE off
-        // the Osty soaking a previous attack) has left combat in C#:
-        // `ExecuteEnemyTurn` skips it (`if (_state.ContainsCreature(enemy))`,
-        // CombatManager.cs:1077) because `MonsterModel`'s death removal ran
-        // (MonsterModel.cs:590-593). Only corpses whose powers veto that
-        // removal stay to act (Reattach / Illusion / Adaptable /
-        // SteamEruption / PainfulStabs). Necrobinder full seed 4748.
-        if live.is_some_and(|c| {
-            c.current_hp <= 0
-                && !is_acting_reattach_corpse(state, c)
-                && !c.powers.iter().any(|puid| {
-                    state.powers.get_by_id(puid.0).is_some_and(|p| {
-                        matches!(
-                            p.kind,
-                            crate::PowerKind::Reattach
-                                | crate::PowerKind::Illusion
-                                | crate::PowerKind::Adaptable
-                                | crate::PowerKind::SteamEruption
-                                | crate::PowerKind::PainfulStabs
-                        )
-                    })
-                })
-        }) {
+    for (slot, &(enemy_uid, snapshot_intent)) in acting_enemies.iter().enumerate().skip(start_index)
+    {
+        let Some((intent, result)) = monster_move_perform(state, enemy_uid, snapshot_intent) else {
             continue;
-        }
-        let intent = live.map_or(snapshot_intent, |c| c.intent);
-        // The move that is about to run: C# marks THAT `MoveState` performed
-        // (MoveState.cs:57), even if a stun replaces the machine's current
-        // state while it runs.
-        let performed_state = live
-            .and_then(|c| c.ai.as_ref())
-            .map(crate::monster_ai::MonsterAi::current_state_id);
-        // ...and it marks it BEFORE the move body runs: `MoveState.PerformMove`
-        // sets `_performedAtLeastOnce` (MoveState.cs:57) and only then awaits
-        // the body (:59). So while the body runs the move already counts as
-        // performed — a stun it triggers on its own monster passes
-        // `SetMoveImmediate`'s `CanTransitionAway` guard (MonsterModel.cs:564)
-        // even on a first must-perform move — and a state forced during the
-        // body starts unperformed (`OnExitState`, MoveState.cs:62-65: the
-        // Waterfall Giant's thorns-death revive onto ABOUT_TO_BLOW, #830).
-        // The post-move half is `on_move_performed_state` below.
-        if let Some(idx) = crate::creature_pos(&state.creatures, enemy_uid.0) {
-            let c = &state.creatures[idx];
-            if c.current_hp > 0 || is_acting_reattach_corpse(state, c) {
-                if let Some(ai) = state.creatures[idx].ai.as_mut() {
-                    ai.begin_move();
-                }
-            }
-        }
-        let outer_mover = state.combat_log.monster_performing_move.replace(enemy_uid);
-        let result = perform_intent(state, enemy_uid, intent);
-        state.combat_log.monster_performing_move = outer_mover;
-        // `MoveStateMachine.OnMovePerformed(move)` runs right after the move
-        // (MonsterModel.cs:587), so finish it now rather than after the whole
-        // walk: a stun landing on this monster LATER in the walk (another
-        // ally dies) must find its just-performed move flagged, and must
-        // itself stay unperformed. Same survivor filter the old post-walk
-        // pass used (alive, or an acting Reattach corpse).
-        if let (Some(performed), Some(idx)) = (
-            performed_state,
-            crate::creature_pos(&state.creatures, enemy_uid.0),
-        ) {
-            let acted = {
-                let c = &state.creatures[idx];
-                c.current_hp > 0 || is_acting_reattach_corpse(state, c)
-            };
-            if acted {
-                if let Some(ai) = state.creatures[idx].ai.as_mut() {
-                    ai.on_move_performed_state(performed);
-                }
-            }
-        }
-        if matches!(result, StepResult::CombatWon | StepResult::CombatLost) {
-            // Even on combat-end, the just-performed intent's history
-            // bookkeeping is moot — combat won't roll another intent.
-            return result;
-        }
-        // Defensive: a future before/after_damage_received listener
-        // (e.g. Phase-7 reflective Thorns from the player back at the
-        // enemy) could flip is_over via a non-player-death path. The
-        // explicit re-check matches `combat.py:1080-1082`.
-        if state.is_over {
-            return if state.player_won {
-                StepResult::CombatWon
-            } else {
-                StepResult::CombatLost
-            };
-        }
-        // Record on the enemy that just acted (if it survived — a
-        // mid-perform Thorns/poison death is a Phase-7 corner case but
-        // we guard defensively). Looking up by uid mirrors how step 4
-        // re-resolves; the enemy's perform_intent call already used
-        // `&mut state` so we re-find here without a borrow conflict.
-        if let Some(idx) = crate::creature_pos(&state.creatures, enemy_uid.0)
-            .filter(|&i| state.creatures[i].current_hp > 0)
+        };
+        if let Some(r) = monster_move_finish(state, acting_enemies, slot, enemy_uid, intent, result)
         {
-            if let Some(i) = intent {
-                state.creatures[idx].intent_history.record(i);
-            }
-        }
-
-        // Bead sts2-rs-79tv9 (dvqa1.2): cross-creature AfterDeath
-        // dispatch. See [`dispatch_after_death_listeners`] doc-comment
-        // for the per-`(dead, witness)` iteration semantics.
-        dispatch_after_death_listeners(state);
-
-        // The move just performed opened a BLOCKING player card screen
-        // (KnowledgeDemon CURSE_OF_KNOWLEDGE — the only monster move that
-        // does at this pin). C# `await`s it inside the move body, so park the
-        // rest of the enemy turn and surface the choice; `apply(
-        // Action::ResolveChoice)` re-enters at [`resume_enemy_turn_exec`].
-        if state
-            .pending_choice
-            .as_ref()
-            .is_some_and(|pc| pc.kind == crate::ChoiceKind::MonsterCurseSelect)
-        {
-            // Cloned rather than moved: the walk is inside a loop, so the
-            // snapshot must stay live for the (possible) next iteration and
-            // for the resumed walk. Only paid on suspend.
-            state.pending_enemy_exec_resume = Some(crate::PendingEnemyExecResume {
-                acting: smallvec::SmallVec::from_slice(acting_enemies),
-                next_index: slot,
-            });
-            return StepResult::PendingChoice;
+            return r;
         }
     }
+    enemy_perform_walk_done(state)
+}
 
+/// The walk's end ([`run_enemy_perform_walk`]): every monster has acted.
+pub(crate) fn enemy_perform_walk_done(state: &mut CombatState) -> StepResult {
     // The `on_move_performed` analogue now runs per monster around its move,
     // inside the walk above: `begin_move` before the body (MoveState.cs:57,
     // #830) and `on_move_performed_state` right after it (MonsterModel.cs:587,
@@ -5897,6 +5778,169 @@ fn run_enemy_perform_walk(
     state.phase = CombatPhase::EnemyTurnEnd;
 
     StepResult::Advanced
+}
+
+/// The first half of one monster's turn in the perform walk
+/// (`Frame::MonsterMove`'s `Perform` stage, shared by both drivers): C#
+/// `Creature.TakeTurn` → `MonsterModel.PerformMove` for `enemy_uid`, with the
+/// move marked performed around its body. `None`: the monster has left
+/// combat and is skipped. Else the intent it performed and the move's result.
+pub(crate) fn monster_move_perform(
+    state: &mut CombatState,
+    enemy_uid: CreatureUid,
+    snapshot_intent: Option<Intent>,
+) -> Option<(Option<Intent>, StepResult)> {
+    // C# `Creature.TakeTurn` → `MonsterModel.PerformMove` reads
+    // `NextMove` when THIS monster's turn comes (MonsterModel.cs:583), not
+    // at the start of the enemy side. A monster stunned earlier in this
+    // same walk (a Corpse Slug devouring an ally that Thorns killed during
+    // the ally's own move) must perform the stun, not its stale telegraph
+    // — so re-read the live telegraph, which every stun/force path
+    // re-points. The snapshot only fixes WHO acts, and in what order.
+    // Issue #806.
+    let live = crate::creature_by_id(&state.creatures, enemy_uid.0);
+    // A monster killed earlier in this same walk (NecroMastery's AoE off
+    // the Osty soaking a previous attack) has left combat in C#:
+    // `ExecuteEnemyTurn` skips it (`if (_state.ContainsCreature(enemy))`,
+    // CombatManager.cs:1077) because `MonsterModel`'s death removal ran
+    // (MonsterModel.cs:590-593). Only corpses whose powers veto that
+    // removal stay to act (Reattach / Illusion / Adaptable /
+    // SteamEruption / PainfulStabs). Necrobinder full seed 4748.
+    if live.is_some_and(|c| {
+        c.current_hp <= 0
+            && !is_acting_reattach_corpse(state, c)
+            && !c.powers.iter().any(|puid| {
+                state.powers.get_by_id(puid.0).is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        crate::PowerKind::Reattach
+                            | crate::PowerKind::Illusion
+                            | crate::PowerKind::Adaptable
+                            | crate::PowerKind::SteamEruption
+                            | crate::PowerKind::PainfulStabs
+                    )
+                })
+            })
+    }) {
+        return None;
+    }
+    let intent = live.map_or(snapshot_intent, |c| c.intent);
+    // The move that is about to run: C# marks THAT `MoveState` performed
+    // (MoveState.cs:57), even if a stun replaces the machine's current
+    // state while it runs.
+    let performed_state = live
+        .and_then(|c| c.ai.as_ref())
+        .map(crate::monster_ai::MonsterAi::current_state_id);
+    // ...and it marks it BEFORE the move body runs: `MoveState.PerformMove`
+    // sets `_performedAtLeastOnce` (MoveState.cs:57) and only then awaits
+    // the body (:59). So while the body runs the move already counts as
+    // performed — a stun it triggers on its own monster passes
+    // `SetMoveImmediate`'s `CanTransitionAway` guard (MonsterModel.cs:564)
+    // even on a first must-perform move — and a state forced during the
+    // body starts unperformed (`OnExitState`, MoveState.cs:62-65: the
+    // Waterfall Giant's thorns-death revive onto ABOUT_TO_BLOW, #830).
+    // The post-move half is `on_move_performed_state` below.
+    if let Some(idx) = crate::creature_pos(&state.creatures, enemy_uid.0) {
+        let c = &state.creatures[idx];
+        if c.current_hp > 0 || is_acting_reattach_corpse(state, c) {
+            if let Some(ai) = state.creatures[idx].ai.as_mut() {
+                ai.begin_move();
+            }
+        }
+    }
+    let outer_mover = state.combat_log.monster_performing_move.replace(enemy_uid);
+    let result = perform_intent(state, enemy_uid, intent);
+    state.combat_log.monster_performing_move = outer_mover;
+    // `MoveStateMachine.OnMovePerformed(move)` runs right after the move
+    // (MonsterModel.cs:587), so finish it now rather than after the whole
+    // walk: a stun landing on this monster LATER in the walk (another
+    // ally dies) must find its just-performed move flagged, and must
+    // itself stay unperformed. Same survivor filter the old post-walk
+    // pass used (alive, or an acting Reattach corpse).
+    if let (Some(performed), Some(idx)) = (
+        performed_state,
+        crate::creature_pos(&state.creatures, enemy_uid.0),
+    ) {
+        let acted = {
+            let c = &state.creatures[idx];
+            c.current_hp > 0 || is_acting_reattach_corpse(state, c)
+        };
+        if acted {
+            if let Some(ai) = state.creatures[idx].ai.as_mut() {
+                ai.on_move_performed_state(performed);
+            }
+        }
+    }
+    Some((intent, result))
+}
+
+/// The second half of one monster's turn in the perform walk (the
+/// `Finish` stage): combat-end checks, the intent-history record, the
+/// cross-creature `AfterDeath` dispatch and the KnowledgeDemon suspend.
+/// `Some`: the walk returns that result (the suspend parked the rest at
+/// `slot + 1` of `acting_enemies`).
+pub(crate) fn monster_move_finish(
+    state: &mut CombatState,
+    acting_enemies: &[(CreatureUid, Option<Intent>)],
+    slot: usize,
+    enemy_uid: CreatureUid,
+    intent: Option<Intent>,
+    result: StepResult,
+) -> Option<StepResult> {
+    if matches!(result, StepResult::CombatWon | StepResult::CombatLost) {
+        // Even on combat-end, the just-performed intent's history
+        // bookkeeping is moot — combat won't roll another intent.
+        return Some(result);
+    }
+    // Defensive: a future before/after_damage_received listener
+    // (e.g. Phase-7 reflective Thorns from the player back at the
+    // enemy) could flip is_over via a non-player-death path. The
+    // explicit re-check matches `combat.py:1080-1082`.
+    if state.is_over {
+        return Some(if state.player_won {
+            StepResult::CombatWon
+        } else {
+            StepResult::CombatLost
+        });
+    }
+    // Record on the enemy that just acted (if it survived — a
+    // mid-perform Thorns/poison death is a Phase-7 corner case but
+    // we guard defensively). Looking up by uid mirrors how step 4
+    // re-resolves; the enemy's perform_intent call already used
+    // `&mut state` so we re-find here without a borrow conflict.
+    if let Some(idx) = crate::creature_pos(&state.creatures, enemy_uid.0)
+        .filter(|&i| state.creatures[i].current_hp > 0)
+    {
+        if let Some(i) = intent {
+            state.creatures[idx].intent_history.record(i);
+        }
+    }
+
+    // Bead sts2-rs-79tv9 (dvqa1.2): cross-creature AfterDeath
+    // dispatch. See [`dispatch_after_death_listeners`] doc-comment
+    // for the per-`(dead, witness)` iteration semantics.
+    dispatch_after_death_listeners(state);
+
+    // The move just performed opened a BLOCKING player card screen
+    // (KnowledgeDemon CURSE_OF_KNOWLEDGE — the only monster move that
+    // does at this pin). C# `await`s it inside the move body, so park the
+    // rest of the enemy turn and surface the choice; `apply(
+    // Action::ResolveChoice)` re-enters at [`resume_enemy_turn_exec`].
+    if state
+        .pending_choice
+        .as_ref()
+        .is_some_and(|pc| pc.kind == crate::ChoiceKind::MonsterCurseSelect)
+    {
+        // Cloned rather than moved: the walk is inside a loop, so the
+        // snapshot must stay live for the (possible) next iteration and
+        // for the resumed walk. Only paid on suspend.
+        state.pending_enemy_exec_resume = Some(crate::PendingEnemyExecResume {
+            acting: smallvec::SmallVec::from_slice(acting_enemies),
+            next_index: slot + 1,
+        });
+        return Some(StepResult::PendingChoice);
+    }
+    None
 }
 
 /// Resume the enemy turn suspended by a monster move's blocking player choice

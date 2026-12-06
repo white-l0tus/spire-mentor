@@ -47,6 +47,12 @@
 //! Echo copy) and one for the result-pile move, with the play's captured
 //! state in the `PlayRecord` table.
 //!
+//! Phase 2.5 adds the combat action primitives: `EnemyMoves` (C#
+//! `CombatManager.ExecuteEnemyTurn`'s walk over the acting roster, one
+//! monster per child), `MonsterMove` (one monster's `PerformMove`, in a
+//! `Perform` and a `Finish` stage) and `Attack` (a multi-hit attack
+//! command's per-hit loop).
+//!
 //! # Parked walks (Phase 2.2)
 //!
 //! A walk whose listener surfaced a select is the one continuation that
@@ -61,8 +67,11 @@ use std::num::NonZeroU32;
 
 use smallvec::SmallVec;
 
-use crate::cards::{CardTags, CardType};
-use crate::{CardUid, CombatState, StepResult};
+use crate::attack::AttackKind;
+use crate::calc::CardSource;
+use crate::cards::{CardId, CardTags, CardType};
+use crate::monsters::Intent;
+use crate::{CardUid, CombatState, CreatureUid, StepResult};
 
 /// What one step of the per-card draw loop did
 /// ([`CombatState::draw_loop_step`]).
@@ -264,6 +273,45 @@ const fn step_result_of(code: u32) -> StepResult {
     }
 }
 
+/// Where a `MonsterMove` frame stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoveStage {
+    /// Before the move: the skip check, `begin_move`, the body, and
+    /// `on_move_performed`.
+    Perform,
+    /// After the move: combat-end checks, intent history, `AfterDeath`, the
+    /// KnowledgeDemon suspend.
+    Finish,
+}
+
+/// The card a hit names (`apply_damage`'s `card`): read live at each hit
+/// from the body's source (a card's own `DamageCmd.Attack`), or fixed when
+/// the command began (an arrow attack command).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HitCard {
+    Live(CardSource),
+    Fixed(Option<CardId>),
+}
+
+impl HitCard {
+    #[inline]
+    fn card_id(self, st: &CombatState) -> Option<CardId> {
+        match self {
+            Self::Live(src) => src.inst(st).map(|c| c.card_id),
+            Self::Fixed(id) => id,
+        }
+    }
+}
+
+/// A multi-hit attack command's per-hit values (`Frame::Attack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttackHits {
+    pub target: CreatureUid,
+    pub per_hit: i32,
+    pub kind: AttackKind,
+    pub card: HitCard,
+}
+
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
 /// pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -293,6 +341,35 @@ pub enum Frame {
     /// record is the topmost of `ExecStack` `plays`. Returns the play's
     /// `StepResult`.
     PlayCard { cursor: PlayCursor },
+    /// The enemy turn's perform walk (`combat_loop::run_enemy_perform_walk`):
+    /// `len` acting `(uid, intent)` entries from `ExecStack` `move_buf[start..]`,
+    /// `next` the cursor. `waiting`: a `MonsterMove` child ran and its return
+    /// value is in the register. Returns the walk's `StepResult`.
+    EnemyMoves {
+        start: u8,
+        len: u8,
+        next: u8,
+        waiting: bool,
+    },
+    /// One monster's turn in the walk: roster `slot` of the `EnemyMoves`
+    /// frame below it. `intent` is the snapshot intent before `Perform` and
+    /// the performed one after; `result` the move's `StepResult` code.
+    /// Returns `0` to go on, else `1 +` the code the walk returns.
+    MonsterMove {
+        who: CreatureUid,
+        intent: Option<Intent>,
+        slot: u8,
+        stage: MoveStage,
+        result: u8,
+    },
+    /// A multi-hit attack command's hits (`CardCx::attack`,
+    /// `fool::arrow_attack_from`): `left` hits to land while the target
+    /// lives, `total` the HP loss so far. Returns `total`.
+    Attack {
+        hits: AttackHits,
+        left: u16,
+        total: i32,
+    },
 }
 
 const _: () = assert!(
@@ -341,6 +418,8 @@ struct ExecAux {
     /// frame's record is the topmost one between its steps; a step takes it
     /// out while it runs and puts it back unless the tail ended).
     plays: Vec<PlayRecord>,
+    /// The acting rosters of the `EnemyMoves` frames, each a range.
+    move_buf: SmallVec<[(CreatureUid, Option<Intent>); 4]>,
 }
 
 impl ExecAux {
@@ -349,6 +428,7 @@ impl ExecAux {
             && self.parked.is_empty()
             && self.card_buf.is_empty()
             && self.plays.is_empty()
+            && self.move_buf.is_empty()
     }
 }
 
@@ -425,6 +505,7 @@ impl ExecStack {
         if let Some(a) = self.aux.as_deref_mut() {
             a.card_buf.clear();
             a.plays.clear();
+            a.move_buf.clear();
         }
         self.trim();
         self.ret = 0;
@@ -574,6 +655,10 @@ impl ExecStack {
                 self.aux_mut().card_buf.truncate(start as usize);
                 self.trim();
             }
+            Some(Frame::EnemyMoves { start, .. }) => {
+                self.aux_mut().move_buf.truncate(start as usize);
+                self.trim();
+            }
             _ => {}
         }
         self.ret = ret;
@@ -595,6 +680,12 @@ impl ExecStack {
             .expect("PlayCard frame without its record");
         self.trim();
         rec
+    }
+
+    /// The acting roster `[s, e)` of an `EnemyMoves` frame.
+    #[inline]
+    fn move_range(&self, s: usize, e: usize) -> &[(CreatureUid, Option<Intent>)] {
+        self.aux.as_deref().map_or(&[], |a| &a.move_buf[s..e])
     }
 
     /// The `PlayCard` records, bottom first.
@@ -717,6 +808,105 @@ pub fn step(st: &mut CombatState) {
                 PlayStep::Done(res) => st.exec.pop_returning(step_result_code(res)),
             }
         }
+        Frame::EnemyMoves {
+            start,
+            len,
+            next,
+            waiting,
+        } => {
+            if waiting {
+                let r = st.exec.take_ret();
+                if r != 0 {
+                    st.exec.pop_returning(r - 1);
+                    return;
+                }
+            }
+            if next >= len {
+                let r = crate::combat_loop::enemy_perform_walk_done(st);
+                st.exec.pop_returning(step_result_code(r));
+                return;
+            }
+            let (who, intent) =
+                st.exec.move_range(0, usize::from(start + len))[usize::from(start + next)];
+            st.exec.set_top(Frame::EnemyMoves {
+                start,
+                len,
+                next: next + 1,
+                waiting: true,
+            });
+            st.exec.push(Frame::MonsterMove {
+                who,
+                intent,
+                slot: next,
+                stage: MoveStage::Perform,
+                result: 0,
+            });
+        }
+        Frame::MonsterMove {
+            who,
+            intent,
+            slot,
+            stage: MoveStage::Perform,
+            ..
+        } => match crate::combat_loop::monster_move_perform(st, who, intent) {
+            None => st.exec.pop_returning(0),
+            Some((intent, r)) => st.exec.set_top(Frame::MonsterMove {
+                who,
+                intent,
+                slot,
+                stage: MoveStage::Finish,
+                result: u8::try_from(step_result_code(r)).unwrap_or(u8::MAX),
+            }),
+        },
+        Frame::MonsterMove {
+            who,
+            intent,
+            slot,
+            stage: MoveStage::Finish,
+            result,
+        } => {
+            let frames = st.exec.frames();
+            let Some(&Frame::EnemyMoves { start, len, .. }) =
+                frames.len().checked_sub(2).map(|i| &frames[i])
+            else {
+                unreachable!("a MonsterMove frame without its EnemyMoves walk");
+            };
+            let acting: SmallVec<[(CreatureUid, Option<Intent>); 8]> = SmallVec::from_slice(
+                st.exec
+                    .move_range(usize::from(start), usize::from(start) + usize::from(len)),
+            );
+            let r = crate::combat_loop::monster_move_finish(
+                st,
+                &acting,
+                usize::from(slot),
+                who,
+                intent,
+                step_result_of(u32::from(result)),
+            );
+            st.exec
+                .pop_returning(r.map_or(0, |r| step_result_code(r) + 1));
+        }
+        Frame::Attack { hits, left, total } => {
+            if left == 0 || !crate::fool::is_alive(st, hits.target) {
+                #[allow(clippy::cast_sign_loss)]
+                st.exec.pop_returning(total as u32);
+                return;
+            }
+            let card = hits.card.card_id(st);
+            let d = crate::damage::apply_damage(
+                st,
+                crate::hooks::CreatureRef::Player,
+                hits.target,
+                hits.per_hit,
+                hits.kind.props(),
+                card,
+            );
+            st.exec.set_top(Frame::Attack {
+                hits,
+                left: left - 1,
+                total: total + d,
+            });
+        }
     }
 }
 
@@ -796,12 +986,58 @@ fn push_auto_play(
 /// `fin` (its imitation clone moves to the record).
 pub(crate) fn play_framed(st: &mut CombatState, fin: &mut PlayRecord) -> StepResult {
     let rec = fin.take_for_frame();
-    if fuzz::CAPTURE_PLAY.with(std::cell::Cell::get) {
-        fuzz::capture_play(st, &rec);
-    }
     let base = push_play(st, rec);
+    fuzz::note_push(st, base, fuzz::Kind::PlayCard);
     run_to(st, base);
     step_result_of(st.exec.take_ret())
+}
+
+/// Frame drive of `combat_loop::run_enemy_perform_walk` from roster index
+/// `start_index`.
+pub(crate) fn enemy_moves_framed(
+    st: &mut CombatState,
+    acting: &[(CreatureUid, Option<Intent>)],
+    start_index: usize,
+) -> StepResult {
+    let base = st.exec.depth();
+    let buf = &mut st.exec.aux_mut().move_buf;
+    let start = u8::try_from(buf.len()).expect("move_buf overflow");
+    let len = u8::try_from(acting.len()).expect("acting roster overflow");
+    buf.extend_from_slice(acting);
+    st.exec.push(Frame::EnemyMoves {
+        start,
+        len,
+        next: u8::try_from(start_index.min(acting.len())).expect("roster index overflow"),
+        waiting: false,
+    });
+    fuzz::note_push(st, base, fuzz::Kind::EnemyMoves);
+    run_to(st, base);
+    step_result_of(st.exec.take_ret())
+}
+
+/// Frame drive of a multi-hit attack command's hits; `None` when the hit
+/// count does not fit a frame (the caller loops inline).
+pub(crate) fn attack_framed(
+    st: &mut CombatState,
+    atk: crate::attack::Attack,
+    card: HitCard,
+) -> Option<i32> {
+    let left = u16::try_from(atk.hits).ok()?;
+    let base = st.exec.depth();
+    st.exec.push(Frame::Attack {
+        hits: AttackHits {
+            target: atk.target,
+            per_hit: atk.per_hit,
+            kind: atk.kind,
+            card,
+        },
+        left,
+        total: 0,
+    });
+    fuzz::note_push(st, base, fuzz::Kind::Attack);
+    run_to(st, base);
+    #[allow(clippy::cast_possible_wrap)]
+    Some(st.exec.take_ret() as i32)
 }
 
 /// Push a `PlayCard` frame over `rec`; returns the stack base.
@@ -973,18 +1209,71 @@ pub mod fuzz {
         (1, bad)
     }
 
+    /// The frame kinds the Z-2 fuzzers capture at their push.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Kind {
+        PlayCard = 1,
+        EnemyMoves = 2,
+        Attack = 3,
+    }
+
     std::thread_local! {
-        /// Armed by [`z2_play`]: the next `play_framed` records its start.
-        pub(super) static CAPTURE_PLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static CAPTURED_PLAY: std::cell::RefCell<Option<(CombatState, super::PlayRecord)>> =
+        /// The kind armed for capture (`0`: none).
+        static ARMED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        static CAPTURED: std::cell::RefCell<Option<(CombatState, usize)>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Record the state and record a `PlayCard` frame starts from (once per
-    /// arming).
-    pub(super) fn capture_play(st: &CombatState, rec: &super::PlayRecord) {
-        CAPTURE_PLAY.with(|c| c.set(false));
-        CAPTURED_PLAY.with(|c| *c.borrow_mut() = Some((st.clone(), rec.clone())));
+    /// A `*_framed` entry pushed its frame of `kind` over stack `base`:
+    /// record the state for the armed fuzzer (the first push of its kind).
+    #[inline]
+    pub(super) fn note_push(st: &CombatState, base: usize, kind: Kind) {
+        if ARMED.with(std::cell::Cell::get) == kind as u8 {
+            ARMED.with(|c| c.set(0));
+            CAPTURED.with(|c| *c.borrow_mut() = Some((st.clone(), base)));
+        }
+    }
+
+    /// Run `act` on a frame-drive clone of `st` with `kind` armed; the state
+    /// and base of the first such frame's push.
+    fn capture(st: &CombatState, act: crate::Action, kind: Kind) -> Option<(CombatState, usize)> {
+        let mut probe = with_drive(st, ExecDrive::Frames);
+        ARMED.with(|c| c.set(kind as u8));
+        let _ = crate::apply(&mut probe, act);
+        ARMED.with(|c| c.set(0));
+        CAPTURED.with(|c| c.borrow_mut().take())
+    }
+
+    /// Most stops a Z-2 run tries per captured frame.
+    pub const MAX_STOPS: usize = 48;
+
+    /// Z-2 over a captured push: stop after `k` steps for every `k` until the
+    /// frame finishes, resume on a clone, compare with the uninterrupted
+    /// drive. Returns the mismatching stops.
+    fn z2_from(start: &CombatState, base: usize, what: &str) -> u32 {
+        let mut want = start.clone();
+        run_to(&mut want, base);
+        let want_ret = want.exec.take_ret();
+        let mut bad = 0;
+        for k in 1..=MAX_STOPS {
+            let mut b = start.clone();
+            let mut ran = 0;
+            while ran < k && b.exec.depth() > base {
+                step(&mut b);
+                ran += 1;
+            }
+            let mut c = b.clone();
+            drop(b);
+            run_to(&mut c, base);
+            if c.exec.take_ret() != want_ret || c != want {
+                report_diff(&format!("{what} k={k}"), &want, &c);
+                bad += 1;
+            }
+            if ran < k {
+                break;
+            }
+        }
+        bad
     }
 
     /// Whether the hand-play fuzzers may start from `st`: a live combat at
@@ -1044,50 +1333,72 @@ pub mod fuzz {
     /// resume on a clone and compare with the uninterrupted tail. Returns
     /// `(tails tried, mismatching boundaries)`.
     pub fn z2_play(st: &CombatState) -> (u32, u32) {
+        z2_hand_plays(st, Kind::PlayCard, "z2 play")
+    }
+
+    /// Z-2 / I-A4 for `Frame::Attack` (Phase 2.5): the first multi-hit attack
+    /// command each hand play runs, stopped after every hit. Returns
+    /// `(attacks tried, mismatching stops)`.
+    pub fn z2_attack(st: &CombatState) -> (u32, u32) {
+        z2_hand_plays(st, Kind::Attack, "z2 attack")
+    }
+
+    fn z2_hand_plays(st: &CombatState, kind: Kind, what: &str) -> (u32, u32) {
         if !play_fuzzable(st) {
             return (0, 0);
         }
         let saved = parity_counters::save();
         let (mut tried, mut bad) = (0, 0);
         for act in hand_plays(st, MAX_PLAYS) {
-            let mut probe = with_drive(st, ExecDrive::Frames);
-            CAPTURE_PLAY.with(|c| c.set(true));
-            let _ = crate::apply(&mut probe, act.clone());
-            CAPTURE_PLAY.with(|c| c.set(false));
-            let Some((start, rec)) = CAPTURED_PLAY.with(|c| c.borrow_mut().take()) else {
+            let Some((start, base)) = capture(st, act.clone(), kind) else {
                 continue;
             };
-            drop(probe);
             tried += 1;
-            let mut want = start.clone();
-            let base = super::push_play(&mut want, rec.clone());
-            run_to(&mut want, base);
-            let want_ret = want.exec.take_ret();
-            // Head, each replay, Echo, Cleanup, and one past the end.
-            let bound = usize::try_from(rec.extra_plays_for_fuzz()).unwrap_or(0) + 4;
-            for k in 1..=bound {
-                let mut b = start.clone();
-                let base = super::push_play(&mut b, rec.clone());
-                let mut ran = 0;
-                while ran < k && b.exec.depth() > base {
-                    step(&mut b);
-                    ran += 1;
-                }
-                let mut c = b.clone();
-                drop(b);
-                run_to(&mut c, base);
-                if c.exec.take_ret() != want_ret || c != want {
-                    report_diff(&format!("z2 play {act:?} k={k}"), &want, &c);
-                    bad += 1;
-                }
-                if ran < k {
-                    break;
-                }
-            }
+            bad += z2_from(&start, base, &format!("{what} {act:?}"));
         }
         parity_counters::restore(saved);
         bump_n(Counter::ExecResumeMismatch, bad);
         (tried, bad)
+    }
+
+    /// Z-6 / I-X1 for the end of the player turn (Phase 2.5):
+    /// `apply(EndTurn)` — the enemy turn's perform walk through
+    /// `Frame::EnemyMoves` / `Frame::MonsterMove`, its attacks, the next turn
+    /// start — under both drives. Returns `(tried, mismatches)`.
+    pub fn z6_end_turn(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let mut a = with_drive(st, ExecDrive::Inline);
+        let ra = crate::apply(&mut a, crate::Action::EndTurn);
+        let mut b = with_drive(st, ExecDrive::Frames);
+        let rb = crate::apply(&mut b, crate::Action::EndTurn);
+        inline_drive(&mut b);
+        let bad = u32::from(ra != rb || a != b || !b.exec.is_empty());
+        if bad != 0 {
+            report_diff(&format!("z6 end turn {ra:?}/{rb:?}"), &a, &b);
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecPathMismatch, bad);
+        (1, bad)
+    }
+
+    /// Z-2 / I-A4 for `Frame::EnemyMoves`: the perform walk `EndTurn` runs,
+    /// stopped at every monster stage. Returns `(walks tried, mismatches)`.
+    pub fn z2_moves(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let Some((start, base)) = capture(st, crate::Action::EndTurn, Kind::EnemyMoves) else {
+            parity_counters::restore(saved);
+            return (0, 0);
+        };
+        let bad = z2_from(&start, base, "z2 moves");
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
+        (1, bad)
     }
 
     /// Draw sizes the fuzzers try from each state: one card, a typical card
@@ -1101,13 +1412,28 @@ pub mod fuzz {
             return;
         }
         let (da, db) = (format!("{a:#?}"), format!("{b:#?}"));
-        if let Some((i, (la, lb))) = da
-            .lines()
+        let al: Vec<&str> = da.lines().collect();
+        if let Some((i, (la, lb))) = al
+            .iter()
             .zip(db.lines())
             .enumerate()
-            .find(|(_, (x, y))| x != y)
+            .find(|(_, (x, y))| *x != y)
         {
-            eprintln!("{what}: first diff at line {i}: {la:?} vs {lb:?}");
+            // The enclosing field path: each earlier line indented less.
+            let indent = |l: &str| l.len() - l.trim_start().len();
+            let mut path = Vec::new();
+            let mut cur = indent(la);
+            for l in al[..i].iter().rev() {
+                if indent(l) < cur {
+                    cur = indent(l);
+                    path.push(l.trim());
+                }
+            }
+            path.reverse();
+            eprintln!(
+                "{what}: first diff at line {i}: {la:?} vs {lb:?} in {}",
+                path.join(" > ")
+            );
         }
     }
 

@@ -273,6 +273,19 @@ pub fn arrow_attack_from(
 ) -> i32 {
     begin_arrow_attack_from(state, src);
     let card = src.inst(state).map(|c| c.card_id);
+    // Frame drive (Phase 2.5): the hits through `Frame::Attack`.
+    if state.host.drive.frames() {
+        let atk = crate::attack::Attack::single(target)
+            .per_hit(base)
+            .hits(hits)
+            .arrow();
+        if let Some(total) =
+            crate::exec::attack_framed(state, atk, crate::exec::HitCard::Fixed(card))
+        {
+            end_arrow_attack(state);
+            return total;
+        }
+    }
     let mut total = 0;
     for _ in 0..hits {
         if !is_alive(state, target) {

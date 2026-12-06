@@ -239,6 +239,17 @@ impl<'a> CardCx<'a> {
                 self.src.card(),
             ),
             AttackKind::Card => {
+                // Frame drive (Phase 2.5): `Frame::Attack`, one hit per step,
+                // the card read live per hit as `Self::damage` does.
+                if self.st.host.drive.frames() {
+                    if let Some(total) = crate::exec::attack_framed(
+                        self.st,
+                        atk,
+                        crate::exec::HitCard::Live(self.src.card()),
+                    ) {
+                        return total;
+                    }
+                }
                 let mut total = 0;
                 for _ in 0..atk.hits {
                     if !crate::fool::is_alive(self.st, atk.target) {
