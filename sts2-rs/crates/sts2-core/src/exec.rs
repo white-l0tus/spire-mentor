@@ -41,7 +41,11 @@
 //! driver step. `Draw` is the first vertical slice (Phase 2.1): C#
 //! `CardPileCmd.Draw`'s per-card loop. `HookWalk` (Phase 2.2) is a resumed
 //! `Hook.AfterCardPlayed` listener walk, and `AutoPlay` (Phase 2.3) is the
-//! per-card loop that awaits each collected `CardCmd.AutoPlay`.
+//! per-card loop that awaits each collected `CardCmd.AutoPlay`. `PlayCard`
+//! (Phase 2.3) is a hand play's `OnPlayWrapper` tail after the first
+//! `OnPlay`: one step per play iteration (`AfterCardPlayed`, each replay, the
+//! Echo copy) and one for the result-pile move, with the play's captured
+//! state in the `PlayRecord` table.
 //!
 //! # Parked walks (Phase 2.2)
 //!
@@ -58,7 +62,7 @@ use std::num::NonZeroU32;
 use smallvec::SmallVec;
 
 use crate::cards::{CardTags, CardType};
-use crate::{CardUid, CombatState};
+use crate::{CardUid, CombatState, StepResult};
 
 /// What one step of the per-card draw loop did
 /// ([`CombatState::draw_loop_step`]).
@@ -203,6 +207,63 @@ pub enum AutoPlayStep {
     Suspended,
 }
 
+/// Where a hand-play tail stands (`Frame::PlayCard`): C# `OnPlayWrapper`'s
+/// play loop after the first `OnPlay`, one play iteration per step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlayCursor {
+    /// The first play's post-`OnPlay` half (enchantment and affliction
+    /// `OnPlay`, `CardPlayFinished`, `AfterCardPlayed`), or the iteration a
+    /// parked tail resumes in (`TailResume`).
+    Head,
+    /// `extra_plays` replay `i` (0-based), from its `BeforeCardPlayed`.
+    Replay(i32),
+    /// The Echo Form copy.
+    Echo,
+    /// The result-pile move, `CheckForEmptyHand`, the Void Form end turn and
+    /// the combat-end check.
+    Cleanup,
+}
+
+/// What one step of a hand-play tail did
+/// ([`crate::combat_loop::play_tail_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayStep {
+    /// Go on at the cursor.
+    Next(PlayCursor),
+    /// The tail ended: finished, faulted, or parked on a surfaced choice
+    /// ([`StepResult::PendingChoice`], the record moved to the legacy
+    /// `pending_play` slot).
+    Done(StepResult),
+}
+
+/// A hand play's captured state (the `PlayRecord` of plan §3.1.2 `plays`):
+/// the play-start card snapshot, cost, replay count, Echo inputs and the
+/// result-pile decisions taken before `OnPlay`.
+pub type PlayRecord = crate::combat_loop::CardPlayFinish;
+
+/// `StepResult` as a frame return value.
+const fn step_result_code(r: StepResult) -> u32 {
+    match r {
+        StepResult::Advanced => 0,
+        StepResult::PendingChoice => 1,
+        StepResult::CombatWon => 2,
+        StepResult::CombatLost => 3,
+        StepResult::InvalidTarget => 4,
+        StepResult::IllegalPlay => 5,
+    }
+}
+
+const fn step_result_of(code: u32) -> StepResult {
+    match code {
+        0 => StepResult::Advanced,
+        1 => StepResult::PendingChoice,
+        2 => StepResult::CombatWon,
+        3 => StepResult::CombatLost,
+        4 => StepResult::InvalidTarget,
+        _ => StepResult::IllegalPlay,
+    }
+}
+
 /// One execution frame (plan §3.1.2). `Copy`, at most 32 bytes, no function
 /// pointers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -228,6 +289,10 @@ pub enum Frame {
         next: u8,
         flags: AutoPlayFlags,
     },
+    /// A hand play's tail (`combat_loop::finish_card_play`): the play's
+    /// record is the topmost of `ExecStack` `plays`. Returns the play's
+    /// `StepResult`.
+    PlayCard { cursor: PlayCursor },
 }
 
 const _: () = assert!(
@@ -272,11 +337,18 @@ struct ExecAux {
     /// The collected cards of the `AutoPlay` frames, each a range; a stack
     /// (a frame's range is always the topmost one while it runs).
     card_buf: SmallVec<[CardUid; 4]>,
+    /// The `PlayRecord` table: one record per `PlayCard` frame, a stack (a
+    /// frame's record is the topmost one between its steps; a step takes it
+    /// out while it runs and puts it back unless the tail ended).
+    plays: Vec<PlayRecord>,
 }
 
 impl ExecAux {
     fn is_empty(&self) -> bool {
-        self.walk_buf.is_empty() && self.parked.is_empty() && self.card_buf.is_empty()
+        self.walk_buf.is_empty()
+            && self.parked.is_empty()
+            && self.card_buf.is_empty()
+            && self.plays.is_empty()
     }
 }
 
@@ -352,6 +424,7 @@ impl ExecStack {
         }
         if let Some(a) = self.aux.as_deref_mut() {
             a.card_buf.clear();
+            a.plays.clear();
         }
         self.trim();
         self.ret = 0;
@@ -506,6 +579,31 @@ impl ExecStack {
         self.ret = ret;
     }
 
+    /// Push a `PlayCard` frame's record.
+    #[inline]
+    fn push_play(&mut self, rec: PlayRecord) {
+        self.aux_mut().plays.push(rec);
+    }
+
+    /// Take the topmost `PlayCard` record out (its frame is stepping).
+    #[inline]
+    fn pop_play(&mut self) -> PlayRecord {
+        let rec = self
+            .aux
+            .as_deref_mut()
+            .and_then(|a| a.plays.pop())
+            .expect("PlayCard frame without its record");
+        self.trim();
+        rec
+    }
+
+    /// The `PlayCard` records, bottom first.
+    #[inline]
+    #[must_use]
+    pub fn plays(&self) -> &[PlayRecord] {
+        self.aux.as_deref().map_or(&[], |a| &a.plays)
+    }
+
     /// Take the return value of the frame that popped last, leaving the
     /// register at `0`: a transient, so it never outlives the read that
     /// follows [`run_to`] and two equal states never differ by it.
@@ -602,6 +700,23 @@ pub fn step(st: &mut CombatState) {
                 }
             }
         }
+        Frame::PlayCard { cursor } => {
+            // The record leaves the table while its step runs (a nested
+            // play pushes and pops its own above it) and goes back unless
+            // the tail ended. A tail that parks on a choice already moved a
+            // copy to `pending_play` (transition rule), so it just pops.
+            let mut rec = st.exec.pop_play();
+            let outer = core::mem::replace(&mut st.coop.card_target, rec.card_target());
+            let r = crate::combat_loop::play_tail_step(st, &mut rec, cursor);
+            st.coop.card_target = outer;
+            match r {
+                PlayStep::Next(cursor) => {
+                    st.exec.push_play(rec);
+                    st.exec.set_top(Frame::PlayCard { cursor });
+                }
+                PlayStep::Done(res) => st.exec.pop_returning(step_result_code(res)),
+            }
+        }
     }
 }
 
@@ -677,6 +792,28 @@ fn push_auto_play(
     base
 }
 
+/// Frame drive of `combat_loop::finish_card_play`: the tail of the play
+/// `fin` (its imitation clone moves to the record).
+pub(crate) fn play_framed(st: &mut CombatState, fin: &mut PlayRecord) -> StepResult {
+    let rec = fin.take_for_frame();
+    if fuzz::CAPTURE_PLAY.with(std::cell::Cell::get) {
+        fuzz::capture_play(st, &rec);
+    }
+    let base = push_play(st, rec);
+    run_to(st, base);
+    step_result_of(st.exec.take_ret())
+}
+
+/// Push a `PlayCard` frame over `rec`; returns the stack base.
+fn push_play(st: &mut CombatState, rec: PlayRecord) -> usize {
+    let base = st.exec.depth();
+    st.exec.push_play(rec);
+    st.exec.push(Frame::PlayCard {
+        cursor: PlayCursor::Head,
+    });
+    base
+}
+
 /// Rust-only fuzzers over the frame drive (plan §5.3 Z-2, Z-6). They clone
 /// the state they are given and leave the caller's state and this thread's
 /// [`crate::parity_counters`] untouched, except for bumping the mismatch
@@ -724,7 +861,7 @@ pub mod fuzz {
                 crate::combat_loop::auto_play_n_from_draw_top(&mut a, n, force_exhaust);
                 let mut b = with_drive(st, ExecDrive::Frames);
                 crate::combat_loop::auto_play_n_from_draw_top(&mut b, n, force_exhaust);
-                b.host.drive = ExecDrive::Inline;
+                inline_drive(&mut b);
                 if a != b || !b.exec.is_empty() {
                     report_diff(
                         &format!("z6 autoplay n={n} exhaust={force_exhaust}"),
@@ -792,7 +929,7 @@ pub mod fuzz {
         let ra = crate::fool::run_deferred_walks(&mut a);
         let mut b = with_drive(st, ExecDrive::Frames);
         let rb = crate::fool::run_deferred_walks(&mut b);
-        b.host.drive = ExecDrive::Inline;
+        inline_drive(&mut b);
         let bad = u32::from(ra != rb || a != b || !b.exec.is_empty());
         if bad != 0 {
             report_diff("z6 walk", &a, &b);
@@ -836,6 +973,123 @@ pub mod fuzz {
         (1, bad)
     }
 
+    std::thread_local! {
+        /// Armed by [`z2_play`]: the next `play_framed` records its start.
+        pub(super) static CAPTURE_PLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CAPTURED_PLAY: std::cell::RefCell<Option<(CombatState, super::PlayRecord)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Record the state and record a `PlayCard` frame starts from (once per
+    /// arming).
+    pub(super) fn capture_play(st: &CombatState, rec: &super::PlayRecord) {
+        CAPTURE_PLAY.with(|c| c.set(false));
+        CAPTURED_PLAY.with(|c| *c.borrow_mut() = Some((st.clone(), rec.clone())));
+    }
+
+    /// Whether the hand-play fuzzers may start from `st`: a live combat at
+    /// rest in the play phase.
+    fn play_fuzzable(st: &CombatState) -> bool {
+        !st.is_over
+            && st.pending_choice.is_none()
+            && st.phase == crate::CombatPhase::PlayerPlayPhase
+    }
+
+    /// The legal hand plays of `st`, at most `max`.
+    fn hand_plays(st: &CombatState, max: usize) -> smallvec::SmallVec<[crate::Action; 8]> {
+        crate::legal_actions(st)
+            .into_iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    crate::Action::PlayCard { .. } | crate::Action::PlayCardAtAlly { .. }
+                )
+            })
+            .take(max)
+            .collect()
+    }
+
+    /// Hand plays the Phase 2.3 `PlayCard` fuzzers try from each state.
+    pub const MAX_PLAYS: usize = 4;
+
+    /// Z-6 / I-X1 for hand plays (Phase 2.3): `apply(PlayCard)` under the
+    /// inline drive and under the frame drive (`Frame::PlayCard` and every
+    /// nested frame) reach equal states and results. Returns
+    /// `(plays tried, mismatches)`.
+    pub fn z6_play(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let (mut tried, mut bad) = (0, 0);
+        for act in hand_plays(st, MAX_PLAYS) {
+            let mut a = with_drive(st, ExecDrive::Inline);
+            let ra = crate::apply(&mut a, act.clone());
+            let mut b = with_drive(st, ExecDrive::Frames);
+            let rb = crate::apply(&mut b, act.clone());
+            inline_drive(&mut b);
+            tried += 1;
+            if ra != rb || a != b || !b.exec.is_empty() {
+                report_diff(&format!("z6 play {act:?} {ra:?}/{rb:?}"), &a, &b);
+                bad += 1;
+            }
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecPathMismatch, bad);
+        (tried, bad)
+    }
+
+    /// Z-2 / I-A4 for `Frame::PlayCard`: capture where each hand play's tail
+    /// frame starts, stop it at every step boundary (each play iteration),
+    /// resume on a clone and compare with the uninterrupted tail. Returns
+    /// `(tails tried, mismatching boundaries)`.
+    pub fn z2_play(st: &CombatState) -> (u32, u32) {
+        if !play_fuzzable(st) {
+            return (0, 0);
+        }
+        let saved = parity_counters::save();
+        let (mut tried, mut bad) = (0, 0);
+        for act in hand_plays(st, MAX_PLAYS) {
+            let mut probe = with_drive(st, ExecDrive::Frames);
+            CAPTURE_PLAY.with(|c| c.set(true));
+            let _ = crate::apply(&mut probe, act.clone());
+            CAPTURE_PLAY.with(|c| c.set(false));
+            let Some((start, rec)) = CAPTURED_PLAY.with(|c| c.borrow_mut().take()) else {
+                continue;
+            };
+            drop(probe);
+            tried += 1;
+            let mut want = start.clone();
+            let base = super::push_play(&mut want, rec.clone());
+            run_to(&mut want, base);
+            let want_ret = want.exec.take_ret();
+            // Head, each replay, Echo, Cleanup, and one past the end.
+            let bound = usize::try_from(rec.extra_plays_for_fuzz()).unwrap_or(0) + 4;
+            for k in 1..=bound {
+                let mut b = start.clone();
+                let base = super::push_play(&mut b, rec.clone());
+                let mut ran = 0;
+                while ran < k && b.exec.depth() > base {
+                    step(&mut b);
+                    ran += 1;
+                }
+                let mut c = b.clone();
+                drop(b);
+                run_to(&mut c, base);
+                if c.exec.take_ret() != want_ret || c != want {
+                    report_diff(&format!("z2 play {act:?} k={k}"), &want, &c);
+                    bad += 1;
+                }
+                if ran < k {
+                    break;
+                }
+            }
+        }
+        parity_counters::restore(saved);
+        bump_n(Counter::ExecResumeMismatch, bad);
+        (tried, bad)
+    }
+
     /// Draw sizes the fuzzers try from each state: one card, a typical card
     /// draw, and enough to force a reshuffle from a starting-size pile.
     pub const DRAW_SIZES: [i32; 3] = [1, 3, 7];
@@ -854,6 +1108,30 @@ pub mod fuzz {
             .find(|(_, (x, y))| x != y)
         {
             eprintln!("{what}: first diff at line {i}: {la:?} vs {lb:?}");
+        }
+    }
+
+    /// Put `st` back on the inline drive for comparison, including the
+    /// enemy-side capture snapshots it carries: a snapshot cloned under the
+    /// frame drive keeps its own copy of the profile (Z-1's enemy-side
+    /// capture of a select a play opened).
+    fn inline_drive(st: &mut CombatState) {
+        st.host.drive = ExecDrive::Inline;
+        st.for_each_enemy_side_snapshot(inline_drive);
+        if let Some(c) = st
+            .enemy_side_capture
+            .as_mut()
+            .and_then(|c| c.captured.as_deref_mut())
+        {
+            inline_drive(c);
+        }
+        if let Some(c) = st
+            .combat_log
+            .card_death_capture
+            .as_mut()
+            .and_then(|c| c.captured.as_deref_mut())
+        {
+            inline_drive(c);
         }
     }
 
@@ -877,7 +1155,7 @@ pub mod fuzz {
                 let ma = a.draw_suspending(n, from_hand);
                 let mut b = with_drive(st, ExecDrive::Frames);
                 let mb = b.draw_suspending(n, from_hand);
-                b.host.drive = ExecDrive::Inline;
+                inline_drive(&mut b);
                 if ma != mb || a != b || !b.exec.is_empty() {
                     report_diff(
                         &format!("z6 n={n} hand={from_hand} moved {ma}/{mb}"),

@@ -9437,7 +9437,7 @@ fn stamp_last_attack_skill_played(
 /// exact same ordering the old inline drain produced (driving first-legal is
 /// byte-identical to the prior behavior; only the agent-visible decision is
 /// new).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CardPlayFinish {
     card: crate::cards::Card,
     card_idx: usize,
@@ -9472,6 +9472,30 @@ pub struct CardPlayFinish {
     /// Where the tail resumes: the top, or after the `OnPlay` of a replay
     /// whose choice parked it in `pending_play` (GH #1131).
     pub(crate) resume_at: TailResume,
+}
+
+impl CardPlayFinish {
+    /// The co-op teammate the play aims at (`coop.card_target` for its tail).
+    #[inline]
+    pub(crate) fn card_target(&self) -> Option<u8> {
+        self.card_target
+    }
+
+    /// The replay count (`Frame::PlayCard` fuzzers bound their stops by it).
+    #[must_use]
+    pub fn extra_plays_for_fuzz(&self) -> i32 {
+        self.extra_plays.max(0)
+    }
+
+    /// An owned copy for a `PlayCard` frame's record, moving the imitation
+    /// clone over (the tail takes it once, at its head step).
+    pub(crate) fn take_for_frame(&mut self) -> Self {
+        let imitation_clone = self.imitation_clone.take();
+        Self {
+            imitation_clone,
+            ..self.clone()
+        }
+    }
 }
 
 /// Where a parked hand-play tail ([`finish_card_play`]) picks up again.
@@ -10833,6 +10857,11 @@ fn move_play_card_to_discard(state: &mut CombatState, card_uid: crate::CardUid) 
 }
 
 pub(crate) fn finish_card_play(state: &mut CombatState, fin: &mut CardPlayFinish) -> StepResult {
+    // One step function, two drivers (plan §3.1.3, Phase 2.3): the inline
+    // loop below, or `Frame::PlayCard` under the frame drive.
+    if state.host.drive.frames() {
+        return crate::exec::play_framed(state, fin);
+    }
     let outer = std::mem::replace(&mut state.coop.card_target, fin.card_target);
     let result = finish_card_play_tail(state, fin);
     state.coop.card_target = outer;
@@ -11051,7 +11080,96 @@ pub(crate) fn finish_faulted_card_play(
     check_combat_end(state)
 }
 
+/// The hand-play tail ([`finish_card_play`]) under the inline drive: the
+/// step function of `Frame::PlayCard` ([`play_tail_step`]) looped on the
+/// native stack (plan §3.1.3, Phase 2.3).
 fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> StepResult {
+    let mut cur = crate::exec::PlayCursor::Head;
+    loop {
+        match play_tail_step(state, fin, cur) {
+            crate::exec::PlayStep::Next(c) => cur = c,
+            crate::exec::PlayStep::Done(r) => return r,
+        }
+    }
+}
+
+/// One step of a hand-play tail from `cur` (`Frame::PlayCard`'s step, shared
+/// by both drivers). Runs with `coop.card_target` already set to the play's.
+pub(crate) fn play_tail_step(
+    state: &mut CombatState,
+    fin: &mut CardPlayFinish,
+    cur: crate::exec::PlayCursor,
+) -> crate::exec::PlayStep {
+    match cur {
+        crate::exec::PlayCursor::Head => play_tail_head(state, fin),
+        crate::exec::PlayCursor::Replay(i) => play_tail_replay(state, fin, i),
+        crate::exec::PlayCursor::Echo => play_tail_echo(state, fin),
+        crate::exec::PlayCursor::Cleanup => {
+            crate::exec::PlayStep::Done(play_tail_cleanup(state, fin))
+        }
+    }
+}
+
+/// Park the tail on a choice its play iteration surfaced: everything the play
+/// still owes runs when the pick lands, from `resume_at` (GH #1131). `fin`'s
+/// imitation clone was taken by the head step, so the clone copies no box.
+fn park_tail(
+    state: &mut CombatState,
+    fin: &CardPlayFinish,
+    resume_at: TailResume,
+    imitation_clone: Option<Box<crate::cards::Card>>,
+) -> crate::exec::PlayStep {
+    crate::hooks::grant_latched_skittish(state);
+    state.pending_play = Some(crate::PendingPlay {
+        finish: CardPlayFinish {
+            imitation_clone,
+            resume_at,
+            ..fin.clone()
+        },
+    });
+    crate::exec::PlayStep::Done(StepResult::PendingChoice)
+}
+
+/// The two `AfterCardPlayed` contexts of a hand play (relic bus, hook bus).
+#[inline]
+fn tail_ctxs(fin: &CardPlayFinish) -> (crate::relic_effects::CardEventCtx, hooks::CardCtx) {
+    let card = &fin.card;
+    (
+        crate::relic_effects::CardEventCtx {
+            card_id: card.card_id,
+            card_uid: Some(fin.card_uid),
+            target: fin.target_uid,
+            card_tags: card.tags,
+            energy_spent: 0,
+        },
+        hooks::CardCtx {
+            card_id: Some(card.card_id),
+            card_uid: Some(fin.card_uid),
+            card_tags: card.tags,
+            card_type: Some(card.card_type),
+        },
+    )
+}
+
+/// Whether Echo Form copies this play (bead `sts2-rs-8ett`, see the Echo step).
+#[inline]
+fn tail_echoes(fin: &CardPlayFinish) -> bool {
+    i64::from(fin.first_in_series_before) < i64::from(fin.echo_form_amount_at_play_start)
+}
+
+/// Where the tail goes once the replay loop ends or breaks.
+#[inline]
+fn tail_after_replays(fin: &CardPlayFinish) -> crate::exec::PlayCursor {
+    if tail_echoes(fin) {
+        crate::exec::PlayCursor::Echo
+    } else {
+        crate::exec::PlayCursor::Cleanup
+    }
+}
+
+/// The tail's head step ([`crate::exec::PlayCursor::Head`]): the first
+/// play's post-`OnPlay` half, or the iteration a parked tail resumes in.
+fn play_tail_head(state: &mut CombatState, fin: &mut CardPlayFinish) -> crate::exec::PlayStep {
     let imitation_clone = fin.imitation_clone.take();
     let fin: &CardPlayFinish = fin;
     // Read the play-start snapshot through `fin` at each use rather than
@@ -11059,26 +11177,6 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
     // (all live across the tail's calls).
     let card = &fin.card;
     let card_uid = fin.card_uid;
-    // Park the tail on a replay's surfaced choice: everything this play still
-    // owes runs when the pick lands, from `resume_at` (GH #1131).
-    macro_rules! park_on_choice {
-        ($resume:expr) => {{
-            park_on_choice!($resume, None)
-        }};
-        ($resume:expr, $imitation:expr) => {{
-            crate::hooks::grant_latched_skittish(state);
-            // `fin.imitation_clone` was taken above, so the clone copies no box.
-            state.pending_play = Some(crate::PendingPlay {
-                finish: CardPlayFinish {
-                    imitation_clone: $imitation,
-                    resume_at: $resume,
-                    ..fin.clone()
-                },
-            });
-            return StepResult::PendingChoice;
-        }};
-    }
-
     // Bead `sts2-rs-j87`: fire `after_card_played` on the
     // relic-effects bus. This is a fresh runtime site — the legacy
     // hooks-family equivalent of after-card-played is not wired in
@@ -11108,7 +11206,7 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
 
     // The card's `OnPlay` threw (see `CombatLog::card_play_faulted`).
     if state.combat_log.card_play_faulted {
-        return finish_faulted_card_play(state, card_uid);
+        return crate::exec::PlayStep::Done(finish_faulted_card_play(state, card_uid));
     }
 
     // Where this tail starts: the top, or right after the `OnPlay` of the
@@ -11170,7 +11268,7 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
                     // Hellraiser into Seeker Strike's pick) holds the rest of the
                     // play (random-loadout Ironclad 5436 v0.111.0).
                     if replay_choice_should_surface(state) {
-                        park_on_choice!(TailResume::AfterEnchantmentOnPlay);
+                        return park_tail(state, fin, TailResume::AfterEnchantmentOnPlay, None);
                     }
                 }
 
@@ -11272,9 +11370,11 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
                 relic_from,
                 true,
             ) {
-                park_on_choice!(
+                return park_tail(
+                    state,
+                    fin,
                     TailResume::AfterPlayedRelic(u8::try_from(next).unwrap_or(u8::MAX)),
-                    imitation_clone
+                    imitation_clone,
                 );
             }
 
@@ -11345,39 +11445,179 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
             echo_done = true;
         }
     }
+    crate::exec::PlayStep::Next(if first_replay < replays {
+        crate::exec::PlayCursor::Replay(first_replay)
+    } else if echo_this_card && !echo_done {
+        crate::exec::PlayCursor::Echo
+    } else {
+        crate::exec::PlayCursor::Cleanup
+    })
+}
 
-    // ── OneTwoPunch replay loop (bead `sts2-rs-76t5`) ────────────────────
-    // Replay the card `extra_plays` additional times (mirrors the
-    // `for _ in range(play_count - 1)` arm of Python's
-    // `_resume_pending_play`). Each replay re-runs the card effect and
-    // re-fires both `after_card_played` buses (so Rage / Afterimage /
-    // event-reward relics tick once per replay), matching the EchoForm
-    // replay shape below. The card stays on the Play pile across
-    // replays; the move-to-Discard step at the end of the function
-    // runs once.
-    //
-    // Combat-end short-circuit: if a replay killed the last enemy,
-    // stop replaying to avoid `apply_damage` on an empty board.
-    for i in first_replay..fin.extra_plays.max(0) {
-        // v0.111.0: the play loop breaks at the top of an iteration once combat
-        // is over or ending (decomp CardModel.cs:1898). No-op before v0.111.0.
-        if multi_play_stops_v0111(state) {
-            break;
+// ── OneTwoPunch replay loop (bead `sts2-rs-76t5`) ────────────────────
+// Replay the card `extra_plays` additional times (mirrors the
+// `for _ in range(play_count - 1)` arm of Python's
+// `_resume_pending_play`). Each replay re-runs the card effect and
+// re-fires both `after_card_played` buses (so Rage / Afterimage /
+// event-reward relics tick once per replay), matching the EchoForm
+// replay shape below. The card stays on the Play pile across
+// replays; the move-to-Discard step at the end of the function
+// runs once.
+//
+// Combat-end short-circuit: if a replay killed the last enemy,
+// stop replaying to avoid `apply_damage` on an empty board.
+//
+// One iteration `i` of the loop per step ([`crate::exec::PlayCursor::Replay`]).
+fn play_tail_replay(
+    state: &mut CombatState,
+    fin: &CardPlayFinish,
+    i: i32,
+) -> crate::exec::PlayStep {
+    let card = &fin.card;
+    let card_uid = fin.card_uid;
+    let (played_ctx, hook_played_ctx) = tail_ctxs(fin);
+    let echo_this_card = tail_echoes(fin);
+    let replays = fin.extra_plays.max(0);
+    // v0.111.0: the play loop breaks at the top of an iteration once combat
+    // is over or ending (decomp CardModel.cs:1898). No-op before v0.111.0.
+    if multi_play_stops_v0111(state) {
+        return crate::exec::PlayStep::Next(tail_after_replays(fin));
+    }
+    // C# `CardModel.OnPlayWrapper` fires `Hook.BeforeCardPlayed` once per
+    // play iteration (CardModel.cs:1496, inside the `i < playCount2` loop),
+    // so a duplicated/replayed card re-runs the FULL before-play dispatch:
+    // it re-snapshots the Storm/Subroutine stack count AND re-arms the
+    // Afterimage/SerpentForm/Oblivion/Strangle/Monologue amount snapshots
+    // and re-fires the DanseMacabre/SpiritOfAsh block + Veilpiercer
+    // decrement. Without the full re-arm, a HiddenGem-replayed (BaseReplay)
+    // / OneTwoPunch'd card granted Afterimage block only on its first play
+    // (the after-play grant consumes the armed counter, and the bare
+    // `arm_storm_snapshot` never re-armed Afterimage) — Silent fuzz seed
+    // 262 player.block cs=4 rs=2 (HiddenGem→WraithForm ×3 under Afterimage).
+    // The relic-side half of `Hook.BeforeCardPlayed` fires per iteration
+    // too (IntimidatingHelmet, PenNib), with the play's unchanged
+    // `Resources.EnergyValue`.
+    let before_played_listeners = state.cards.len();
+    let before_hooks_live = replay_before_card_played_live(state);
+    if before_hooks_live {
+        dispatch_relic_before_card_played_replay(state, &played_ctx, fin.resolved_cost);
+        crate::hooks::dispatch_before_card_played_powers_on_replay(
+            state,
+            replay_resolved_cost(state, card_uid, fin.resolved_cost),
+            fin.card_is_ethereal,
+            card_uid,
+        );
+        // v0.111.0: Juggling's `BeforeCardPlayed` runs per play iteration
+        // (decomp JugglingPower.cs:36). No-op before v0.111.0.
+        crate::hooks::juggling_before_card_played_v0111(state, card_uid, card.card_type);
+        // `SurroundedPower.BeforeCardPlayed` re-faces toward the target on
+        // every play iteration, not only the first (Defect loadout v0.107.1
+        // seed 7475: an echoed Uproar).
+        if let Some(t) = fin.target_uid {
+            hooks::update_surrounded_facing(state, t);
         }
-        // C# `CardModel.OnPlayWrapper` fires `Hook.BeforeCardPlayed` once per
-        // play iteration (CardModel.cs:1496, inside the `i < playCount2` loop),
-        // so a duplicated/replayed card re-runs the FULL before-play dispatch:
-        // it re-snapshots the Storm/Subroutine stack count AND re-arms the
-        // Afterimage/SerpentForm/Oblivion/Strangle/Monologue amount snapshots
-        // and re-fires the DanseMacabre/SpiritOfAsh block + Veilpiercer
-        // decrement. Without the full re-arm, a HiddenGem-replayed (BaseReplay)
-        // / OneTwoPunch'd card granted Afterimage block only on its first play
-        // (the after-play grant consumes the armed counter, and the bare
-        // `arm_storm_snapshot` never re-armed Afterimage) — Silent fuzz seed
-        // 262 player.block cs=4 rs=2 (HiddenGem→WraithForm ×3 under Afterimage).
-        // The relic-side half of `Hook.BeforeCardPlayed` fires per iteration
-        // too (IntimidatingHelmet, PenNib), with the play's unchanged
-        // `Resources.EnergyValue`.
+    }
+    // C# records `History.CardPlayStarted` once per play iteration, right
+    // after `Hook.BeforeCardPlayed` (CardModel.cs:1926-1929), and
+    // `SlothPower.BeforeCardPlayed` bumps its counter per iteration too, so
+    // a replayed card counts once per play for the Sloth / Normality /
+    // Ringing `ShouldPlay` gates (act23 Ironclad:1006: Strike + a Replay-2
+    // Strike under Sloth(3) blocks the Bash that Stampede auto-plays).
+    state.player.card_plays_started_this_turn =
+        state.player.card_plays_started_this_turn.saturating_add(1);
+    crate::fool::note_play_started(state, card_uid);
+    // Stomp's shave is a `BeforeCardPlayed` hook — pre-body, once per
+    // replay iteration (see the initial-play site above).
+    if before_hooks_live && card.card_type == crate::cards::CardType::Attack {
+        state.discount_stomp_on_attack_played_among(before_played_listeners);
+    }
+    // Each replay is its own `AttackCommand`, so it re-latches a Vigor
+    // the previous iteration left behind.
+    hooks::latch_vigor_at_play_start(state, card_uid);
+    crate::fool::latch_stretch_at_play_start(state, card_uid);
+    let _ = crate::card_effects::dispatch_for_card(state, card_uid, card.card_id, fin.target_uid);
+    if state.combat_log.card_play_faulted {
+        return crate::exec::PlayStep::Done(finish_faulted_card_play(state, card_uid));
+    }
+    // Bead `sts2-rs-replay-choice`: this replay's choice resolves before
+    // its `AfterCardPlayed` (C# awaits each iteration's `OnPlay`). It
+    // prompts like the first play's does, so park the tail on it and
+    // finish this iteration when the pick lands (GH #1131).
+    if replay_choice_should_surface(state) {
+        return park_tail(state, fin, TailResume::AfterReplayOnPlay(i), None);
+    }
+    if state.pending_choice.is_some() {
+        resolve_inline_auto_play_choices(state);
+    }
+    replay_after_on_play(
+        state,
+        card,
+        card_uid,
+        fin.weighted_drain,
+        &played_ctx,
+        &hook_played_ctx,
+        true,
+        i == replays - 1 && !echo_this_card,
+    );
+    if replay_loop_owner_dead(state) {
+        return crate::exec::PlayStep::Next(tail_after_replays(fin));
+    }
+    crate::exec::PlayStep::Next(if i + 1 < replays {
+        crate::exec::PlayCursor::Replay(i + 1)
+    } else {
+        tail_after_replays(fin)
+    })
+}
+
+// Bead `sts2-rs-8ett`: EchoForm gives this card exactly ONE extra play
+// when it is among the first `Amount` first-in-series plays this turn.
+// C# `EchoFormPower.ModifyCardPlayCount` (`EchoFormPower.cs:18-27`,
+// v0.107.1) returns `playCount + 1` iff `num < Amount`, where `num` is the
+// count of first-in-series plays already made this turn — so each of the
+// first `Amount` distinct cards is doubled at most once (NOT one card
+// played `1 + Amount` times). Both inputs were captured at play-start
+// (`echo_form_amount_at_play_start` / `first_in_series_before`) so an
+// EchoForm gained mid-turn echoes the cards after it and the EchoForm
+// power card never echoes its own play. The single replay below re-runs
+// the full before/after-card-played dispatch once, matching the prior
+// per-unit loop body. Mirror+legacy union: EchoForm is applied to the
+// creature mirror, so the captured amount uses `player_power_amount`,
+// which dedups the union (COLD_SNAP seed 488).
+//
+// The Echo copy is one step ([`crate::exec::PlayCursor::Echo`]).
+fn play_tail_echo(state: &mut CombatState, fin: &CardPlayFinish) -> crate::exec::PlayStep {
+    let card = &fin.card;
+    let card_uid = fin.card_uid;
+    let (played_ctx, hook_played_ctx) = tail_ctxs(fin);
+    // C# `EchoFormPower.cs:32` calls `Flash()` in
+    // `AfterModifyingCardPlayCount`, which `Hook` fires ONLY on the models
+    // that actually changed the play count — i.e. exactly when
+    // `ModifyCardPlayCount` returned `playCount + 1`, which is this
+    // `echo_this_card` predicate (`num < Amount`, both inputs captured at
+    // play start). The flash therefore rides the decision, not the replay
+    // body, so it is emitted before the replay runs.
+    //
+    // KNOWN DEVIATION (ordering, shared with the Feral flash below): C#
+    // resolves the play COUNT — and so fires `AfterModifyingCardPlayCount`
+    // — BEFORE the play loop starts, whereas Rust captures the two inputs
+    // at play start but only acts on them here, after the initial play has
+    // resolved and its after-play dispatch has run. The count and the
+    // condition are right; only the position in the row stream is late, so
+    // a replay shows EchoForm's flash between the two plays rather than
+    // ahead of the first. Emitting it at the capture site would mean
+    // splitting the decision from its use — reshaping live play logic to
+    // host a log line, which the porting rules forbid.
+    crate::event_log::flash_player_power(state, crate::PowerKind::EchoForm);
+    // v0.111.0: the Echo copy is the last iteration of the same C# play
+    // loop, so it is skipped once combat is over or ending (decomp
+    // CardModel.cs:1898). The flash above stays: C# fires it from
+    // `GeneratePlayCount`, before the loop. No-op before v0.111.0.
+    if !multi_play_stops_v0111(state) {
+        // Re-run the FULL before-play dispatch per Echo replay (C# fires
+        // `Hook.BeforeCardPlayed` per play iteration) — re-arms Storm AND
+        // the Afterimage/SerpentForm/Oblivion/Strangle/Monologue snapshots
+        // and re-fires DanseMacabre/SpiritOfAsh/Veilpiercer, same as the
+        // `extra_plays` loop above (STORM seed 517; Afterimage seed 262).
         let before_played_listeners = state.cards.len();
         let before_hooks_live = replay_before_card_played_live(state);
         if before_hooks_live {
@@ -11398,35 +11638,28 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
                 hooks::update_surrounded_facing(state, t);
             }
         }
-        // C# records `History.CardPlayStarted` once per play iteration, right
-        // after `Hook.BeforeCardPlayed` (CardModel.cs:1926-1929), and
-        // `SlothPower.BeforeCardPlayed` bumps its counter per iteration too, so
-        // a replayed card counts once per play for the Sloth / Normality /
-        // Ringing `ShouldPlay` gates (act23 Ironclad:1006: Strike + a Replay-2
-        // Strike under Sloth(3) blocks the Bash that Stampede auto-plays).
+        // Per-iteration `History.CardPlayStarted` (CardModel.cs:1926-1929),
+        // same as the `extra_plays` loop above.
         state.player.card_plays_started_this_turn =
             state.player.card_plays_started_this_turn.saturating_add(1);
         crate::fool::note_play_started(state, card_uid);
-        // Stomp's shave is a `BeforeCardPlayed` hook — pre-body, once per
-        // replay iteration (see the initial-play site above).
+        // Bead `sts2-rs-stomp`: Stomp's shave is a `BeforeCardPlayed`
+        // hook — pre-body, once per Echo replay (see the initial-play
+        // site above).
         if before_hooks_live && card.card_type == crate::cards::CardType::Attack {
             state.discount_stomp_on_attack_played_among(before_played_listeners);
         }
-        // Each replay is its own `AttackCommand`, so it re-latches a Vigor
-        // the previous iteration left behind.
-        hooks::latch_vigor_at_play_start(state, card_uid);
         crate::fool::latch_stretch_at_play_start(state, card_uid);
+        // Re-run the card effect.
         let _ =
             crate::card_effects::dispatch_for_card(state, card_uid, card.card_id, fin.target_uid);
         if state.combat_log.card_play_faulted {
-            return finish_faulted_card_play(state, card_uid);
+            return crate::exec::PlayStep::Done(finish_faulted_card_play(state, card_uid));
         }
-        // Bead `sts2-rs-replay-choice`: this replay's choice resolves before
-        // its `AfterCardPlayed` (C# awaits each iteration's `OnPlay`). It
-        // prompts like the first play's does, so park the tail on it and
-        // finish this iteration when the pick lands (GH #1131).
+        // This Echo copy's choice parks the tail like an `extra_plays`
+        // replay's does (GH #1131).
         if replay_choice_should_surface(state) {
-            park_on_choice!(TailResume::AfterReplayOnPlay(i));
+            return park_tail(state, fin, TailResume::AfterEchoOnPlay, None);
         }
         if state.pending_choice.is_some() {
             resolve_inline_auto_play_choices(state);
@@ -11438,124 +11671,21 @@ fn finish_card_play_tail(state: &mut CombatState, fin: &mut CardPlayFinish) -> S
             fin.weighted_drain,
             &played_ctx,
             &hook_played_ctx,
+            false,
             true,
-            i == replays - 1 && !echo_this_card,
         );
-        if replay_loop_owner_dead(state) {
-            break;
-        }
+        // (EchoForm now grants a single extra play, so there is no replay
+        // loop to break out of on a combat-ending replay — the cleanup
+        // below already no-ops on an empty board.)
     }
+    crate::exec::PlayStep::Next(crate::exec::PlayCursor::Cleanup)
+}
 
-    // Bead `sts2-rs-8ett`: EchoForm gives this card exactly ONE extra play
-    // when it is among the first `Amount` first-in-series plays this turn.
-    // C# `EchoFormPower.ModifyCardPlayCount` (`EchoFormPower.cs:18-27`,
-    // v0.107.1) returns `playCount + 1` iff `num < Amount`, where `num` is the
-    // count of first-in-series plays already made this turn — so each of the
-    // first `Amount` distinct cards is doubled at most once (NOT one card
-    // played `1 + Amount` times). Both inputs were captured at play-start
-    // (`echo_form_amount_at_play_start` / `first_in_series_before`) so an
-    // EchoForm gained mid-turn echoes the cards after it and the EchoForm
-    // power card never echoes its own play. The single replay below re-runs
-    // the full before/after-card-played dispatch once, matching the prior
-    // per-unit loop body. Mirror+legacy union: EchoForm is applied to the
-    // creature mirror, so the captured amount uses `player_power_amount`,
-    // which dedups the union (COLD_SNAP seed 488).
-    if echo_this_card && !echo_done {
-        // C# `EchoFormPower.cs:32` calls `Flash()` in
-        // `AfterModifyingCardPlayCount`, which `Hook` fires ONLY on the models
-        // that actually changed the play count — i.e. exactly when
-        // `ModifyCardPlayCount` returned `playCount + 1`, which is this
-        // `echo_this_card` predicate (`num < Amount`, both inputs captured at
-        // play start). The flash therefore rides the decision, not the replay
-        // body, so it is emitted before the replay runs.
-        //
-        // KNOWN DEVIATION (ordering, shared with the Feral flash below): C#
-        // resolves the play COUNT — and so fires `AfterModifyingCardPlayCount`
-        // — BEFORE the play loop starts, whereas Rust captures the two inputs
-        // at play start but only acts on them here, after the initial play has
-        // resolved and its after-play dispatch has run. The count and the
-        // condition are right; only the position in the row stream is late, so
-        // a replay shows EchoForm's flash between the two plays rather than
-        // ahead of the first. Emitting it at the capture site would mean
-        // splitting the decision from its use — reshaping live play logic to
-        // host a log line, which the porting rules forbid.
-        crate::event_log::flash_player_power(state, crate::PowerKind::EchoForm);
-        // v0.111.0: the Echo copy is the last iteration of the same C# play
-        // loop, so it is skipped once combat is over or ending (decomp
-        // CardModel.cs:1898). The flash above stays: C# fires it from
-        // `GeneratePlayCount`, before the loop. No-op before v0.111.0.
-        if !multi_play_stops_v0111(state) {
-            // Re-run the FULL before-play dispatch per Echo replay (C# fires
-            // `Hook.BeforeCardPlayed` per play iteration) — re-arms Storm AND
-            // the Afterimage/SerpentForm/Oblivion/Strangle/Monologue snapshots
-            // and re-fires DanseMacabre/SpiritOfAsh/Veilpiercer, same as the
-            // `extra_plays` loop above (STORM seed 517; Afterimage seed 262).
-            let before_played_listeners = state.cards.len();
-            let before_hooks_live = replay_before_card_played_live(state);
-            if before_hooks_live {
-                dispatch_relic_before_card_played_replay(state, &played_ctx, fin.resolved_cost);
-                crate::hooks::dispatch_before_card_played_powers_on_replay(
-                    state,
-                    replay_resolved_cost(state, card_uid, fin.resolved_cost),
-                    fin.card_is_ethereal,
-                    card_uid,
-                );
-                // v0.111.0: Juggling's `BeforeCardPlayed` runs per play iteration
-                // (decomp JugglingPower.cs:36). No-op before v0.111.0.
-                crate::hooks::juggling_before_card_played_v0111(state, card_uid, card.card_type);
-                // `SurroundedPower.BeforeCardPlayed` re-faces toward the target on
-                // every play iteration, not only the first (Defect loadout v0.107.1
-                // seed 7475: an echoed Uproar).
-                if let Some(t) = fin.target_uid {
-                    hooks::update_surrounded_facing(state, t);
-                }
-            }
-            // Per-iteration `History.CardPlayStarted` (CardModel.cs:1926-1929),
-            // same as the `extra_plays` loop above.
-            state.player.card_plays_started_this_turn =
-                state.player.card_plays_started_this_turn.saturating_add(1);
-            crate::fool::note_play_started(state, card_uid);
-            // Bead `sts2-rs-stomp`: Stomp's shave is a `BeforeCardPlayed`
-            // hook — pre-body, once per Echo replay (see the initial-play
-            // site above).
-            if before_hooks_live && card.card_type == crate::cards::CardType::Attack {
-                state.discount_stomp_on_attack_played_among(before_played_listeners);
-            }
-            crate::fool::latch_stretch_at_play_start(state, card_uid);
-            // Re-run the card effect.
-            let _ = crate::card_effects::dispatch_for_card(
-                state,
-                card_uid,
-                card.card_id,
-                fin.target_uid,
-            );
-            if state.combat_log.card_play_faulted {
-                return finish_faulted_card_play(state, card_uid);
-            }
-            // This Echo copy's choice parks the tail like an `extra_plays`
-            // replay's does (GH #1131).
-            if replay_choice_should_surface(state) {
-                park_on_choice!(TailResume::AfterEchoOnPlay);
-            }
-            if state.pending_choice.is_some() {
-                resolve_inline_auto_play_choices(state);
-            }
-            replay_after_on_play(
-                state,
-                card,
-                card_uid,
-                fin.weighted_drain,
-                &played_ctx,
-                &hook_played_ctx,
-                false,
-                true,
-            );
-            // (EchoForm now grants a single extra play, so there is no replay
-            // loop to break out of on a combat-ending replay — the cleanup
-            // below already no-ops on an empty board.)
-        }
-    }
-
+/// The tail's last step ([`crate::exec::PlayCursor::Cleanup`]): the result-pile
+/// move, `CheckForEmptyHand`, the Void Form end turn and the combat-end check.
+fn play_tail_cleanup(state: &mut CombatState, fin: &CardPlayFinish) -> StepResult {
+    let card = &fin.card;
+    let card_uid = fin.card_uid;
     // GH #363 A2: the hand play was charged against VoidForm inside the
     // last iteration's `AfterCardPlayed` (`dispatch_after_card_played_buses_tallied`).
     // A series cut short (v0.111.0 combat-over break, owner dead) never reaches
