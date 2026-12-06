@@ -639,7 +639,7 @@ pub fn check_turn_boundary(
 
     // 19. No active_attack between turns.
     ensure!(
-        state.active_attack.is_none(),
+        !state.attacks.is_open(),
         "active_attack still set at round {} ({ctx})",
         state.round
     );

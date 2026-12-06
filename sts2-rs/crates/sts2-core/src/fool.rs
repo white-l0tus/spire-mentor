@@ -95,13 +95,11 @@ pub struct FoolState {
     pub play_seq: u32,
     /// Open plays, innermost last: `(seq, card)`.
     pub open_plays: SmallVec<[(u32, CardUid); 4]>,
-    /// `AimPower` latch: the Aim amount when the latched arrow attack began
-    /// (`amountWhenAttackStarted`); `None` = no attack latched.
-    pub aim_latch: Option<i32>,
-    /// The latched attack command's `ModelSource`: the card resolving when
-    /// [`Self::aim_latch`] was taken (`None` = a cardless command). Arrow
-    /// damage from any other card gets no Aim while the latch stands.
-    pub aim_source: Option<CardUid>,
+    // Phase 1.7: the attack-command latches `aim_latch` (`AimPower`
+    // `amountWhenAttackStarted`), `aim_source` (the latched command's
+    // `ModelSource`), `quietus_latched` and `arrow_attack_depth` moved to the
+    // attack record's latch table, `CombatState::attacks`
+    // (`crate::attack::AttackLatches`).
     /// An `AimPower` instance that outlived its latched attack (Aim gained
     /// during it): `(power id, the attack's card, amountWhenAttackStarted)`.
     /// C# never clears `Data.commandToModify`, so that instance latches no
@@ -109,10 +107,6 @@ pub struct FoolState {
     /// (`AimPower.cs` `BeforeAttack` / `ModifyDamageAdditive`). Stale once the
     /// instance is gone (LS08367).
     pub aim_spent: Option<(core::num::NonZeroU32, Option<CardUid>, i32)>,
-    /// `QuietusPower` latch: an arrow attack is boosted and will spend it.
-    pub quietus_latched: bool,
-    /// Nesting depth of open arrow attack commands.
-    pub arrow_attack_depth: u8,
     /// `StretchPower` latch: `(card, amountWhenCardStarted, gaveBonusBlock)`
     /// for the block card whose play it boosts.
     pub stretch_latch: Option<(CardUid, i32, bool)>,
@@ -249,7 +243,7 @@ pub fn arrows_in(state: &CombatState, creature: CreatureUid) -> usize {
         .map_or(0, |(_, a)| a.len())
 }
 
-fn is_alive(state: &CombatState, creature: CreatureUid) -> bool {
+pub(crate) fn is_alive(state: &CombatState, creature: CreatureUid) -> bool {
     crate::creature_by_id(&state.creatures, creature.0).is_some_and(|c| c.current_hp > 0)
 }
 
@@ -273,8 +267,19 @@ pub fn try_shoot_arrow(state: &mut CombatState, from_card: bool) -> Option<usize
 /// to `target` with `Move | FromArrow`, wrapped in the Aim / Quietus
 /// `BeforeAttack` latch and `AfterAttack` spend. Returns the total HP loss.
 pub fn arrow_attack(state: &mut CombatState, target: CreatureUid, base: i32, hits: u32) -> i32 {
-    begin_arrow_attack(state);
-    let card = crate::card_effects::originating_card_id(state);
+    arrow_attack_from(state, target, base, hits, crate::calc::CardSource::Resolving)
+}
+
+/// [`arrow_attack`] for a command whose card source is stated (`src`).
+pub fn arrow_attack_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    base: i32,
+    hits: u32,
+    src: crate::calc::CardSource,
+) -> i32 {
+    begin_arrow_attack_from(state, src);
+    let card = src.inst(state).map(|c| c.card_id);
     let mut total = 0;
     for _ in 0..hits {
         if !is_alive(state, target) {
@@ -299,22 +304,32 @@ pub fn arrow_attack(state: &mut CombatState, target: CreatureUid, base: i32, hit
 /// [`shoot_arrow_at_target`] (BlossomShot, RainShot, ...) bracket their
 /// damage with this pair too.
 pub fn begin_arrow_attack(state: &mut CombatState) {
+    begin_arrow_attack_from(state, crate::calc::CardSource::Resolving);
+}
+
+/// [`begin_arrow_attack`] for a command whose card source is stated
+/// (`src`; a card body's [`crate::card_cx::CardCx`]). Opens the command's
+/// [`crate::attack::AttackRec`] (or joins the open one as a nested command)
+/// and takes its latches: Aim's start amount and source when no command is
+/// latched and no spent Aim instance stands, and Quietus.
+pub fn begin_arrow_attack_from(state: &mut CombatState, src: crate::calc::CardSource) {
     let aim = player_power_amount(state, PowerKind::Aim);
     let quietus = player_power_amount(state, PowerKind::Quietus) > 0;
-    let card = crate::card_effects::resolving_card_uid(state);
+    let card = src.uid(state);
     let spent_live = live_aim_spent(state);
     let f = fool_mut(state);
     if card.is_some() {
         f.attacked_card = card;
     }
-    f.arrow_attack_depth = f.arrow_attack_depth.saturating_add(1);
-    if f.aim_latch.is_none() && aim > 0 && spent_live.is_none() {
-        f.aim_latch = Some(aim);
-        f.aim_source = card;
+    let t = &mut state.attacks;
+    let _ = t.open(card);
+    if t.latches().aim.is_none() && aim > 0 && spent_live.is_none() {
+        t.latch_aim(aim, card);
     }
     if quietus {
-        f.quietus_latched = true;
+        t.latch_quietus();
     }
+    t.begin_hits();
 }
 
 /// The resolving Attack card's play issues no `AttackCommand` after all
@@ -325,7 +340,12 @@ pub fn begin_arrow_attack(state: &mut CombatState) {
 /// unspent — unless this play already began an arrow attack, whose latch
 /// stands.
 pub fn attack_skipped(state: &mut CombatState) {
-    let Some(card) = crate::card_effects::resolving_card_uid(state) else {
+    attack_skipped_from(state, crate::calc::CardSource::Resolving);
+}
+
+/// [`attack_skipped`] for a play whose card source is stated (`src`).
+pub fn attack_skipped_from(state: &mut CombatState, src: crate::calc::CardSource) {
+    let Some(card) = src.uid(state) else {
         return;
     };
     if fool(state).is_some_and(|f| f.attacked_card == Some(card)) {
@@ -374,20 +394,21 @@ pub fn aim_blocked_for_source(state: &CombatState) -> bool {
 /// fold's [`crate::calc::CardSource`]); the source is read at the same points.
 #[must_use]
 pub fn aim_blocked_for_card_source(state: &CombatState, src: crate::calc::CardSource) -> bool {
-    let Some(f) = fool(state) else {
+    if fool(state).is_none() {
         return false;
-    };
+    }
     if let Some((_, source, _)) = live_aim_spent(state) {
         return match src.uid(state) {
             Some(card) => source != Some(card),
             None => false,
         };
     }
-    if f.aim_latch.is_none() {
+    let latch = state.attacks.latches();
+    if latch.aim.is_none() {
         return false;
     }
     match src.uid(state) {
-        Some(source) => f.aim_source != Some(source),
+        Some(source) => latch.aim_source != Some(source),
         None => false,
     }
 }
@@ -418,15 +439,14 @@ pub fn live_aim_spent(
 /// `AimPower.AfterAttack` (spend the latched start amount) and
 /// `QuietusPower.AfterAttack` (remove itself) for the latched command.
 pub fn end_arrow_attack(state: &mut CombatState) {
-    let f = fool_mut(state);
-    f.arrow_attack_depth = f.arrow_attack_depth.saturating_sub(1);
-    if f.arrow_attack_depth > 0 {
+    let _ = fool_mut(state);
+    // The outermost command retires its record and hands the latches out.
+    let Some(latches) = state.attacks.close() else {
         return;
-    }
-    let aim = f.aim_latch.take();
-    let source = f.aim_source.take();
-    let quietus = std::mem::take(&mut f.quietus_latched);
-    if let Some(spent) = aim {
+    };
+    let source = latches.aim_source;
+    let quietus = latches.quietus;
+    if let Some(spent) = latches.aim {
         let id = aim_power_id(state);
         reduce_player_power(state, PowerKind::Aim, spent);
         // Aim gained during the attack keeps the instance alive with its
@@ -450,9 +470,24 @@ pub fn shoot_arrow_at_target(
     base: i32,
     hits: u32,
 ) -> bool {
-    shoot_arrow_at_target_with(state, target, |state| {
-        arrow_attack(state, target, base, hits);
-    })
+    shoot_arrow_at_target_from(state, target, base, hits, crate::calc::CardSource::Resolving)
+}
+
+/// [`shoot_arrow_at_target`] for a shot whose card source is stated (`src`).
+pub fn shoot_arrow_at_target_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    base: i32,
+    hits: u32,
+    src: crate::calc::CardSource,
+) -> bool {
+    let Some(slot) = try_shoot_at_living_target_from(state, target, src) else {
+        return false;
+    };
+    arrow_attack_from(state, target, base, hits, src);
+    crate::hooks::grant_latched_skittish(state);
+    impale(state, target, slot);
+    true
 }
 
 /// `ArrowCmd.ShootArrowAtTarget(target, player, ctx, card, actionToPerform)`:
@@ -477,14 +512,23 @@ pub fn shoot_arrow_at_target_with(
 
 /// Start a targeted shot and record a skipped attack when no shot can be made.
 pub fn try_shoot_at_living_target(state: &mut CombatState, target: CreatureUid) -> Option<usize> {
+    try_shoot_at_living_target_from(state, target, crate::calc::CardSource::Resolving)
+}
+
+/// [`try_shoot_at_living_target`] for a shot whose card source is stated.
+pub fn try_shoot_at_living_target_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    src: crate::calc::CardSource,
+) -> Option<usize> {
     if !enabled(state) || !is_alive(state, target) {
-        attack_skipped(state);
+        attack_skipped_from(state, src);
         return None;
     }
-    let from_card = crate::card_effects::resolving_card_uid(state).is_some();
+    let from_card = src.uid(state).is_some();
     let slot = try_shoot_arrow(state, from_card);
     if slot.is_none() {
-        attack_skipped(state);
+        attack_skipped_from(state, src);
     }
     slot
 }
@@ -1042,12 +1086,21 @@ pub fn apply_to_player(state: &mut CombatState, kind: PowerKind, amount: i32) {
 /// only when the state exists, so non-Fool hashes are unchanged. The play
 /// sequence numbers are bookkeeping, not game state, and are left out
 /// (only whether a note's first play happened is folded).
-pub fn hash_into<H: core::hash::Hasher>(f: &FoolState, h: &mut H) {
-    hash_play_state(f, h, false);
+///
+/// `latches` is the attack record's latch table
+/// ([`crate::attack::AttackTable::latches`]), folded where the `FoolState`
+/// fields it replaced were, so hashes are unchanged.
+pub fn hash_into<H: core::hash::Hasher>(
+    f: &FoolState,
+    latches: crate::attack::AttackLatches,
+    h: &mut H,
+) {
+    hash_play_state(f, latches, h, false);
 }
 
 pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     f: &FoolState,
+    latches: crate::attack::AttackLatches,
     h: &mut H,
     normalize_closed: bool,
 ) {
@@ -1060,10 +1113,10 @@ pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     m.melody_cards_finished.hash(h);
     m.started.hash(h);
     m.first_started_seq.map(|s| s != 0).hash(h);
-    f.aim_latch.hash(h);
-    f.aim_source.hash(h);
+    latches.aim.hash(h);
+    latches.aim_source.hash(h);
     f.aim_spent.hash(h);
-    f.quietus_latched.hash(h);
+    latches.quietus.hash(h);
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);
     f.lullaby_round.hash(h);

@@ -111,6 +111,9 @@ pub mod suspend_potential;
 // potential). Behaviour-neutral; see the module docs.
 pub mod parity_counters;
 
+// Phase 1.7 (plan §3.2.2): attack commands as values and records.
+pub mod attack;
+
 // Opt-in hook execution trace (plan §5.2): compiled out unless the
 // `hook-trace` feature is on, and then a thread-local flag arms it.
 pub mod hook_trace;
@@ -5703,21 +5706,14 @@ pub struct CombatState {
     /// `sts2-rs-3f8`.
     pub master_deck: Vec<crate::cards::CardId>,
 
-    /// Currently-resolving attack frame, or `None` when no attack is
-    /// in flight. Mirrors Python's `combat._attack_context_stack[-1]`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py::CombatState
-    /// .active_attack`) but stored as a single frame rather than a
-    /// stack — nesting is not exercised by any pinned fixture at this
-    /// pin.
-    ///
-    /// Read-only access through [`Self::active_attack()`]; mutators are
-    /// [`Self::begin_attack`] / [`Self::end_attack`] /
-    /// [`Self::record_attack_hit`]. Bead `sts2-rs-c7ak` (P7-surf).
-    /// Combat-loop auto-push/pop wiring is deferred to a follow-up
-    /// bead; until then the field is only set by tests + direct
-    /// callers, so `HandDrill`'s listener is observationally inert in
-    /// production combat.
-    pub active_attack: Option<ActiveAttack>,
+    /// The attack command record slot (plan §3.2.2, Phase 1.7): the open
+    /// [`crate::attack::AttackRec`] with its latch table, or idle. Replaces
+    /// the Python-port `active_attack: Option<ActiveAttack>` frame (same 32
+    /// bytes; its heap `results: Vec` is now inline). Read through
+    /// [`Self::active_attack()`]; the Fool's arrow attack commands open and
+    /// retire it ([`crate::fool::begin_arrow_attack`]), the damage pipeline
+    /// records hits into it ([`Self::record_attack_hit`]). Idle at rest.
+    pub attacks: crate::attack::AttackTable,
 
     /// The most-recently-appended entry in [`Self::master_deck`].
     /// `None` when no card has been added yet. Bead `sts2-rs-anx`.
@@ -5915,7 +5911,7 @@ impl Clone for CombatState {
             game_mode,
             dominion,
             master_deck,
-            active_attack,
+            attacks,
             last_added_card,
             is_elite,
             is_boss,
@@ -5979,7 +5975,7 @@ impl Clone for CombatState {
             game_mode: *game_mode,
             dominion: *dominion,
             master_deck: master_deck.clone(),
-            active_attack: active_attack.clone(),
+            attacks: *attacks,
             last_added_card: *last_added_card,
             is_elite: *is_elite,
             is_boss: *is_boss,
@@ -6071,7 +6067,7 @@ impl Default for CombatState {
             total_floor: 0,
             game_mode: crate::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: crate::attack::AttackTable::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
@@ -6909,77 +6905,39 @@ impl CombatState {
         Some(new_uid)
     }
 
-    /// Borrow the currently-resolving attack context, or `None` when
-    /// no attack is in flight.
+    /// The open attack command record, or `None` when no attack is in
+    /// flight (a snapshot of [`Self::attacks`]).
     ///
     /// Mirrors `sts2-rl-agent@01c094d:sts2_env/core/combat.py::
-    /// CombatState.active_attack` (lines 312-316), which returns the
-    /// top of `combat._attack_context_stack` if any.
-    ///
-    /// The Rust port stores at most one in-flight attack
-    /// ([`Self::active_attack`] field), which is sufficient at the
-    /// current pin because every Python fixture that consults
-    /// `active_attack` is single-frame. Nested attack contexts
-    /// (e.g. damage reflection landing inside `before_damage_received`)
-    /// would need a `Vec<ActiveAttack>` stack; deferred until a
-    /// fixture actually requires it.
-    ///
-    /// Bead `sts2-rs-c7ak`. Surface required by the `HandDrill`
-    /// event-reward relic, which checks `combat.active_attack is not
-    /// None` + on-block-break before applying Vulnerable on
-    /// [`crate::relic_effects::after_damage_given`].
-    ///
-    /// **Wiring status:** the field defaults to `None` and is
-    /// currently only mutated by callers that explicitly invoke
-    /// [`Self::begin_attack`] / [`Self::end_attack`]. Combat-loop
-    /// integration (auto-push on card-play attack frames, auto-pop on
-    /// resolution) is deferred to a follow-up bead — until then
-    /// `HandDrill`'s listener is a no-op in production combat. Tests
-    /// can drive the field directly via the helpers.
+    /// CombatState.active_attack`. Phase 1.7: the Fool's arrow attack
+    /// commands open it; other attacks do not yet (Phase 2.5). No
+    /// production listener reads it (`HandDrill` reads the damage ctx's
+    /// `was_block_broken`).
     #[must_use]
-    pub fn active_attack(&self) -> Option<&ActiveAttack> {
-        self.active_attack.as_ref()
+    pub fn active_attack(&self) -> Option<crate::attack::AttackRec> {
+        self.attacks.open_rec()
     }
 
-    /// Push a fresh [`ActiveAttack`] frame onto [`Self::active_attack`].
-    /// Mirrors Python's `_push_attack_context`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py:356-360`).
-    /// Bead `sts2-rs-c7ak`.
-    pub fn begin_attack(&mut self, attacker: Option<CreatureUid>, target: Option<CreatureUid>) {
-        self.active_attack = Some(ActiveAttack {
-            attacker,
-            target,
-            results: Vec::new(),
-        });
+    /// Open an attack record (or join the open one). Mirrors Python's
+    /// `_push_attack_context` (`combat.py:356-360`). Test surface; the engine
+    /// opens records through its attack commands. `attacker` / `target` are
+    /// not kept: hit targets are in the results.
+    pub fn begin_attack(&mut self, _attacker: Option<CreatureUid>, _target: Option<CreatureUid>) {
+        let _ = self.attacks.open(None);
     }
 
-    /// Drop the in-flight [`ActiveAttack`] frame. Mirrors Python's
-    /// `_pop_attack_context`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py:362-372`).
-    /// Bead `sts2-rs-c7ak`.
+    /// Close the attack record. Mirrors Python's `_pop_attack_context`
+    /// (`combat.py:362-372`). Test surface.
     pub fn end_attack(&mut self) {
-        self.active_attack = None;
+        let _ = self.attacks.close();
     }
 
-    /// Append a per-target [`AttackResult`] to the in-flight attack
-    /// frame. No-op when no attack is in flight (i.e. when
-    /// [`Self::active_attack`] is `None`). Bead `sts2-rs-c7ak`.
-    ///
-    /// Mirrors Python's `AttackContext.results.append(…)` from
-    /// `sts2-rl-agent@01c094d:sts2_env/core/combat.py::AttackContext`.
-    /// Called by [`crate::damage::apply_damage`] right after the
-    /// block/HP write so the latest `AttackResult` reflects the
-    /// post-hit creature state — `HandDrill` reads
-    /// `results[-1].blocked > 0 && target.block == 0` to detect
-    /// block-break.
+    /// Record a hit's result into the open attack record. No-op when none
+    /// is open. Called by [`crate::damage::apply_damage`] right after the
+    /// block/HP write. Mirrors Python's `AttackContext.results.append(…)`.
+    #[inline]
     pub fn record_attack_hit(&mut self, target: CreatureUid, blocked: i32, hp_loss: i32) {
-        if let Some(attack) = self.active_attack.as_mut() {
-            attack.results.push(AttackResult {
-                target,
-                blocked,
-                hp_loss,
-            });
-        }
+        self.attacks.record_hit(target, blocked, hp_loss);
     }
 
     /// Total Stars *gained* by the player this turn (sum of amounts —
@@ -7229,39 +7187,8 @@ impl CombatState {
     }
 }
 
-/// In-flight attack context. Mirrors Python
-/// `sts2-rl-agent@01c094d:sts2_env/core/combat.py::AttackContext`
-/// (load-bearing fields only).
-///
-/// Bead `sts2-rs-c7ak`. Stored as `Option<ActiveAttack>` on
-/// [`CombatState::active_attack`] (single-frame; see
-/// [`CombatState::active_attack()`] for nesting rationale).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ActiveAttack {
-    /// Originating creature, or `None` for environmental attacks.
-    pub attacker: Option<CreatureUid>,
-    /// Declared single-target, or `None` for multi-target attacks
-    /// (`AllEnemies` / `RandomEnemy`).
-    pub target: Option<CreatureUid>,
-    /// Per-target hit results in deal order. The most-recent entry
-    /// (`results.last()`) is the one `HandDrill` inspects.
-    pub results: Vec<AttackResult>,
-}
-
-/// Per-target outcome of one hit inside an [`ActiveAttack`] frame.
-/// Mirrors Python `AttackResult { target, blocked, hp_loss }`.
-/// Bead `sts2-rs-c7ak`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttackResult {
-    /// Hit target (the creature that the damage was applied to).
-    pub target: CreatureUid,
-    /// Amount of damage absorbed by the target's block bar before
-    /// HP loss. `> 0` AND the target's post-hit `block == 0` is the
-    /// `HandDrill` block-break detection gate.
-    pub blocked: i32,
-    /// HP loss actually inflicted (post-block, post-modify_hp_lost).
-    pub hp_loss: i32,
-}
+/// Per-target outcome of one hit inside an open attack record.
+pub use crate::attack::AttackResult;
 
 impl CombatState {
     /// Discriminate the [`Creature`] at `uid` as either [`CreatureKind::Player`]
@@ -8679,9 +8606,9 @@ impl CombatState {
     ///    resolve to an entry in `cards`.
     /// 7. **No pile aliasing.** A single `CardUid` must not appear in
     ///    more than one player pile simultaneously.
-    /// 8. **Active-attack handle resolution.** Both the attacker and
-    ///    target uids on [`Self::active_attack`] (when `Some`) must
-    ///    resolve to entries in `creatures` (`None` legs skipped).
+    /// 8. **Active-attack handle resolution.** The last hit target of
+    ///    the open attack record ([`Self::active_attack`]) must resolve to
+    ///    an entry in `creatures`.
     ///
     /// # Errors
     ///
@@ -8804,22 +8731,12 @@ impl CombatState {
         }
 
         // Active-attack handle resolution.
-        if let Some(attack) = &self.active_attack {
-            if let Some(a) = attack.attacker {
-                if !self.creatures.iter().any(|c| c.id == a.0) {
-                    return Err(format!(
-                        "active_attack.attacker uid {} not in creatures arena",
-                        a.get()
-                    ));
-                }
-            }
-            if let Some(t) = attack.target {
-                if !self.creatures.iter().any(|c| c.id == t.0) {
-                    return Err(format!(
-                        "active_attack.target uid {} not in creatures arena",
-                        t.get()
-                    ));
-                }
+        if let Some(r) = self.attacks.open_rec().and_then(|a| a.last_result) {
+            if !self.creatures.iter().any(|c| c.id == r.target.0) {
+                return Err(format!(
+                    "active_attack result target uid {} not in creatures arena",
+                    r.target.get()
+                ));
             }
         }
 
@@ -19289,7 +19206,7 @@ mod tests {
             "default pending_wlp_retain_resume"
         );
         assert!(s.last_added_card.is_none(), "default last_added_card");
-        assert!(s.active_attack.is_none(), "default active_attack");
+        assert!(s.active_attack().is_none(), "default active_attack");
         assert!(s.master_deck.is_empty(), "default master_deck empty");
         assert!(s.allies.is_empty(), "default allies empty");
         assert!(s.enemy_uids.is_empty(), "default enemy_uids empty");
@@ -24923,17 +24840,15 @@ mod tests {
         let target_uid = CreatureUid::new(1).expect("non-zero");
         state.begin_attack(None, Some(target_uid));
         let attack = state.active_attack().expect("frame pushed");
-        assert_eq!(attack.target, Some(target_uid));
-        assert!(attack.results.is_empty());
+        assert_eq!(attack.results_len, 0);
 
-        // No-op while a frame exists but we record nothing yet —
-        // confirm the borrow above didn't drop.
         state.record_attack_hit(target_uid, 3, 2);
         let attack = state.active_attack().expect("frame still present");
-        assert_eq!(attack.results.len(), 1);
-        assert_eq!(attack.results[0].target, target_uid);
-        assert_eq!(attack.results[0].blocked, 3);
-        assert_eq!(attack.results[0].hp_loss, 2);
+        assert_eq!(attack.results_len, 1);
+        let r = attack.last_result.expect("one result");
+        assert_eq!(r.target, target_uid);
+        assert_eq!(r.blocked, 3);
+        assert_eq!(r.hp_loss, 2);
 
         state.end_attack();
         assert!(state.active_attack().is_none(), "frame cleared");

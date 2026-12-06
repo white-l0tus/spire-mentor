@@ -2501,8 +2501,8 @@ mod tests {
         let frame = state
             .active_attack()
             .expect("frame still in flight after one hit");
-        assert_eq!(frame.results.len(), 1);
-        let r = frame.results[0];
+        assert_eq!(frame.results_len, 1);
+        let r = frame.last_result.expect("one result");
         assert_eq!(r.target, cultist_uid());
         assert_eq!(r.blocked, 8, "8 absorbed by block before HP");
         assert_eq!(r.hp_loss, 2);

@@ -233,7 +233,7 @@ fn cascade_logs_trigger_then_auto_plays_in_order() {
         total_floor: 0,
         game_mode: sts2_core::GameMode::Standard,
         dominion: None,
-        active_attack: None,
+        attacks: Default::default(),
         energy_wasted: 0,
         cards_drawn: 0,
         pending_run_gold_loss: 0,

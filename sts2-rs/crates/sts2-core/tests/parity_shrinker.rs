@@ -309,7 +309,7 @@ mod shrinker {
             is_elite: false,
             is_boss: false,
             act_index: 1,
-            active_attack: None,
+            attacks: Default::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,

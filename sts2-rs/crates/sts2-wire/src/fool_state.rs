@@ -14,6 +14,7 @@
 use smallvec::SmallVec;
 use sts2_core::fool::{ArrowSlot, ArrowStatus, FoolState, MelodyTurn};
 use sts2_core::{CardUid, CombatState};
+use sts2_core::attack::AttackLatches;
 
 const FORMAT: i64 = 1;
 const NONE: i64 = -1;
@@ -59,13 +60,9 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         melody,
         play_seq,
         open_plays,
-        aim_latch,
-        aim_source,
         // A spent Aim latch (an instance that outlived its attack) is rare
         // and not on the wire.
         aim_spent: _,
-        quietus_latched,
-        arrow_attack_depth,
         stretch_latch,
         // Observation-only C# leftover; the wire format does not carry it.
         stretch_last_start: _,
@@ -118,10 +115,13 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
     for (seq, card) in open_plays {
         w.extend([i64::from(*seq), card_ref(state, *card)]);
     }
-    w.extend(opt(aim_latch.map(i64::from)));
-    w.push(aim_source.map_or(NONE, |c| card_ref(state, c)));
-    w.push(i64::from(*quietus_latched));
-    w.push(i64::from(*arrow_attack_depth));
+    // The attack command's latch table (Phase 1.7: `CombatState::attacks`,
+    // formerly `FoolState` fields), at the words those fields had.
+    let latches = state.attacks.latches();
+    w.extend(opt(latches.aim.map(i64::from)));
+    w.push(latches.aim_source.map_or(NONE, |c| card_ref(state, c)));
+    w.push(i64::from(latches.quietus));
+    w.push(i64::from(state.attacks.depth()));
     match stretch_latch {
         Some((card, amount, gave)) => w.extend([
             1,
@@ -217,6 +217,20 @@ pub fn arrow_view(words: &[i64]) -> Option<ArrowView> {
 ///
 /// A wrong format tag, a truncated or over-long list, or an out-of-range word.
 pub fn decode(state: &CombatState, words: &[i64]) -> Result<FoolState, String> {
+    decode_with_attack(state, words).map(|(f, _, _)| f)
+}
+
+/// [`decode`], also returning the attack command latch words: the open
+/// command depth and its [`AttackLatches`] (restore them with
+/// `state.attacks.restore(depth, latches, None)`).
+///
+/// # Errors
+///
+/// As [`decode`].
+pub fn decode_with_attack(
+    state: &CombatState,
+    words: &[i64],
+) -> Result<(FoolState, u8, AttackLatches), String> {
     let mut r = Reader { words, at: 0 };
     if r.next()? != FORMAT {
         return Err(format!("unknown format (expected {FORMAT})"));
@@ -265,10 +279,12 @@ pub fn decode(state: &CombatState, words: &[i64]) -> Result<FoolState, String> {
             f.open_plays.push((seq, c));
         }
     }
-    f.aim_latch = r.opt()?;
-    f.aim_source = card_of(state, r.next()?);
-    f.quietus_latched = r.flag()?;
-    f.arrow_attack_depth = r.int()?;
+    let latches = AttackLatches {
+        aim: r.opt()?,
+        aim_source: card_of(state, r.next()?),
+        quietus: r.flag()?,
+    };
+    let depth: u8 = r.int()?;
     let latched = r.flag()?;
     let card = card_of(state, r.next()?);
     let amount = r.int::<i32>()?;
@@ -285,5 +301,5 @@ pub fn decode(state: &CombatState, words: &[i64]) -> Result<FoolState, String> {
     if r.at != words.len() {
         return Err(format!("{} trailing words", words.len() - r.at));
     }
-    Ok(f)
+    Ok((f, depth, latches))
 }

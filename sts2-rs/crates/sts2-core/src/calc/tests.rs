@@ -125,10 +125,14 @@ fn decorated_state(rng: &mut Rng) -> (CombatState, Vec<CreatureRef>) {
     state.resolving_card = [None, CardUid::new(1 + rng.below(n_cards))][rng.below(2) as usize];
     state.combat_log.resolving_auto_play = rng.coin();
     if rng.coin() {
-        let mut fool = crate::fool::FoolState::default();
+        let fool = crate::fool::FoolState::default();
         if rng.coin() {
-            fool.aim_latch = Some(1);
-            fool.aim_source = CardUid::new(1 + rng.below(n_cards + 1));
+            let latches = crate::attack::AttackLatches {
+                aim: Some(1),
+                aim_source: CardUid::new(1 + rng.below(n_cards + 1)),
+                quietus: false,
+            };
+            state.attacks.restore(0, latches, None);
         }
         state.player.fool = Some(Box::new(fool));
     }

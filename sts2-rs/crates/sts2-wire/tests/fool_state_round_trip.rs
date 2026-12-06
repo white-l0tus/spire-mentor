@@ -45,11 +45,7 @@ fn fool_state_round_trips() {
         },
         play_seq: 7,
         open_plays: smallvec![(7, card)],
-        aim_latch: Some(5),
         aim_spent: None,
-        aim_source: Some(card),
-        quietus_latched: true,
-        arrow_attack_depth: 1,
         stretch_latch: Some((card, 6, true)),
         stretch_last_start: 0,
         encore_plays: 2,
@@ -59,8 +55,15 @@ fn fool_state_round_trips() {
         deferred_walks: smallvec![],
     };
     st.player.fool = Some(Box::new(f.clone()));
+    let latches = sts2_core::attack::AttackLatches {
+        aim: Some(5),
+        aim_source: Some(card),
+        quietus: true,
+    };
+    st.attacks.restore(1, latches, None);
     let back = state_from_json(&combat_state_to_value(&st).expect("emits")).expect("re-parses");
     assert_eq!(back.player.fool.as_deref(), Some(&f));
+    assert_eq!((back.attacks.depth(), back.attacks.latches()), (1, latches));
 }
 
 #[test]

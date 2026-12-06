@@ -19,6 +19,11 @@
 //!     the player-action half (Phase 1.4), an ON_HIT / ON_KILL listener draw
 //!     about to reshuffle into Stratagem's grid mid-action under an in-place
 //!     host with no capture armed.
+//!   - I-B1 (Phase 1.7, [`crate::attack`]): [`Counter::AttackCloseUnopened`]
+//!     (an `AfterAttack` with no open attack record) and
+//!     [`Counter::AttackScopeUnfinished`] (an attack scope dropped unclosed);
+//!     the meters [`Counter::AttackOpened`] / [`Counter::AttackCleanedUp`]
+//!     (records that reached `Cleanup`) must match at rest.
 //!   - P-6 cost meters (not invariants, [`Counter::is_invariant`]): capture
 //!     snapshot clones and selects captured.
 //! * **Boundary census** ([`BoundaryCensus`]): a pure check a harness runs on
@@ -59,17 +64,33 @@ pub enum Counter {
     CaptureCloneEnemySide,
     /// P-6: a capture caught an open select (one more whole-state clone).
     CaptureSelect,
+    /// I-B1 (Phase 1.7): an `AfterAttack` closed an attack command with no
+    /// open [`crate::attack::AttackRec`] (an After without its Before).
+    AttackCloseUnopened,
+    /// I-B1: a [`crate::card_cx::AttackScope`] was dropped without
+    /// `finish()` (its record was retired by the drop).
+    AttackScopeUnfinished,
+    /// I-B1 meter (not an invariant): an outermost attack record opened
+    /// (`BeforeAttack`).
+    AttackOpened,
+    /// I-B1 meter: an attack record reached `Cleanup` (`AfterAttack`). Over a
+    /// run that ends at rest it equals [`Self::AttackOpened`].
+    AttackCleanedUp,
 }
 
 impl Counter {
     /// Every counter, in index order.
-    pub const ALL: [Counter; 6] = [
+    pub const ALL: [Counter; 10] = [
         Counter::SrcFallbackPlayLast,
         Counter::UncapturedEnemySideSelect,
         Counter::UncapturedActionSelect,
         Counter::CaptureCloneAction,
         Counter::CaptureCloneEnemySide,
         Counter::CaptureSelect,
+        Counter::AttackCloseUnopened,
+        Counter::AttackScopeUnfinished,
+        Counter::AttackOpened,
+        Counter::AttackCleanedUp,
     ];
 
     /// An invariant counter (I-*: should stay at its baseline), as opposed
@@ -81,6 +102,8 @@ impl Counter {
             Counter::SrcFallbackPlayLast
                 | Counter::UncapturedEnemySideSelect
                 | Counter::UncapturedActionSelect
+                | Counter::AttackCloseUnopened
+                | Counter::AttackScopeUnfinished
         )
     }
 
@@ -94,6 +117,10 @@ impl Counter {
             Counter::CaptureCloneAction => "p6_capture_clone_action",
             Counter::CaptureCloneEnemySide => "p6_capture_clone_enemy_side",
             Counter::CaptureSelect => "p6_capture_select",
+            Counter::AttackCloseUnopened => "ib1_attack_close_unopened",
+            Counter::AttackScopeUnfinished => "ib1_attack_scope_unfinished",
+            Counter::AttackOpened => "ib1_attack_opened",
+            Counter::AttackCleanedUp => "ib1_attack_cleaned_up",
         }
     }
 }
@@ -604,6 +631,10 @@ mod tests {
                 ("p6_capture_clone_action", 0),
                 ("p6_capture_clone_enemy_side", 0),
                 ("p6_capture_select", 0),
+                ("ib1_attack_close_unopened", 0),
+                ("ib1_attack_scope_unfinished", 0),
+                ("ib1_attack_opened", 0),
+                ("ib1_attack_cleaned_up", 0),
             ]
         );
         reset();

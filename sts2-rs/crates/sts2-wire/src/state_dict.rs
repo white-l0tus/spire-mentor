@@ -5495,9 +5495,10 @@ pub fn state_from_dict_impl(parsed: &ParsedState) -> WireResult<CoreCombatState>
     state.coop.seat_index = parsed.coop_seat_index;
     apply_seat_histories(&mut state, parsed);
     if let Some(words) = parsed.fool_state.as_deref() {
-        let f =
-            crate::fool_state::decode(&state, words).map_err(|e| schema_err("$.fool_state", &e))?;
+        let (f, depth, latches) = crate::fool_state::decode_with_attack(&state, words)
+            .map_err(|e| schema_err("$.fool_state", &e))?;
         state.player.fool = Some(Box::new(f));
+        state.attacks.restore(depth, latches, None);
     }
     // Buff amounts the engine writes into a move at runtime (GH #1702).
     sts2_content::monsters::retelegraph_state_dependent_buffs(&mut state);

@@ -1094,7 +1094,7 @@ fn hash_player_tail<E: HashEncoding, H: Hasher>(
     // v0.113.0 The Fool: arrows / impaled lists / melody tallies. Folded only
     // when present, so every pre-Fool hash keeps its byte stream.
     if let Some(f) = p.fool.as_deref() {
-        crate::fool::hash_play_state(f, h, E::NORMALIZE_CLOSED_PLAY);
+        crate::fool::hash_play_state(f, state.attacks.latches(), h, E::NORMALIZE_CLOSED_PLAY);
     }
 
     // Defect orb belt. Bead `sts2-rs-jyd15`: the orb belt

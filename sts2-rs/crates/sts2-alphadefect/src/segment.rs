@@ -2507,7 +2507,13 @@ pub(crate) mod tests {
         s.combat_log.music_box_card_being_played = Some(u);
         assert!(!exchangeable(&s, u));
         s.combat_log.music_box_card_being_played = None;
-        sts2_core::fool::fool_mut(&mut s).aim_source = Some(u);
+        let _ = sts2_core::fool::fool_mut(&mut s);
+        let latches = sts2_core::attack::AttackLatches {
+            aim: None,
+            aim_source: Some(u),
+            quietus: false,
+        };
+        s.attacks.restore(0, latches, None);
         assert!(!exchangeable(&s, u) && exchangeable(&s, other));
     }
 
