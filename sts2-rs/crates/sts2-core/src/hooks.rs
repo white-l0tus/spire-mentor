@@ -34737,7 +34737,12 @@ mod power_kind_mask_drift {
             !body[at + NEEDLE.len()..].contains(NEEDLE),
             "`{fn_name}` has two `{NEEDLE}` — teach the arm parser which one dispatches"
         );
-        let prelude = &body[..at];
+        // The one allowed kind read: a registered side guard
+        // (`after_turn_end_guard`, Phase 2.4) applied before the match. It
+        // only returns early for kinds it registers, and
+        // `turn_end_guard_kinds_have_arms` checks each of those has an arm,
+        // so a kind with no arm still reaches `_ =>`.
+        let prelude = body[..at].replace("after_turn_end_guard(power.kind,", "");
         assert!(
             !prelude.contains("PowerKind::") && !prelude.contains(".kind"),
             "`{fn_name}` reads a power kind before its `{NEEDLE}`, so a kind with no \
@@ -34847,6 +34852,37 @@ mod power_kind_mask_drift {
             super::BEFORE_HAND_DRAW_ARM_KINDS,
             "BEFORE_HAND_DRAW_ARM_KINDS drifted from dispatch_before_hand_draw_arms' arms"
         );
+    }
+
+    /// The kinds `after_turn_end_guard` registers are arm heads of
+    /// `after_turn_end`: the guard it applies before the match can only skip
+    /// a kind the match would have dispatched, never one bound for `_ =>`.
+    #[test]
+    fn turn_end_guard_kinds_have_arms() {
+        let src = sanitize(SRC);
+        let heads: Vec<String> = power_kind_arms("after_turn_end", fn_body(&src, "after_turn_end"))
+            .into_iter()
+            .flat_map(|a| a.alts)
+            .map(|a| {
+                a.trim_start_matches("crate::")
+                    .trim_start_matches("PowerKind::")
+                    .to_string()
+            })
+            .collect();
+        let guard = fn_body(&src, "after_turn_end_guard");
+        let mut n = 0;
+        for (i, _) in guard.match_indices("PowerKind::") {
+            let ident: String = guard[i + "PowerKind::".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            n += 1;
+            assert!(
+                heads.contains(&ident),
+                "after_turn_end_guard registers {ident}, which has no after_turn_end arm"
+            );
+        }
+        assert!(n > 0, "after_turn_end_guard registers nothing");
     }
 
     #[test]
