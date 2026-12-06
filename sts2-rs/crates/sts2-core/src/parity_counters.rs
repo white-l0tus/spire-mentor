@@ -122,6 +122,70 @@ pub fn snapshot() -> [(&'static str, u64); N] {
 /// Zero this thread's counts.
 pub fn reset() {
     COUNTS.with(|a| a.iter().for_each(|x| x.set(0)));
+    #[cfg(feature = "src-fallback-trace")]
+    fallback_callers::reset();
+}
+
+/// I-D1 caller tally (feature `src-fallback-trace`, default off): which call
+/// chains reach the `play.last()` card-source fallback. Diagnosis only.
+#[cfg(feature = "src-fallback-trace")]
+pub mod fallback_callers {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        #[allow(clippy::disallowed_methods)] // diagnosis-only, unbounded keys
+        static CALLERS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    }
+
+    /// Frames kept per chain.
+    const DEPTH: usize = 14;
+
+    /// Record the current call chain (engine and adapter frames only).
+    pub fn record() {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let mut frames: Vec<String> = Vec::new();
+        let mut sym = "";
+        for l in bt.lines() {
+            let t = l.trim_start();
+            if let Some(at) = t.strip_prefix("at ") {
+                // Engine and adapter frames only, past the fallback itself.
+                let Some((_, file)) = at
+                    .split_once("/crates/")
+                    .or_else(|| at.split_once("rust-adapter/"))
+                else {
+                    continue;
+                };
+                if file.contains("parity_counters.rs")
+                    || sym == "resolving_card_uid"
+                    || sym.starts_with("{closure")
+                {
+                    continue;
+                }
+                frames.push(format!("{sym} @{file}"));
+                if frames.len() == DEPTH {
+                    break;
+                }
+            } else if let Some((_, s)) = t.split_once(": ") {
+                sym = s;
+            }
+        }
+        let key = frames.join("\n    <- ");
+        CALLERS.with(|m| *m.borrow_mut().entry(key).or_insert(0) += 1);
+    }
+
+    /// This thread's tally, most frequent first.
+    #[must_use]
+    pub fn snapshot() -> Vec<(String, u64)> {
+        let mut v: Vec<_> = CALLERS.with(|m| m.borrow().iter().map(|(k, n)| (k.clone(), *n)).collect());
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v
+    }
+
+    /// Zero this thread's tally.
+    pub fn reset() {
+        CALLERS.with(|m| m.borrow_mut().clear());
+    }
 }
 
 /// Which listener families make a select possible inside a flow (plan

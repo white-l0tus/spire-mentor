@@ -5031,6 +5031,8 @@ pub fn resolving_card_uid(state: &CombatState) -> Option<CardUid> {
         if inferred.is_some() {
             // I-D1 (plan §5.1): the source was inferred, not stated.
             crate::parity_counters::bump(crate::parity_counters::Counter::SrcFallbackPlayLast);
+            #[cfg(feature = "src-fallback-trace")]
+            crate::parity_counters::fallback_callers::record();
         }
         inferred
     })
