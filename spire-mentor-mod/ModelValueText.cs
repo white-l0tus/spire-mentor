@@ -20,8 +20,18 @@ using System.Text.Json;
 
 namespace SpireMentor;
 
+/// <summary>V4 survival-head milestone probabilities (0..1).</summary>
+public sealed record RunMilestones(double Act1Boss, double Act2Boss, double Act3Boss1, double Win);
+
 /// <summary>What a model brain says about the position.</summary>
-public sealed record ModelValue(string Model, double? Ev, double? PFight, double? HpLossMean);
+public sealed record ModelValue(
+    string Model,
+    double? Ev,
+    double? PFight,
+    double? HpLossMean,
+    double? PRun = null,
+    double? ExpectedFloor = null,
+    RunMilestones? Milestones = null);
 
 internal static class ModelValueText
 {
@@ -36,14 +46,26 @@ internal static class ModelValueText
         {
             return null;
         }
-        double? ev = null, pFight = null, hp = null;
+        double? ev = null, pFight = null, hp = null, pRun = null, expectedFloor = null;
+        RunMilestones? milestones = null;
         if (advice.TryGetProperty("estimate", out JsonElement e) && e.ValueKind == JsonValueKind.Object)
         {
             ev = Num(e, "ev");
             pFight = Num(e, "p_fight");
             hp = Num(e, "hp_loss_mean");
+            pRun = Num(e, "p_run");
+            expectedFloor = Num(e, "expected_floor");
+            if (e.TryGetProperty("milestones", out JsonElement ms) && ms.ValueKind == JsonValueKind.Object &&
+                Num(ms, "act1_boss") is double a1 &&
+                Num(ms, "act2_boss") is double a2 &&
+                Num(ms, "act3_boss1") is double a3 &&
+                Num(ms, "win") is double win)
+            {
+                milestones = new RunMilestones(a1, a2, a3, win);
+                pRun ??= win;
+            }
         }
-        return new ModelValue(m.GetString() ?? "", ev, pFight, hp);
+        return new ModelValue(m.GetString() ?? "", ev, pFight, hp, pRun, expectedFloor, milestones);
     }
 
     private static double? Num(JsonElement o, string name) =>
@@ -85,6 +107,32 @@ internal static class ModelValueText
     /// <summary>"This fight: −9 HP expected", or null outside a fight.</summary>
     public static string? HpLine(ModelValue v) =>
         v.HpLossMean is double loss ? L10n.F("This fight: {0} expected", InstinctEstimateText.HpDelta(loss)) : null;
+
+    /// <summary>"Run 77% · Est. 46.5F" (v4 survival head), or null for v3.</summary>
+    public static string? RunLine(ModelValue v)
+    {
+        string? runPart = v.PRun is double p ? L10n.F("Run {0}", InstinctEstimateText.Pct(p)) : null;
+        string? floorPart = v.ExpectedFloor is double f
+            ? L10n.F("Est. {0}F", f.ToString("0.0", CultureInfo.InvariantCulture))
+            : null;
+        return (runPart, floorPart) switch
+        {
+            ({ } r, { } fl) => r + " · " + fl,
+            ({ } r, null) => r,
+            (null, { } fl) => fl,
+            _ => null,
+        };
+    }
+
+    /// <summary>"Act 1 97% · Act 2 89% · Act 3 82% · Win 77%" (v4 survival head), or null for v3.</summary>
+    public static string? MilestonesLine(ModelValue v) =>
+        v.Milestones is { } ms
+            ? L10n.F("Act 1 {0} · Act 2 {1} · Act 3 {2} · Win {3}",
+                InstinctEstimateText.Pct(ms.Act1Boss),
+                InstinctEstimateText.Pct(ms.Act2Boss),
+                InstinctEstimateText.Pct(ms.Act3Boss1),
+                InstinctEstimateText.Pct(ms.Win))
+            : null;
 
     /// <summary>"Δ +0.12": an option's expected change of value.</summary>
     public static string DvText(double dv) => "Δ " + Signed(dv);

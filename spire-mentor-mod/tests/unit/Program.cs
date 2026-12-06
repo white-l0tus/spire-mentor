@@ -654,6 +654,14 @@ Check("a long band is counted, not listed",
     Check("model value: not across kinds", ModelValueText.Comparable("EVENT", "COMBAT_TURN").ToString(), "False");
     Check("model value: no p_run still a model read",
         (InstinctEstimateText.Parse(System.Text.Json.JsonDocument.Parse("{\"estimate\":{\"p_run\":null,\"ev\":1}}").RootElement) == null).ToString(), "True");
+    Check("model value: v3 has no run line", ModelValueText.RunLine(mvFight), null);
+    Check("model value: v3 has no milestones line", ModelValueText.MilestonesLine(mvFight), null);
+    var mvV4 = Mv("{\"model\":\"alphadefect-fool-v4\",\"estimate\":{\"p_run\":0.77,\"expected_floor\":46.5," +
+                  "\"milestones\":{\"act1_boss\":0.97,\"act2_boss\":0.89,\"act3_boss1\":0.82,\"win\":0.77}," +
+                  "\"ev\":5.12,\"p_fight\":0.99,\"hp_loss_mean\":4.0}}");
+    Check("model value: v4 run line", ModelValueText.RunLine(mvV4!), "Run 77% · Est. 46.5F");
+    Check("model value: v4 milestones line", ModelValueText.MilestonesLine(mvV4!),
+        "Act 1 97% · Act 2 89% · Act 3 82% · Win 77%");
     Check("estimate: headline on a screen", InstinctEstimateText.Headline(screen!), "Run 25%");
     Check("estimate: hp line", InstinctEstimateText.HpLine(fight!), "This fight: −9 HP (−2 HP to −20 HP)");
     Check("estimate: no hp line off a fight", InstinctEstimateText.HpLine(screen!), null);

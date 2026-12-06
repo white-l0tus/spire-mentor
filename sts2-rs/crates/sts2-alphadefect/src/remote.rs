@@ -198,6 +198,7 @@ impl Remote {
             value: fl(&head[4..8]),
             aux: [fl(&head[8..12]), fl(&head[12..16])],
             fh: fh.as_chunks::<5>().0.to_vec(),
+            surv: None,
         })
     }
 }

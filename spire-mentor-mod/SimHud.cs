@@ -933,7 +933,7 @@ internal sealed class SimHud
         bool hasRanked = advice.Options.Exists(o => o.PWin != null || o.Q != null || o.VisitShare != null);
         bool hasEval = advice.BestQ != null || advice.PWin != null;
         bool hasEstimate = advice.Estimate != null
-            || advice.Value is { } mv && (mv.Ev != null || mv.PFight != null);
+            || advice.Value is { } mv && (mv.Ev != null || mv.PFight != null || mv.PRun != null || mv.ExpectedFloor != null);
         bool wantPanel = (SpireMentorModConfig.ShowWinBar && (hasEval || hasEstimate)) ||
                          (SpireMentorModConfig.ShowRankedList && hasRanked) ||
                          advice.Pv.Count > 0 || advice.Plan.Count > 0;
@@ -969,16 +969,18 @@ internal sealed class SimHud
         {
             _adviceRows.AddChildSafely(BuildEvalBar(advice.BestQ, advice.PWin, advice.LowConfidence));
         }
+        else if (SpireMentorModConfig.ShowWinBar && advice.Value is { } value &&
+                 (value.Ev != null || value.PFight != null || value.PRun != null || value.ExpectedFloor != null))
+        {
+            // A model brain's read: v4 survival (run win %, expected floor, milestones),
+            // expected run return, and fight chance in a fight.
+            _adviceRows.AddChildSafely(BuildModelValueBar(value));
+        }
         else if (SpireMentorModConfig.ShowWinBar && advice.Estimate is { } estimate)
         {
             // Instinct's headline in place of the search's win chance: the
             // run and fight chances side by side, the run as the bar.
             _adviceRows.AddChildSafely(BuildEstimateBar(estimate));
-        }
-        else if (SpireMentorModConfig.ShowWinBar && advice.Value is { } value && (value.Ev != null || value.PFight != null))
-        {
-            // A model brain's read: its expected run return, and its fight chance in a fight.
-            _adviceRows.AddChildSafely(BuildModelValueBar(value));
         }
 
         if (SpireMentorModConfig.ShowRankedList && hasRanked)
@@ -1196,23 +1198,46 @@ internal sealed class SimHud
             l.AddThemeFontSizeOverride("font_size", 16);
             head.AddChild(l);
         }
-        if (ModelValueText.EvLine(v) is { } ev)
+        if (v.PRun is double pRun)
+        {
+            Part(L10n.T("Run "), Colors.White);
+            Part(InstinctEstimateText.Pct(pRun), ToneColor(InstinctEstimateText.RunTone(pRun)));
+            if (v.ExpectedFloor is double floor)
+            {
+                Part(L10n.F(" · Est. {0}F", floor.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)),
+                    new Color(0.85f, 0.9f, 1f));
+            }
+        }
+        else if (v.ExpectedFloor is double floorOnly)
+        {
+            Part(L10n.F("Est. {0}F", floorOnly.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)),
+                new Color(0.85f, 0.9f, 1f));
+        }
+        else if (ModelValueText.EvLine(v) is { } ev)
         {
             Part(ev, new Color(0.75f, 0.85f, 1f));
         }
         if (v.PFight is double fight)
         {
-            Part(v.Ev != null ? L10n.T("   ·   Fight ") : L10n.T("Fight "), Colors.White);
+            bool hasLeft = v.PRun != null || v.ExpectedFloor != null || v.Ev != null;
+            Part(hasLeft ? L10n.T("   ·   Fight ") : L10n.T("Fight "), Colors.White);
             Part(InstinctEstimateText.Pct(fight), ToneColor(InstinctEstimateText.FightTone(fight)));
         }
         row.AddChild(head);
+        if (ModelValueText.MilestonesLine(v) is { } msLine)
+        {
+            row.AddChild(SmallLabel(msLine, new Color(0.78f, 0.86f, 0.95f)));
+        }
         if (ModelValueText.HpLine(v) is { } hp)
         {
             row.AddChild(SmallLabel(hp, new Color(0.85f, 0.85f, 0.9f)));
         }
         if (v.Ev != null)
         {
-            row.AddChild(SmallLabel(ModelValueText.Caption, new Color(0.6f, 0.6f, 0.65f)));
+            string evDetail = (v.PRun != null || v.ExpectedFloor != null)
+                ? ModelValueText.EvLine(v) + " · " + ModelValueText.Caption
+                : ModelValueText.Caption;
+            row.AddChild(SmallLabel(evDetail, new Color(0.6f, 0.6f, 0.65f)));
         }
         return row;
     }

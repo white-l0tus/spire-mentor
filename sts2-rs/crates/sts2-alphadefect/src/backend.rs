@@ -802,11 +802,30 @@ fn rank_order(probs: &[f64]) -> Vec<usize> {
     order
 }
 
-/// The estimate block: the value head, and in a fight the combat head.
+/// The estimate block: the value head, optional v4 survival head (run win
+/// probability, expected final floor, milestone probabilities), and in a fight
+/// the combat head.
 fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
     let mut e = Map::new();
-    // No head reads the run's win probability: left null rather than invented.
-    e.insert("p_run".into(), Value::Null);
+    if let Some(surv) = read.out.survival() {
+        e.insert("p_run".into(), r4(surv.milestones[3]));
+        e.insert(
+            "expected_floor".into(),
+            json!(py::round(surv.expected_floor, 1)),
+        );
+        e.insert(
+            "milestones".into(),
+            json!({
+                "act1_boss": py::round(surv.milestones[0], 4),
+                "act2_boss": py::round(surv.milestones[1], 4),
+                "act3_boss1": py::round(surv.milestones[2], 4),
+                "win": py::round(surv.milestones[3], 4),
+            }),
+        );
+    } else {
+        // v3 models have no survival head: left null rather than invented.
+        e.insert("p_run".into(), Value::Null);
+    }
     // The value head reads an out-of-fight deck select on its own scale (the
     // reference host's frames there read -2 to -14 between screens at +2 to
     // +3): no expected value there, rather than a misleading one.

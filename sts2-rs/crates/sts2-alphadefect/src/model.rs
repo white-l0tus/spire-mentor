@@ -86,7 +86,26 @@ pub struct Output {
     /// Per candidate, the predicted change over the next ~12 steps:
     /// `[value, HP, enemy HP fraction, P(win) logit, P(lose)]` (a fight only).
     pub fh: Vec<[f32; 5]>,
+    /// Optional v4 survival head logits: `[4 milestones, 56 floor bins]`
+    /// (`[act1_boss, act2_boss, act3_boss1, win]` + death floor 0..54 + clear bin 55).
+    pub surv: Option<Vec<f32>>,
 }
+
+/// Decoded v4 survival-head predictions for the current position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurvivalRead {
+    /// Probability of clearing Act 1 boss, Act 2 boss, Act 3 first boss, and the run.
+    pub milestones: [f64; 4],
+    /// Expected final floor (`sum_{k=0..54} k * p_k + 48.0 * p_55`).
+    pub expected_floor: f64,
+}
+
+/// Number of milestone logits in `surv` (Act 1 boss, Act 2 boss, Act 3 boss 1, win).
+pub const SURV_MILESTONES: usize = 4;
+/// Number of floor distribution bins in `surv` (death floor 0..54 + clear bin 55).
+pub const SURV_BINS: usize = 56;
+/// Representative floor assigned to the clear bin (`SURV_BINS - 1`) in A10 full runs.
+const SURV_CLEAR_FLOOR: f64 = 48.0;
 
 impl Output {
     /// The policy: softmax over the candidates.
@@ -118,6 +137,40 @@ impl Output {
     #[must_use]
     pub fn p_fight(&self) -> f64 {
         1.0 / (1.0 + (-f64::from(self.aux[0])).exp())
+    }
+
+    /// Decode the optional v4 survival head into milestone probabilities and expected floor.
+    #[must_use]
+    pub fn survival(&self) -> Option<SurvivalRead> {
+        let surv = self.surv.as_deref()?;
+        if surv.len() != SURV_MILESTONES + SURV_BINS {
+            return None;
+        }
+        let sig = |x: f32| 1.0 / (1.0 + (-f64::from(x)).exp());
+        let milestones = [sig(surv[0]), sig(surv[1]), sig(surv[2]), sig(surv[3])];
+        let bins = &surv[SURV_MILESTONES..];
+        let m = bins.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f64> = bins.iter().map(|&x| f64::from(x - m).exp()).collect();
+        let z: f64 = exps.iter().sum();
+        if !z.is_finite() || z <= 0.0 {
+            return None;
+        }
+        let expected_floor = exps
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let floor = if i + 1 == SURV_BINS {
+                    SURV_CLEAR_FLOOR
+                } else {
+                    i as f64
+                };
+                (e / z) * floor
+            })
+            .sum();
+        Some(SurvivalRead {
+            milestones,
+            expected_floor,
+        })
     }
 }
 
@@ -523,11 +576,25 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
         ),
         None => (logits, fh.to_vec()),
     };
+    let surv = if out.len() >= 5 {
+        let s = view(4)?;
+        if s.len() != SURV_MILESTONES + SURV_BINS {
+            return Err(format!(
+                "model survival output shape: {} (expected {})",
+                s.len(),
+                SURV_MILESTONES + SURV_BINS
+            ));
+        }
+        Some(s)
+    } else {
+        None
+    };
     Ok(Output {
         logits,
         value,
         aux: [aux[0], aux[1]],
         fh,
+        surv,
     })
 }
 
@@ -539,7 +606,7 @@ mod dedup_tests {
     fn greedy_upgrade_copies() {
         let out = Output {
             logits: vec![f32::NEG_INFINITY, 0.9998, 0.99999, 1.0],
-            value: 0.0, aux: [0.0; 2], fh: vec![],
+            value: 0.0, aux: [0.0; 2], fh: vec![], surv: None,
         };
         assert_eq!(out.argmax(), 2);
     }
@@ -551,6 +618,7 @@ mod dedup_tests {
             value: 0.5,
             aux: [0.0; 2],
             fh: vec![],
+            surv: None,
         };
         // Batch: [A(miss), B(hit), A(miss dup), C(miss), C(miss dup), A(miss dup)]
         let keys = [(1, 10), (2, 20), (1, 10), (3, 30), (3, 30), (1, 10)];
@@ -561,12 +629,35 @@ mod dedup_tests {
 
         // All hits -> empty send
         let all_hit = vec![
-            Some(Output { logits: vec![0.0], value: 0.0, aux: [0.0; 2], fh: vec![] });
+            Some(Output { logits: vec![0.0], value: 0.0, aux: [0.0; 2], fh: vec![], surv: None });
             2
         ];
         let (u2, s2) = dedup_batch_misses(&[(1, 1), (1, 1)], &all_hit);
         assert!(u2.is_empty());
         assert!(s2.is_empty());
+    }
+
+    #[test]
+    fn survival_head_decodes_milestones_and_expected_floor() {
+        let mut surv = vec![-20.0f32; SURV_MILESTONES + SURV_BINS];
+        surv[0] = 2.0;   // act1_boss
+        surv[1] = 1.0;   // act2_boss
+        surv[2] = 0.0;   // act3_boss1 -> 0.5
+        surv[3] = -1.0;  // win
+        // Put equal mass on floor 30 and clear bin (55 -> 48.0): mean = 39.0.
+        surv[SURV_MILESTONES + 30] = 0.0;
+        surv[SURV_MILESTONES + SURV_BINS - 1] = 0.0;
+        let out = Output {
+            logits: vec![0.0],
+            value: 0.0,
+            aux: [0.0; 2],
+            fh: vec![],
+            surv: Some(surv),
+        };
+        let read = out.survival().expect("decoded survival");
+        assert!((read.milestones[2] - 0.5).abs() < 1e-6);
+        assert!(read.milestones[0] > read.milestones[1] && read.milestones[1] > read.milestones[2]);
+        assert!((read.expected_floor - 39.0).abs() < 1e-3);
     }
 
     #[test]
