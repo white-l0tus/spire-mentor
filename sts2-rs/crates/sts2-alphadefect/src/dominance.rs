@@ -2404,7 +2404,7 @@ mod tests {
         };
         // A played a Wah and a Cho this turn, B none.
         let mut a = fight();
-        let stamp = (a.turn_number(), true);
+        let stamp = (a.turn_stamp(), true);
         let f = sts2_core::fool::fool_mut(&mut a);
         f.melody.stamp = Some(stamp);
         f.melody.started = [1, 1, 0];

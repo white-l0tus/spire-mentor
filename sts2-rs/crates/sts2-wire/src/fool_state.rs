@@ -68,7 +68,7 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         stretch_last_start: _,
         encore_plays,
         last_finished_seq,
-        lullaby_round,
+        lullaby_turn,
         attacked_card,
         // Only non-empty while a Lost Lute auto-play's select is open; the
         // wire format does not carry mid-select listener walks.
@@ -103,7 +103,7 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         w.extend(slots.iter().map(|s| i64::from(*s)));
     }
     match stamp {
-        Some((round, player)) => w.extend([1, i64::from(*round), i64::from(*player)]),
+        Some((turn, player)) => w.extend([1, i64::from(turn.get()), i64::from(*player)]),
         None => w.extend([0, 0, 0]),
     }
     w.extend(finished.iter().map(|x| i64::from(*x)));
@@ -133,7 +133,7 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
     }
     w.push(i64::from(*encore_plays));
     w.push(i64::from(*last_finished_seq));
-    w.extend(opt(lullaby_round.map(i64::from)));
+    w.extend(opt(lullaby_turn.map(|t| i64::from(t.get()))));
     w.push(attacked_card.map_or(NONE, |c| card_ref(state, c)));
     w
 }
@@ -259,9 +259,9 @@ pub fn decode_with_attack(
         }
     }
     let stamped = r.flag()?;
-    let round = r.int::<u16>()?;
+    let turn = sts2_core::TurnStamp::new(r.int::<u16>()?);
     let player = r.flag()?;
-    f.melody.stamp = stamped.then_some((round, player));
+    f.melody.stamp = stamped.then_some((turn, player));
     for x in &mut f.melody.finished {
         *x = r.int()?;
     }
@@ -296,7 +296,7 @@ pub fn decode_with_attack(
     };
     f.encore_plays = r.int()?;
     f.last_finished_seq = r.int()?;
-    f.lullaby_round = r.opt()?;
+    f.lullaby_turn = r.opt::<u16>()?.map(sts2_core::TurnStamp::new);
     f.attacked_card = card_of(state, r.next()?);
     if r.at != words.len() {
         return Err(format!("{} trailing words", words.len() - r.at));

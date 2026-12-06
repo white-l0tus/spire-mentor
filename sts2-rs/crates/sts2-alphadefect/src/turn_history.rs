@@ -148,7 +148,7 @@ pub fn seed_from(fight: &mut CombatState, block: &Block, enemies: &[Value]) {
         let cards =
             u8::try_from(stat(4, 11).unwrap_or(0.0).max(0.0).round() as i64).unwrap_or(u8::MAX);
         if notes.iter().any(|n| *n) || cards > 0 || fight.player.fool.is_some() {
-            let stamp = (fight.turn_number(), fight.side == Side::Player);
+            let stamp = (fight.turn_stamp(), fight.side == Side::Player);
             let f = sts2_core::fool::fool_mut(fight);
             if f.melody.stamp != Some(stamp) {
                 f.melody = MelodyTurn {

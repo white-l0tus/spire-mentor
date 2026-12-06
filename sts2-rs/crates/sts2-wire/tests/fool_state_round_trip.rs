@@ -37,7 +37,7 @@ fn fool_state_round_trips() {
         ],
         impaled: smallvec![(enemy, smallvec![1, 0])],
         melody: MelodyTurn {
-            stamp: Some((round, true)),
+            stamp: Some((sts2_core::TurnStamp::new(round), true)),
             finished: [1, 2, 0],
             melody_cards_finished: 2,
             started: [1, 2, 1],
@@ -50,7 +50,7 @@ fn fool_state_round_trips() {
         stretch_last_start: 0,
         encore_plays: 2,
         last_finished_seq: 6,
-        lullaby_round: Some(round),
+        lullaby_turn: Some(sts2_core::TurnStamp::new(round)),
         attacked_card: Some(card),
         deferred_walks: smallvec![],
     };

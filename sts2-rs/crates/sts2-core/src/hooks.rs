@@ -57,6 +57,7 @@ use crate::relic_effects::channels::{
     fold_if_live, relic_channel_live, relic_guarded_channel_live, GuardedChannel, PlannedChannel,
 };
 use crate::calc::CardSource;
+use crate::turn_clock::SideGuard;
 use crate::{CardUid, CombatState, CreatureUid, PowerKind, PowerUid, RelicUid, Side};
 use smallvec::SmallVec;
 
@@ -6998,6 +6999,102 @@ fn regen_tick_effects(
     effects
 }
 
+/// The [`SideGuard`] each power's `AfterTurnEnd` / `AfterSideTurnEnd`
+/// override applies before its body (plan §3.4 "가드 등록"; audit C-1).
+/// [`SideGuard::Participant`] is C#'s `side == Owner.Side` /
+/// `participants.Contains(Owner)` test ([`is_turn_end_participant`]).
+/// Kinds not listed guard inside their arm (Cho Barbs: the other side;
+/// Amnesia: not the enemy side; Lagavulin Matriarch Dominion: the player
+/// side) or not at all.
+#[must_use]
+pub fn after_turn_end_guard(kind: PowerKind, version: crate::GameVersion) -> SideGuard {
+    match kind {
+        PowerKind::Quietus
+        | PowerKind::Encore
+        | PowerKind::KiVerse
+        | PowerKind::ShowOff
+        | PowerKind::InsatiableDominion
+        | PowerKind::Rebound
+        | PowerKind::SetupStrike
+        | PowerKind::Monologue
+        | PowerKind::Conqueror
+        | PowerKind::Burst
+        | PowerKind::Shadowmeld
+        | PowerKind::DoubleDamage
+        | PowerKind::Flanking
+        | PowerKind::CorrosiveWave
+        | PowerKind::EscapeArtist
+        | PowerKind::HighVoltage
+        | PowerKind::Tender
+        | PowerKind::FlexPotion
+        | PowerKind::ReptileTrinket
+        | PowerKind::SpeedPotion
+        | PowerKind::Anticipate
+        | PowerKind::Hotfix
+        | PowerKind::Fade
+        | PowerKind::HyperbeamFocusDown
+        | PowerKind::Synchronize
+        | PowerKind::HelicalDart
+        | PowerKind::CrushUnder
+        | PowerKind::DyingStar
+        | PowerKind::EnfeeblingTouch
+        | PowerKind::MonarchsGazeStrengthDown
+        | PowerKind::Coordinate
+        | PowerKind::FeedingFrenzy
+        | PowerKind::PiercingWail
+        | PowerKind::DarkShackles
+        | PowerKind::ShacklingPotion
+        | PowerKind::FocusedStrike
+        | PowerKind::ManglePower
+        | PowerKind::Territorial
+        | PowerKind::Constrict
+        | PowerKind::Demise
+        | PowerKind::Disintegration
+        | PowerKind::Tangled
+        | PowerKind::Ringing
+        | PowerKind::BorrowedTime
+        | PowerKind::SicEmPower
+        | PowerKind::Debilitate
+        | PowerKind::Juggling
+        | PowerKind::OneTwoPunch
+        | PowerKind::Rage
+        | PowerKind::RetainHand
+        | PowerKind::Knockdown
+        | PowerKind::Duplication
+        | PowerKind::Ritual
+        | PowerKind::Regen
+        | PowerKind::Shrink
+        | PowerKind::Panache => SideGuard::Participant,
+        // v0.113.1 / v0.114.0 `AfterSideTurnEnd` added the participant guard
+        // (Strangle 003224; audit C-1 No Draw, No Energy Gain); the older
+        // `AfterTurnEnd` removed the power at the first turn end.
+        PowerKind::Strangle | PowerKind::NoDraw | PowerKind::NoEnergyGain
+            if version >= crate::GameVersion::V0_113_0 =>
+        {
+            SideGuard::Participant
+        }
+        _ => SideGuard::Always,
+    }
+}
+
+/// Whether `guard` admits `owner` at the turn end `ctx`.
+#[inline]
+fn turn_end_guard_admits(
+    state: &CombatState,
+    guard: SideGuard,
+    owner: CreatureRef,
+    ctx: &TurnSideCtx,
+) -> bool {
+    match guard {
+        SideGuard::Participant => is_turn_end_participant(state, owner, ctx),
+        other => other.admits(
+            creature_ref_side(owner),
+            ctx.side,
+            is_turn_end_participant(state, owner, ctx),
+        ),
+    }
+}
+
 /// Per-listener `after_turn_end` dispatch. Returns
 /// `Option<SmallVec<[Effect; 2]>>` (bead `sts2-rs-6ynt.6.1`) so
 /// temporary-strength family powers (SetupStrike / ManglePower) can emit
@@ -7034,14 +7131,23 @@ pub fn after_turn_end(
         return None;
     };
     let power = state.powers.get_by_id(uid.0)?;
+    // Phase 2.4 (plan §3.4): the participant guard is part of the kind's
+    // registration ([`after_turn_end_guard`]), applied here before any arm,
+    // so an arm cannot forget it. `guarded_owner` is the owner it resolved.
+    let guarded_owner = match after_turn_end_guard(power.kind, state.game_version) {
+        SideGuard::Always => None,
+        guard => {
+            let owner = owner_of_listener(state, listener)?;
+            if !turn_end_guard_admits(state, guard, owner, ctx) {
+                return None;
+            }
+            Some(owner)
+        }
+    };
     match power.kind {
         // v0.113.0 Fool one-turn powers: removed when the owner's side turn
         // ends (`participants.Contains(Owner)`).
         PowerKind::Quietus | PowerKind::Encore | PowerKind::KiVerse | PowerKind::ShowOff => {
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7127,10 +7233,7 @@ pub fn after_turn_end(
         // damage (`DamageVar(Unpowered)`, refreshed each player turn start),
         // which block absorbs. `Amount` stays 1.
         PowerKind::InsatiableDominion => {
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             effects.push(Effect::DealHpLoss {
                 dealer: owner,
@@ -7180,10 +7283,6 @@ pub fn after_turn_end(
             //
             // No `Flash()` on this arm: `ReboundPower` calls it only from
             // `AfterModifyingCardPlayResultPileOrPosition` (GH #637).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7191,10 +7290,7 @@ pub fn after_turn_end(
         PowerKind::SetupStrike => {
             // Python: `if side == owner.side: owner.apply_power(STRENGTH, -self.amount);
             // owner.powers.pop(self.power_id, None)`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7228,10 +7324,7 @@ pub fn after_turn_end(
             // accumulated buff. `counter` holds `StrengthApplied` (bumped per
             // owner-owned card in `dispatch_after_card_played`). Body in
             // `powers::regent::monologue_strength_undo_on_turn_end`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             let undo =
                 crate::powers::regent::monologue_strength_undo_on_turn_end(power.counter, true);
@@ -7254,10 +7347,6 @@ pub fn after_turn_end(
             // (enemy's) side turn and is removed when the counter reaches 0.
             // Bead: Regent parity (jxz.2 turn-cycle). Body in
             // `powers::regent::conqueror_tick_on_turn_end`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             if crate::powers::regent::conqueror_tick_on_turn_end(power.amount, true) <= 0 {
                 effects.push(Effect::RemovePower { listener });
@@ -7291,10 +7380,6 @@ pub fn after_turn_end(
             // skill-duplication stack is cleared so it cannot dangle into the
             // next turn. Player-owned. The duplication itself is handled in
             // `modify_card_play_count` / `after_modifying_card_play_count`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7304,10 +7389,6 @@ pub fn after_turn_end(
             // the owner's side turn end, remove itself. Player-owned, so it
             // never persists past the turn it was played — closing the
             // dangling-power divergence (`player.powers.len` cs1/rs2).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7319,10 +7400,6 @@ pub fn after_turn_end(
             // duration counter down and remove at 0. With the usual Amount==1
             // (one ShadowStep), the buff lasts exactly the turn it was converted
             // in (from `ShadowStepPower` at that turn's start).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             if power.amount <= 1 {
                 effects.push(Effect::RemovePower { listener });
@@ -7352,10 +7429,6 @@ pub fn after_turn_end(
             // through the player's turn and self-removes at the enemy's turn
             // end — owner-side gated like SetupStrike. Without this the
             // observable FlankingPower lingers (monsters[N].powers.len cs0/rs1).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7367,10 +7440,6 @@ pub fn after_turn_end(
             // (the per-draw application lives in
             // `invoke_card_drawn_for_newly_drawn`); removes itself at the
             // player's turn end. Silent's CorrosiveWave.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -7382,10 +7451,6 @@ pub fn after_turn_end(
             // a cosmetic with no state change). ThievingHopper spawns with
             // EscapeArtist(5) and ticks 5→4 at the end of its first turn.
             // Bead `sts2-rs-ybtmu`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             if power.amount > 1 {
                 let mut effects = SmallVec::new();
                 effects.push(Effect::DecrementPowerAmount {
@@ -7405,10 +7470,7 @@ pub fn after_turn_end(
             // fabricated (it spawns mid-enemy-turn, so the same turn's
             // `after_turn_end(Enemy)` walk already sees the power). Bead
             // `sts2-rs-z4jsg`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `HighVoltagePower.cs:25` flashes unconditionally inside
             // `participants.Contains(base.Owner)` — BEFORE the `Apply<Strength>`
@@ -7579,10 +7641,7 @@ pub fn after_turn_end(
             // instance created during the turn, landing it back at its base
             // (an exact-0 result is pruned by that arm). Bead `sts2-rs-ybtmu`
             // (Group C).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let restore = power.counter;
             if restore == 0 {
                 return None;
@@ -7610,10 +7669,7 @@ pub fn after_turn_end(
             // to revert the silent +amount Strength fold registered at
             // potion-drink time (`drink_flex_potion`). Mirrors the
             // SetupStrike pattern above. Bead `sts2-rs-97fkc`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7648,10 +7704,7 @@ pub fn after_turn_end(
             // +amount Strength fold registered at potion-use time
             // (`listener_reptile_trinket`). Mirrors the FlexPotion arm
             // above. Bead `sts2-rs-ji7m7`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7685,10 +7738,7 @@ pub fn after_turn_end(
             // to revert the silent +amount Dexterity fold registered at
             // potion-drink time (`drink_speed_potion`). Mirrors the
             // FlexPotion arm above. Bead `sts2-rs-3unld`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryDexterityPower.cs:173` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7722,10 +7772,7 @@ pub fn after_turn_end(
             // +amount Dexterity fold registered at card-play time
             // (`play_anticipate`). Same shape as the SpeedPotion arm
             // above. Bead `sts2-rs-a5y3i`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryDexterityPower.cs:173` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7759,10 +7806,7 @@ pub fn after_turn_end(
             // card-play time (`play_hotfix`). Same shape as the
             // SpeedPotion / Anticipate arms but routes through Focus.
             // Bead `sts2-rs-ko4nm`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryFocusPower.cs:173` flashes here — inherited from
             // the abstract base, same shape as the `Coordinate` arm's
@@ -7798,10 +7842,7 @@ pub fn after_turn_end(
             // gives back `+Amount` Focus. As with Anticipate / Hotfix the
             // applier stamps the attribute itself (`BeforeApplied`); this arm
             // is only the turn-end revert. Both kinds exist only in v0.111.0.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let (attribute, revert) = if power.kind == PowerKind::Fade {
                 (PowerKind::Dexterity, -power.amount)
             } else {
@@ -7853,10 +7894,7 @@ pub fn after_turn_end(
             // `IsPositive=true`) — folds +amount Focus on apply,
             // reverts -amount Focus at owner-side AfterTurnEnd.
             // Bead `sts2-rs-tgnb1`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryFocusPower.cs:173` flashes here — inherited from
             // the abstract base; the flash carries `Synchronize`.
@@ -7881,10 +7919,7 @@ pub fn after_turn_end(
             // C# `HelicalDartPower : TemporaryDexterityPower` (default
             // `IsPositive=true`) — folds +amount Dex on apply, reverts
             // -amount Dex at owner-side AfterTurnEnd. Bead `sts2-rs-i09du`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryDexterityPower.cs:173` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7916,10 +7951,7 @@ pub fn after_turn_end(
             // `IsPositive=false` — folds -amount Strength on apply,
             // reverts +amount Strength at owner-side AfterTurnEnd.
             // Bead `sts2-rs-na2z4`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7952,10 +7984,7 @@ pub fn after_turn_end(
             // reverts +amount Strength at owner-side AfterTurnEnd.
             // Supersedes the unused `dying_star_strength_delta_on_turn_end`
             // helper in powers/regent.rs. Bead `sts2-rs-na2z4`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -7987,10 +8016,7 @@ pub fn after_turn_end(
             // `IsPositive=false` — folds -amount Strength on apply,
             // reverts +amount Strength at owner-side AfterTurnEnd.
             // Bead `sts2-rs-g4ekc`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8024,10 +8050,7 @@ pub fn after_turn_end(
             // `+amount` Strength revert + self-removal happens here at the
             // owner-(target-)side turn end. Mirrors the EnfeeblingTouch arm.
             // Bead: Regent parity (jxz.2).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8059,10 +8082,7 @@ pub fn after_turn_end(
             // `IsPositive=true`) — folds +amount Strength on apply,
             // reverts -amount Strength at owner-side AfterTurnEnd.
             // Bead `sts2-rs-5cry8`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8094,10 +8114,7 @@ pub fn after_turn_end(
             // `IsPositive=true`) — folds +amount Strength on apply,
             // reverts -amount Strength at owner-side AfterTurnEnd.
             // Bead `sts2-rs-ay9kr`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8130,10 +8147,7 @@ pub fn after_turn_end(
             // BeforeApplied (via signed-helper in play_piercing_wail);
             // at owner-side AfterTurnEnd, removes the power and applies
             // +amount Strength to revert. Bead `sts2-rs-jtju7`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8166,10 +8180,7 @@ pub fn after_turn_end(
             // BeforeApplied; at owner-side AfterTurnEnd, removes the
             // power and applies +amount Strength to revert.
             // Bead `sts2-rs-5aack`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8202,10 +8213,7 @@ pub fn after_turn_end(
             // BeforeApplied; at owner-side AfterTurnEnd, removes the
             // power and applies +amount Strength to revert.
             // Bead `sts2-rs-zt05u`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryStrengthPower.cs:177` calls `Flash()` here — inside
             // `participants.Contains(Owner)`, before the `PowerCmd.Remove` and
@@ -8235,10 +8243,7 @@ pub fn after_turn_end(
         PowerKind::FocusedStrike => {
             // C# `FocusedStrikePower : TemporaryFocusPower` — same
             // turn-end revert shape as Hotfix. Bead `sts2-rs-55zqz`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TemporaryFocusPower.cs:173` flashes here — inherited from
             // the abstract base; the flash carries `FocusedStrike`.
@@ -8280,10 +8285,7 @@ pub fn after_turn_end(
             // Strength as expected). Adding RemovePower incorrectly erases
             // pre-existing positive Strength from enemies that had it before
             // Mangle was played (e.g. FrogKnight after FOR_THE_QUEEN).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             if power.amount == 0 {
                 return None;
             }
@@ -8336,10 +8338,7 @@ pub fn after_turn_end(
             // instance PERSISTS (no decrement, unlike SetupStrike/Mangle), so
             // a 1-stack Territorial ramps the owner +1 Strength every turn.
             // Sole source at this pin is Byrdonis (on-spawn Territorial(1)).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TerritorialPower.cs:25` flashes unconditionally inside
             // `participants.Contains(base.Owner)` — before the Strength
@@ -8371,10 +8370,7 @@ pub fn after_turn_end(
             // only via AfterDeath when the applier dies — not modeled at this
             // pin; the SlitheringStrangler is the only source and is typically
             // alive across a short combat).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             if power.amount <= 0 {
                 return None;
             }
@@ -8395,10 +8391,7 @@ pub fn after_turn_end(
             // arm but UNBLOCKABLE|UNPOWERED (ignores block, like Poison). It
             // is a Counter stack and never decrements. Round-6 PowderedDemise:
             // monster retained 112 HP instead of 103 (a missing 9 tick).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `DemisePower.cs:23` flashes unconditionally inside
             // `participants.Contains(base.Owner)` — before the Damage call,
@@ -8432,10 +8425,7 @@ pub fn after_turn_end(
             // walks after the relic bus. Applied to the player by KnowledgeDemon's
             // CURSE_OF_KNOWLEDGE (the headless harness's index-0 card pick
             // is always Disintegration). Bead `sts2-rs-ybtmu`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             if power.amount <= 0 {
                 return None;
             }
@@ -8456,11 +8446,6 @@ pub fn after_turn_end(
         PowerKind::Strangle => {
             // v0.113.1 and v0.114.0 StranglePower.AfterSideTurnEnd remove
             // the power only when the afflicted creature participated.
-            if state.game_version >= crate::GameVersion::V0_113_0
-                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
-            {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8474,10 +8459,7 @@ pub fn after_turn_end(
             // cards for their next turn (via the `modify_card_cost` arm),
             // then removes itself at the player's turn end. `AfterRemoved`
             // (clearing the Entangled cards) runs inside `Effect::RemovePower`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `TangledPower.cs:44` flashes inside this same guard, before
             // the self-remove.
@@ -8501,10 +8483,7 @@ pub fn after_turn_end(
             // player.powers had a lingering RINGING vs C#). The per-card Ringing
             // affliction is not parity-tracked, so a plain RemovePower suffices
             // (mirrors the Tangled arm above). Bead `sts2-rs-ringing-eot`.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             // C# `RingingPower.cs:46` flashes inside this same guard, before
             // the self-remove.
@@ -8524,10 +8503,6 @@ pub fn after_turn_end(
             // +1-cost surcharge (see the `modify_card_cost` arm) lasts only the
             // turn it was played, so the power removes itself at the owner's
             // (player's) turn end. Mirrors the Tangled removal above.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8540,10 +8515,6 @@ pub fn after_turn_end(
             // — it removes itself at the end of the enemy's turn (the Osty-hit
             // summon trigger lives in `dispatch_after_damage_given`). Mirrors
             // the Tangled / BorrowedTime owner-side removal above.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8585,10 +8556,6 @@ pub fn after_turn_end(
             // `ShouldRemoveDueToAmount`). The Vulnerable/Weak amplification (see
             // the `modify_damage_multiplicative` arms) only checks presence, so a
             // depleted Debilitate stops amplifying once removed.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             if power.amount <= 0 {
                 return None;
             }
@@ -8602,10 +8569,6 @@ pub fn after_turn_end(
         PowerKind::Juggling => {
             // Python `JugglingPower.after_turn_end`: reset attacks-played
             // counter on owner-side turn end.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             if power.counter == 0 {
                 return None;
             }
@@ -8619,10 +8582,6 @@ pub fn after_turn_end(
             // `if side == owner.side: owner.powers.pop(self.power_id, None)`.
             // Power is single-turn — remove on owner-side turn end so it
             // does not leak into the next turn's first Attack.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8633,10 +8592,6 @@ pub fn after_turn_end(
             // `if side == owner.side: owner.powers.pop(self.power_id, None)`.
             // Rage is single-turn — without removal it persists across
             // turns and grants block on every attack played forever.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8685,11 +8640,6 @@ pub fn after_turn_end(
             // participated in the ending turn (audit C-1, same version gate as
             // Strangle): one applied during the enemy turn lasts the player's
             // next turn.
-            if state.game_version >= crate::GameVersion::V0_113_0
-                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
-            {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8700,11 +8650,6 @@ pub fn after_turn_end(
             // guard. ExpectAFight's single-turn "no energy gain" debuff.
             // v0.113.1 / v0.114.0 `NoEnergyGainPower.AfterSideTurnEnd`
             // (NoEnergyGainPower.cs:34-40) adds the participant guard (C-1).
-            if state.game_version >= crate::GameVersion::V0_113_0
-                && !is_turn_end_participant(state, owner_of_listener(state, listener)?, ctx)
-            {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8718,10 +8663,6 @@ pub fn after_turn_end(
             // `DecrementPowerAmount`). The flush gate in
             // `end_player_turn_phase_two` reads the still-positive amount
             // BEFORE this decrement fires (flush precedes `after_turn_end`).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::DecrementPowerAmount {
                 listener,
@@ -8748,10 +8689,6 @@ pub fn after_turn_end(
             // q6bix F-A. C# `KnockdownPower.AfterTurnEnd` (KnockdownPower.cs:50-55):
             // `if side == Owner.Side { PowerCmd.Remove(this); }`. Single-turn
             // debuff applied to a monster; removed at the monster's turn end.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8761,10 +8698,6 @@ pub fn after_turn_end(
             // (DuplicationPower.cs:30-35): `if side == Owner.Side {
             // PowerCmd.Remove(this); }`. Duplicator potion's "play next card
             // twice" — removed at owner turn end.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
             Some(effects)
@@ -8787,10 +8720,7 @@ pub fn after_turn_end(
             // The guard is `participants.Contains(Owner)`
             // (v0.113.0 RitualPower.cs:51): an enemy added during the enemy
             // `BeforeSideTurnEnd` keeps its skip for the next enemy turn end.
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             let mut effects = SmallVec::new();
             if power.skip_next_tick {
                 // Consume the just-applied-by-enemy flag (no Strength this
@@ -8830,10 +8760,7 @@ pub fn after_turn_end(
             if state.game_version >= crate::GameVersion::V0_111_0 {
                 return None;
             }
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
+            let owner = guarded_owner?;
             Some(
                 regen_tick_effects(state, listener, owner, power.amount)
                     .into_iter()
@@ -8880,10 +8807,6 @@ pub fn after_turn_end(
             if power.amount < 0 {
                 return None;
             }
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             let mut effects = SmallVec::new();
             effects.push(Effect::DecrementPowerAmount {
                 listener,
@@ -8901,10 +8824,6 @@ pub fn after_turn_end(
             // CardsLeft (bead `sts2-rs-5jgpx`); skip if already at 5 or -1
             // (initial state — owner played Panache card but hasn't gotten any
             // further `AfterCardPlayed` calls yet).
-            let owner = owner_of_listener(state, listener)?;
-            if !is_turn_end_participant(state, owner, ctx) {
-                return None;
-            }
             // counter == 5 → already at max, no-op; counter == -1 → initial
             // state, set to 5 so the turn-reset takes effect.
             if power.counter == 5 {

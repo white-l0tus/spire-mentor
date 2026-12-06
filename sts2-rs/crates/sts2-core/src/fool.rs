@@ -69,7 +69,7 @@ impl ArrowSlot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MelodyTurn {
     /// `(player turn number, side == Player)` the tallies belong to; `None` = empty.
-    pub stamp: Option<(u16, bool)>,
+    pub stamp: Option<(crate::TurnStamp, bool)>,
     /// Finished plays this turn per note, index [`note_index`].
     pub finished: [u8; 3],
     /// Finished plays this turn carrying any note.
@@ -121,7 +121,7 @@ pub struct FoolState {
     /// `AfterCardPlayed` listeners see.
     pub last_finished_seq: u32,
     /// `LullabyPower.ProccdThisTurn`, as the player turn it fired in.
-    pub lullaby_round: Option<u16>,
+    pub lullaby_turn: Option<crate::TurnStamp>,
     /// The card whose current play has begun an arrow attack command (see
     /// [`attack_skipped`]); cleared at every play start.
     pub attacked_card: Option<CardUid>,
@@ -844,8 +844,8 @@ fn after_arrow_dislodged(state: &mut CombatState, source: Option<CardUid>) {
 
 // ───────────────────────────── melody ─────────────────────────────
 
-fn turn_stamp(state: &CombatState) -> (u16, bool) {
-    (state.turn_number(), state.side == Side::Player)
+fn turn_stamp(state: &CombatState) -> (crate::TurnStamp, bool) {
+    (state.turn_stamp(), state.side == Side::Player)
 }
 
 fn melody_now(state: &CombatState) -> Option<&MelodyTurn> {
@@ -1122,7 +1122,7 @@ pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     latches.quietus.hash(h);
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);
-    f.lullaby_round.hash(h);
+    f.lullaby_turn.hash(h);
     (if normalize_closed && f.open_plays.is_empty() {
         None
     } else {
@@ -1544,12 +1544,12 @@ pub(crate) fn after_card_played_power_for(
         // `LullabyPower`: once per turn, after all three notes were played →
         // Amount unpowered block.
         PowerKind::Lullaby => {
-            let round = state.turn_number();
+            let turn = state.turn_stamp();
             if !state.is_over
-                && fool(state).is_some_and(|f| f.lullaby_round != Some(round))
+                && fool(state).is_some_and(|f| f.lullaby_turn != Some(turn))
                 && melodies_this_turn(state) == 3
             {
-                fool_mut(state).lullaby_round = Some(round);
+                fool_mut(state).lullaby_turn = Some(turn);
                 crate::card_effects::gain_block_player_unpowered(state, amount);
             }
         }
@@ -1606,8 +1606,8 @@ pub(crate) fn after_card_played_power_for(
 /// played this turn, it counts as having fired.
 pub fn lullaby_after_applied(state: &mut CombatState) {
     if enabled(state) && melodies_this_turn(state) == 3 {
-        let round = state.turn_number();
-        fool_mut(state).lullaby_round = Some(round);
+        let turn = state.turn_stamp();
+        fool_mut(state).lullaby_turn = Some(turn);
     }
 }
 

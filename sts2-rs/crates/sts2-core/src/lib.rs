@@ -72,6 +72,9 @@ pub mod calc;
 pub mod host_profile;
 /// Phase 2 execution kernel: frame stack and driver (plan §3.1).
 pub mod exec;
+/// Turn clock, typed round / turn stamps and side guards (plan §3.4).
+pub mod turn_clock;
+pub use turn_clock::{RoundStamp, SideGuard, TurnClock, TurnStamp};
 pub(crate) use exec::DrawStep;
 pub use host_profile::{ExecDrive, HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
 
