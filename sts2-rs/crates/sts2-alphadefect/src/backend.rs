@@ -40,7 +40,7 @@ use crate::model::{Model, Output};
 /// `advice.model` and the note follow it).
 macro_rules! model_version {
     () => {
-        "v36500"
+        "v4_v5000"
     };
 }
 /// The model's version label (`v36500`).
