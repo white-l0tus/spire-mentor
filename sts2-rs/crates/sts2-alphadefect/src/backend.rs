@@ -35,6 +35,7 @@ use sts2_core::run_manager::{RunAction, RunManager};
 use sts2_core::GameVersion;
 
 use crate::model::{Model, Output};
+use crate::roster::Roster;
 
 /// The model's version: the one place a model swap changes (the file name,
 /// `advice.model` and the note follow it).
@@ -1143,6 +1144,20 @@ impl AlphaDefect {
         enter_live_combat(&mut rm, fight, state, room);
         let (pick, read) = self.read_fight(model, t, state, &mut rm, room)?;
         t.snap_fight(&rm, state);
+        // The board can leave a dead enemy out where the fight keeps its
+        // slot (a mirror's carried fight): the answer is worked out on the
+        // board in slot order, so a move's `target_index` is its engine
+        // slot and every label names that slot's enemy, and its targets go
+        // back to the board's numbering last.
+        let roster = rm
+            .combat
+            .as_ref()
+            .and_then(|c| Roster::of(c, py::list(state, "enemies")));
+        let slotted = roster
+            .as_ref()
+            .zip(rm.combat.as_ref())
+            .map(|(r, c)| r.engine_board(state, c));
+        let state = slotted.as_ref().unwrap_or(state);
         let advice = sts2_advisor::combat_advice::instinct_combat_advice(&pick, state, &wire)
             .map_err(unavailable)?;
         let mut advice = tag(advice, Some(&read), state, true);
@@ -1232,6 +1247,9 @@ impl AlphaDefect {
             );
         }
         advice["timing_ms"] = timing;
+        if let Some(r) = &roster {
+            r.retarget(&mut advice);
+        }
         Ok(advice)
     }
 }
@@ -2830,7 +2848,20 @@ impl AlphaDefect {
                 )));
             }
         }
-        let source_target = get(state, "source_target_index").as_u64();
+        // The board's index of the opener's target, as the fight's slot.
+        let roster = snap
+            .rm
+            .combat
+            .as_ref()
+            .and_then(|c| Roster::of(c, py::list(&snap.board, "enemies")));
+        let source_target = get(state, "source_target_index").as_u64().map(|j| {
+            roster
+                .as_ref()
+                .zip(usize::try_from(j).ok())
+                .and_then(|(r, j)| r.slot(j))
+                .and_then(|i| u64::try_from(i).ok())
+                .unwrap_or(j)
+        });
         Self::replay_opener(snap, want, source, source_target, embedded)
     }
 
@@ -3502,6 +3533,122 @@ mod tests {
             assert!(AlphaDefect::replay_opener(&snap, &want, Some("STRIKEFOOL"), None, &board)
                 .is_err());
         }
+    }
+
+    /// The Lost and Forgotten after The Lost died: the mirror's carried
+    /// fight keeps The Lost's slot (slot 0, dead), the game's board lists
+    /// The Forgotten alone (index 0). The engine aims every move at slot 1;
+    /// the answer aims at the board's 0 and names The Forgotten.
+    #[test]
+    fn a_target_past_a_dead_enemy_is_the_boards_index() {
+        use crate::replay::Taken;
+        use sts2_advisor::instinct_combat::combat_fight_remapped;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        sts2_advisor::serve::install_engine();
+        let enemy = |id: &str, name: &str, hp: i64, combat_id: i64| {
+            json!({"id": id, "name": name, "hp": hp, "max_hp": 60, "block": 0,
+                   "is_alive": true, "powers": [],
+                   "intents": [{"intent_type": "Attack", "damage": 6, "hits": 1}],
+                   "combat_id": combat_id})
+        };
+        let lost = enemy("THE_LOST", "사라진 자", 20, 1);
+        let forgotten = enemy("THE_FORGOTTEN", "잊힌 자", 45, 2);
+        let full = fixture_board(json!([lost, forgotten]));
+        let (mut fight, _, _) =
+            combat_fight_remapped(&full, &RecommendConfig::default(), None).expect("a fight");
+        assert_eq!(fight.enemy_uids.len(), 2);
+        let dead = fight.enemy_uids[0];
+        let c = fight
+            .creatures
+            .iter_mut()
+            .find(|c| c.id == dead.0)
+            .expect("The Lost");
+        c.current_hp = 0;
+        c.intent = None;
+        let board = fixture_board(json!([forgotten]));
+        let (_, wire, _) =
+            combat_fight_remapped(&board, &RecommendConfig::default(), None).expect("a fight");
+        let snap = read_board(&board, Some(fight));
+        let st = snap.rm.combat.as_ref().expect("the fight");
+        assert_eq!(st.enemy_uids.len(), 2, "the dead enemy keeps its slot");
+
+        let roster = Roster::of(st, py::list(&board, "enemies")).expect("the numberings part");
+        assert_eq!(roster.board_index(0), None);
+        assert_eq!(roster.board_index(1), Some(0));
+        assert_eq!(roster.slot(0), Some(1));
+        // A board as long as the fight numbers as the fight does.
+        assert_eq!(Roster::of(st, py::list(&full, "enemies")), None);
+
+        // The model's pick: the first aimed play (the engine aims at slot 1).
+        let actions = snap.host.actions().to_vec();
+        let aimed: Vec<usize> = (0..actions.len())
+            .filter(|&i| matches!(actions[i], RunAction::PlayCard { target: Some(_), .. }))
+            .collect();
+        assert!(!aimed.is_empty(), "an aimed play");
+        assert!(aimed
+            .iter()
+            .all(|&i| matches!(actions[i], RunAction::PlayCard { target: Some(1), .. })));
+        let n = actions.len();
+        let probs: Vec<f64> = (0..n)
+            .map(|i| if i == aimed[0] { 0.5 } else { 0.5 / (n - 1) as f64 })
+            .collect();
+        let classes: Vec<Value> = actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                json!({"class": i, "actions": [combat_form(&sts2_wire::emit::run_action_to_value(a))]})
+            })
+            .collect();
+        let pick = Pick {
+            decision: json!({"decision_type": "COMBAT_TURN", "is_combat": true, "classes": classes}),
+            probs,
+            best: aimed[0],
+            ms: 0.0,
+            extra: Vec::new(),
+        };
+        // Before: the slot went out as the board's index, past its end.
+        let old = sts2_advisor::combat_advice::instinct_combat_advice(&pick, &board, &wire)
+            .expect("an answer");
+        assert_eq!(old["best"]["target_index"], json!(1));
+        assert!(!old["best"]["label"].as_str().unwrap_or("").contains("잊힌 자"));
+
+        // As `AlphaDefect::combat` answers: on the board in slot order, a
+        // rule's plan step too, then the targets turned back.
+        let slotted = roster.engine_board(&board, st);
+        let mut advice =
+            sts2_advisor::combat_advice::instinct_combat_advice(&pick, &slotted, &wire)
+                .expect("an answer");
+        let RunAction::PlayCard { hand_idx, .. } = actions[aimed[0]] else {
+            unreachable!()
+        };
+        let uid = st.player.hand[hand_idx];
+        let (steps, _) = rule_steps(
+            st,
+            &wire,
+            &slotted,
+            &[Taken::Play {
+                uid,
+                target: Some(1),
+            }],
+            false,
+        )
+        .expect("a plan step");
+        advice["plan"] = Value::Array(steps);
+        roster.retarget(&mut advice);
+        assert_eq!(advice["best"]["target_index"], json!(0));
+        let named = |v: &Value| v["label"].as_str().unwrap_or("").ends_with("→ 잊힌 자");
+        assert!(named(&advice["best"]), "{}", advice["best"]);
+        let mut seen = 0;
+        for o in py::list(&advice, "options") {
+            if !o["target_index"].is_null() {
+                assert_eq!(o["target_index"], json!(0), "{o}");
+                assert!(named(o), "{o}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, aimed.len());
+        assert_eq!(advice["plan"][0]["target_index"], json!(0));
+        assert!(named(&advice["plan"][0]), "{}", advice["plan"][0]);
     }
 
     #[test]

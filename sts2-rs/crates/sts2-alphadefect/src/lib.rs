@@ -42,6 +42,7 @@ pub mod potion_order;
 #[cfg(unix)]
 pub mod remote;
 pub mod replay;
+pub mod roster;
 pub mod rule_next_lethal;
 pub mod rule_noop_select;
 pub mod rule_overblock;
