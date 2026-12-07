@@ -115,6 +115,7 @@ identical everywhere.
 | `is_upgradable` | bool | Whether another upgrade is available. |
 | `is_removable` | bool | `CardModel.IsRemovable` (`!Keywords.Contains(Eternal)`) -- the game's own verdict on whether the card can appear on a removal screen, which is the ONLY filter `CardSelectCmd.FromDeckForRemoval` applies. Clients building a per-deck-card removal action set must use this rather than reconstructing it from the id plus `enchantment`: the keyword set it reads is not otherwise on the wire (GH #592). |
 | `upgraded` | bool | **Only present (as `true`) if upgraded** -- legacy field, kept for backward compatibility; prefer `upgrade_level`. |
+| `uid` | int | **Only present for combat cards** (hand and the combat piles). The card's per-combat id in the game's `NetCombatCardDb` (numbered from 0 at `StartCombat`; a card that enters a pile later gets the next number), stable for the card's life in that combat and unique within it. Absent for deck / reward / shop cards and on game builds without the lookup. Direct Frame Bridge W0-3: lets a client name a combat card without its hand position. |
 | `exhaust` / `innate` / `retain` / `ethereal` | bool | Keyword flags (from `CardModel.Keywords`, which already folds in hook-granted keywords like Hex-applied Ethereal). |
 | `will_exhaust` | bool | `ExhaustOnNextPlay` -- a one-off exhaust flag independent of the `exhaust` keyword. |
 | `will_retain` | bool | `ShouldRetainThisTurn` -- single-turn retain, independent of the `retain` keyword. |

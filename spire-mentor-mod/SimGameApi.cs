@@ -65,6 +65,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.TestSupport;
@@ -111,6 +112,58 @@ internal static class SimGameApi
 
     private static readonly MethodInfo? SignalBegunMethod =
         typeof(PlayerChoiceContext).GetMethod("SignalPlayerChoiceBegun", Instance);
+
+    // A combat card's id in the game's NetCombatCardDb -- the per-combat
+    // number the game itself uses to name a card across the multiplayer
+    // sync (StartCombat numbers every card in every combat pile from 0 and
+    // numbers each card that enters a pile later). Direct Frame Bridge W0-3:
+    // the board carries it as `uid` so the advisor can name a card without a
+    // hand position. Looked up by name and bound once: a build whose
+    // TryGetCardId(CardModel, out uint) is missing or reshaped simply sends
+    // no uid (never a MissingMethodException at JIT time, never a guess).
+    private delegate bool TryGetCombatCardId(CardModel card, out uint id);
+
+    private static readonly TryGetCombatCardId? CombatCardIdLookup = BindCombatCardId();
+
+    private static TryGetCombatCardId? BindCombatCardId()
+    {
+        try
+        {
+            Type? db = typeof(CardModel).Assembly.GetType("MegaCrit.Sts2.Core.GameActions.Multiplayer.NetCombatCardDb");
+            object? instance = db?.GetProperty("Instance", Static)?.GetValue(null);
+            MethodInfo? method = db?.GetMethod(
+                "TryGetCardId", BindingFlags.Instance | BindingFlags.Public, null,
+                new[] { typeof(CardModel), typeof(uint).MakeByRefType() }, null);
+            return instance != null && method != null && method.ReturnType == typeof(bool)
+                ? (TryGetCombatCardId)method.CreateDelegate(typeof(TryGetCombatCardId), instance)
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The card's NetCombatCardDb id while it is a combat card (hand, draw,
+    /// discard, exhaust, play pile); null for deck, reward and shop cards,
+    /// canonical models, and builds without the lookup.
+    /// </summary>
+    public static uint? CombatCardUid(CardModel card)
+    {
+        if (CombatCardIdLookup == null || card.IsCanonical)
+        {
+            return null;
+        }
+        try
+        {
+            return CombatCardIdLookup(card, out uint id) ? id : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// <c>context.SignalPlayerChoiceBegun(...)</c> in the running build's

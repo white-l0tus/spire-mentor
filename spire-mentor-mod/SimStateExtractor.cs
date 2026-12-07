@@ -442,6 +442,14 @@ public static class SimStateExtractor
         if (card.IsUpgraded)
             data["upgraded"] = true;
 
+        // Direct Frame Bridge W0-3: the card's per-combat id (NetCombatCardDb),
+        // so the advisor can name a combat card without its hand position.
+        // Additive and present only for combat cards (hand and combat piles);
+        // deck / reward / shop cards and builds without the lookup omit it,
+        // exactly as before. See SimGameApi.CombatCardUid.
+        if (SimGameApi.CombatCardUid(card) is uint uid)
+            data["uid"] = uid;
+
         // Per-card affliction (Bound from the Queen's ChainsOfBinding,
         // Tainted from Infested Prism, ...). Wire name = the C# class name,
         // which sts2_rs's CardAfflictionKind mapping pins 1:1. Without it a
