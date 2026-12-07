@@ -14,7 +14,13 @@ using System.Text.Json;
 
 namespace SpireMentor;
 
-/// <summary>`frame.kit`: what the kit encodes with (checked against the model manifest, C-IN-1).</summary>
+/// <summary>
+/// `frame.kit`: what the kit encodes with (checked against the model manifest, C-IN-1).
+/// The widths are sent only when the kit states them: the live kit fixes no
+/// observation format at Init (the character's default applies per frame), so
+/// its KitInfo has TokFeats = CandFeats = 0, which the advisor would read as a
+/// stated, wrong width; left out, the advisor reads them off `obs_format`.
+/// </summary>
 internal sealed record KitWire(
     string Game,
     string EncoderRev,
@@ -23,7 +29,14 @@ internal sealed record KitWire(
     string VocabSha,
     bool RouteSummary,
     bool Privileged,
-    string DrawTop);
+    string DrawTop,
+    int? TokFeats = null,
+    int? CandFeats = null,
+    int? HeaderInts = null)
+{
+    /// <summary>A KitInfo width as the wire states it: null for the kit's "not fixed" (0 or less).</summary>
+    public static int? Stated(int width) => width > 0 ? width : null;
+}
 
 /// <summary>One captured frame: the bytes and counts the wire carries and the handles the mod keeps.</summary>
 internal sealed record FrameCapture(
@@ -83,17 +96,7 @@ internal static class FrameWire
         return new Dictionary<string, object?>
         {
             ["v"] = LaneVersion,
-            ["kit"] = new Dictionary<string, object?>
-            {
-                ["game"] = c.Kit.Game,
-                ["encoder_rev"] = c.Kit.EncoderRev,
-                ["obs_format"] = c.Kit.ObsFormat,
-                ["vocab_n"] = c.Kit.VocabN,
-                ["vocab_sha"] = c.Kit.VocabSha,
-                ["route_summary"] = c.Kit.RouteSummary,
-                ["privileged"] = c.Kit.Privileged,
-                ["drawtop"] = c.Kit.DrawTop,
-            },
+            ["kit"] = KitObject(c.Kit),
             ["kind"] = c.Kind,
             ["n_tok"] = c.NumTokens,
             ["n_cand"] = c.NumCands,
@@ -109,6 +112,39 @@ internal static class FrameWire
                 ["turn"] = c.Turn,
             },
         };
+    }
+
+    /// <summary>
+    /// `frame.kit`: game, encoder_rev, obs_format, then tok_feats, cand_feats
+    /// and header_ints when the kit states them, then vocab_n, vocab_sha,
+    /// route_summary, privileged, drawtop.
+    /// </summary>
+    private static Dictionary<string, object?> KitObject(KitWire k)
+    {
+        var kit = new Dictionary<string, object?>
+        {
+            ["game"] = k.Game,
+            ["encoder_rev"] = k.EncoderRev,
+            ["obs_format"] = k.ObsFormat,
+        };
+        if (k.TokFeats is int tok)
+        {
+            kit["tok_feats"] = tok;
+        }
+        if (k.CandFeats is int cand)
+        {
+            kit["cand_feats"] = cand;
+        }
+        if (k.HeaderInts is int header)
+        {
+            kit["header_ints"] = header;
+        }
+        kit["vocab_n"] = k.VocabN;
+        kit["vocab_sha"] = k.VocabSha;
+        kit["route_summary"] = k.RouteSummary;
+        kit["privileged"] = k.Privileged;
+        kit["drawtop"] = k.DrawTop;
+        return kit;
     }
 
     /// <summary>

@@ -231,7 +231,9 @@ internal static class FrameLane
         var kit = new KitWire(
             Get<string>(info, "Game") ?? "", Get<string>(info, "EncoderRev") ?? "", format,
             Get<int>(info, "VocabN"), Get<string>(info, "VocabSha") ?? "",
-            Get<bool>(info, "RouteSummary"), Get<bool>(info, "Privileged"), drawTop);
+            Get<bool>(info, "RouteSummary"), Get<bool>(info, "Privileged"), drawTop,
+            KitWire.Stated(Get<int>(info, "TokFeats")), KitWire.Stated(Get<int>(info, "CandFeats")),
+            KitWire.Stated(Get<int>(info, "HeaderInts")));
         return new FrameCapture(kind, nTok, nCand, bytes, crc, Get<bool>(meta, "ExpectRoute"), kit, handles, combatUid, round, turn);
     }
 

@@ -121,7 +121,9 @@ internal static class FrameV6Tests
             new(3, FrameActionKind.UsePotion, null, 5, 1, fire, e1, "Fire Potion -> Cultist"),
             new(4, FrameActionKind.EndTurn, null, null, null, null, null, "End turn"),
         };
-        var kit = new KitWire("v0.114.0", "9a84953", 27, 2559, "abc123", true, false, "full");
+        // As the live kit states it: no fixed format, so no widths (KitInfo 0), header_ints 34.
+        var kit = new KitWire("v0.114.0", "9a84953", 27, 2559, "abc123", true, false, "full",
+            KitWire.Stated(0), KitWire.Stated(0), KitWire.Stated(34));
         var frame = new FrameCapture(1, 71, handles.Count, new byte[] { 1, 2, 3, 4 }, 305419896u, false, kit, handles, 12, 3, 3);
         var combat = new object();
         var table = new HandleTable(412, combat, 12, 3, 3, frame.Crc32, handles) { RequestId = "a77" };
@@ -150,7 +152,15 @@ internal static class FrameV6Tests
             "v,kit,kind,n_tok,n_cand,b64,crc32,expect_route,handles,labels,combat");
         check("frame.v", f.GetProperty("v").GetInt32().ToString(), "1");
         check("frame.kit fields", string.Join(",", f.GetProperty("kit").EnumerateObject().Select(p => p.Name)),
-            "game,encoder_rev,obs_format,vocab_n,vocab_sha,route_summary,privileged,drawtop");
+            "game,encoder_rev,obs_format,header_ints,vocab_n,vocab_sha,route_summary,privileged,drawtop");
+        check("frame.kit header_ints", f.GetProperty("kit").GetProperty("header_ints").GetInt32().ToString(), "34");
+        var stated = new Dictionary<string, object>();
+        FrameWire.Attach(stated, frame with { Kit = frame.Kit with { TokFeats = 22, CandFeats = 14 } }, Array.Empty<int>());
+        using (JsonDocument sd = JsonDocument.Parse(JsonSerializer.Serialize(stated)))
+        {
+            check("frame.kit with stated widths", string.Join(",", sd.RootElement.GetProperty("frame").GetProperty("kit").EnumerateObject().Select(p => p.Name)),
+                "game,encoder_rev,obs_format,tok_feats,cand_feats,header_ints,vocab_n,vocab_sha,route_summary,privileged,drawtop");
+        }
         check("frame.kit values", $"{f.GetProperty("kit").GetProperty("game").GetString()} {f.GetProperty("kit").GetProperty("obs_format").GetInt32()} " +
             $"{f.GetProperty("kit").GetProperty("route_summary").GetBoolean()} {f.GetProperty("kit").GetProperty("privileged").GetBoolean()} " +
             $"{f.GetProperty("kit").GetProperty("drawtop").GetString()}", "v0.114.0 27 True False full");

@@ -1305,7 +1305,7 @@ search lane and the fallback read it) -- plus:
  "capabilities": {"coach": 2, "frame": 1},
  "frame": {
    "v": 1,
-   "kit": {"game": "v0.114.0", "encoder_rev": "9a84953", "obs_format": 27, "vocab_n": 2559,
+   "kit": {"game": "v0.114.0", "encoder_rev": "9a84953", "obs_format": 27, "header_ints": 34, "vocab_n": 2559,
            "vocab_sha": "…", "route_summary": true, "privileged": false, "drawtop": "full"},
    "kind": 1, "n_tok": 71, "n_cand": 7,
    "b64": "<Observation.Serialize() bytes, base64>", "crc32": 305419896,
@@ -1321,7 +1321,7 @@ search lane and the fallback read it) -- plus:
 | Field | Type | Meaning |
 |---|---|---|
 | `frame.v` | int | The lane's own version: `1`. |
-| `frame.kit` | object | What the kit encodes with, for the advisor to check against its model manifest (C-IN-1): `game` (the build the kit is compiled for), `encoder_rev` (encoder source revision, may be empty), `obs_format` (this frame's format, = header 0), `vocab_n` and `vocab_sha` (the kit's `vocab.txt`: entry count, SHA-256 lower-case hex), `route_summary` (always `true`), `privileged` (always `false`), `drawtop` (`"full"`, `"partial"` when the kit was loaded mid-fight, `"none"` outside a fight). The mod loads the kit at the run's first room, so every fight is `"full"` unless a run is resumed mid-fight. |
+| `frame.kit` | object | What the kit encodes with, for the advisor to check against its model manifest (C-IN-1): `game` (the build the kit is compiled for), `encoder_rev` (encoder source revision, may be empty), `obs_format` (this frame's format, = header 0), `tok_feats` / `cand_feats` / `header_ints` (only when the kit states them: the live kit fixes no format at load, so it sends `header_ints` only and the advisor reads the two widths off `obs_format`, 27 and 28: 22 / 14, 29 on: 30 / 20), `vocab_n` and `vocab_sha` (the kit's `vocab.txt`: entry count, SHA-256 lower-case hex), `route_summary` (always `true`), `privileged` (always `false`), `drawtop` (`"full"`, `"partial"` when the kit was loaded mid-fight, `"none"` outside a fight). The mod loads the kit at the run's first room, so every fight is `"full"` unless a run is resumed mid-fight. |
 | `frame.kind` | int | `DecisionKind` (`1` = combat turn). |
 | `frame.n_tok`, `frame.n_cand` | int | Token and candidate counts (= header 2 and header 3). `n_cand` = `handles.length`. |
 | `frame.b64`, `frame.crc32` | string, uint | `Observation.Serialize()` bytes, label length 0, as base64; their CRC-32 (IEEE, zlib's value). Byte length = `4 × (34 + 29 × n_tok + 19 × n_cand + 1)`. |
