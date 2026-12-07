@@ -282,9 +282,11 @@ public sealed class SimConfig
     /// <c>"off"</c> (default) / <c>"shadow"</c> / <c>"on"</c>. Off never
     /// loads the in-process encoder kit, so today's behaviour is untouched.
     /// Shadow (Wave 0) encodes each settled combat turn with the kit and
-    /// logs the frame next to the advisor logs; advice is unchanged. On is
-    /// Wave 1 and runs as shadow until then. Parsed by FrameLaneRules.Parse;
-    /// an unknown value is off.
+    /// logs the frame next to the advisor logs; advice is unchanged. On
+    /// (Wave 1) also sends the combat frame to an advisor that advertises
+    /// <c>capabilities.frame</c> (wire v6) and executes its candidate by
+    /// handle; shadow without that advisor, today's path if the kit fails.
+    /// Parsed by FrameLaneRules.Parse; an unknown value is off.
     /// </summary>
     public string FrameLane { get; init; } = "off";
 
