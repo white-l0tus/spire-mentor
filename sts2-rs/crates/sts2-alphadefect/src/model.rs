@@ -1,14 +1,22 @@
 //! The AlphaDefect Fool model (`fool_<version>.onnx`, the single-frame export of
-//! `experiments/advisor/framenet.py`) through tract, or through a remote
-//! batched GPU server ([`crate::remote`], `run_eval --infer remote:SOCKET`).
+//! `experiments/advisor/framenet.py`) through tract, through ONNX Runtime
+//! ([`ort_rt`]: its CPU or DirectML execution provider, the library loaded at
+//! run time), or through a remote batched GPU server ([`crate::remote`],
+//! `run_eval --infer remote:SOCKET`).
+//!
+//! The in-game advisor opens it with [`Model::load_preferred`]
+//! (`STS2_INFER_BACKEND`): ONNX Runtime when its library is there, tract
+//! otherwise, and tract again should ONNX Runtime fail mid-run.
 //!
 //! Every caller holds a `&Model` and calls [`Model::eval`]; the backend is
 //! chosen when the model is opened, so the plan rollouts, the draw-first
 //! continuation and the dominance lines all use the same one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+mod ort_rt;
 
 use fool_alphadefect_adapter::obs::{self, Frame};
 use rayon::prelude::*;
@@ -71,8 +79,93 @@ pub(crate) fn frame_key(f: &Frame) -> (u64, u64) {
 #[derive(Debug)]
 enum Backend {
     Tract(Plan, bool),
+    Ort(Box<OrtRt>),
     #[cfg(unix)]
     Remote(crate::remote::Remote),
+}
+
+/// ONNX Runtime, and tract behind it: the first failed run (a lost GPU, a
+/// refused frame) switches the model to tract for good, with one line on
+/// stderr, so the game keeps its advice.
+#[derive(Debug)]
+struct OrtRt {
+    ort: ort_rt::OrtModel,
+    path: PathBuf,
+    /// Why ONNX Runtime was given up, once it was.
+    failed: OnceLock<String>,
+    /// Tract's plan, loaded when ONNX Runtime fails.
+    tract: OnceLock<Result<(Plan, bool), String>>,
+}
+
+impl OrtRt {
+    /// One frame: through ONNX Runtime until it fails, then through tract.
+    fn eval(&self, f: &Frame) -> Result<Output, String> {
+        if self.failed.get().is_none() {
+            let (p, scatter) = prepare(f, self.ort.dedup)?;
+            let c = p.c;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ort.run(p)))
+                .unwrap_or_else(|_| Err("panicked".into()))
+                .and_then(|raw| finish(c, scatter.as_deref(), raw));
+            match run {
+                Ok(o) => return Ok(o),
+                Err(e) => {
+                    if self.failed.set(e.clone()).is_ok() {
+                        eprintln!(
+                            "alphadefect: {} failed ({e}); the model runs on tract from now on",
+                            self.ort.ep().name()
+                        );
+                    }
+                }
+            }
+        }
+        match self.tract.get_or_init(|| tract_plan(&self.path)) {
+            Ok((plan, dedup)) => eval_tract(plan, f, *dedup),
+            Err(e) => Err(format!(
+                "{} failed ({}) and tract did not load: {e}",
+                self.ort.ep().name(),
+                self.failed.get().map_or("", String::as_str)
+            )),
+        }
+    }
+
+    /// The backend answering now: ONNX Runtime's provider, or tract.
+    fn name(&self) -> &'static str {
+        if self.failed.get().is_some() {
+            "tract"
+        } else {
+            self.ort.ep().name()
+        }
+    }
+
+    /// Whether frames may run side by side (the CPU sessions), not one at
+    /// a time (DirectML's one session).
+    fn side_by_side(&self) -> bool {
+        self.failed.get().is_some() || self.ort.ep() == ort_rt::Ep::Cpu
+    }
+}
+
+/// A backend [`Model::load_chain`] tries, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Ort(ort_rt::Ep),
+    Tract,
+}
+
+/// The backends `spec` (`STS2_INFER_BACKEND`) asks for, best first, each
+/// failure falling to the next: `auto` (or nothing) is DirectML then the CPU
+/// provider on Windows, the CPU provider elsewhere, then tract; `ort-dml`
+/// is DirectML, the CPU provider, tract; `ort-cpu` the CPU provider then
+/// tract; `tract` tract alone. `None` for an unknown spec.
+fn chain(spec: &str) -> Option<Vec<Want>> {
+    use ort_rt::Ep::{Cpu, DirectMl};
+    Some(match spec.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" if cfg!(windows) => vec![Want::Ort(DirectMl), Want::Ort(Cpu), Want::Tract],
+        "" | "auto" => vec![Want::Ort(Cpu), Want::Tract],
+        "ort-dml" => vec![Want::Ort(DirectMl), Want::Ort(Cpu), Want::Tract],
+        "ort-cpu" => vec![Want::Ort(Cpu), Want::Tract],
+        "tract" => vec![Want::Tract],
+        _ => return None,
+    })
 }
 
 /// Most threads [`tract_pool`] takes without `STS2_TRACT_THREADS`.
@@ -211,22 +304,72 @@ impl Model {
     ///
     /// The file is missing or tract refuses it.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let model = tract_onnx::onnx()
-            .model_for_path(path)
-            .map_err(|e| format!("{e:#}"))?;
-        let inputs = model.input_outlets().map_err(|e| e.to_string())?;
-        let dedup = match inputs.len() {
-            6 => false,
-            7 if model.node(inputs[6].node).name == "cand_mult" => true,
-            _ => {
-                return Err("expected six frame inputs and optional seventh input cand_mult".into())
-            }
-        };
-        let plan = model
-            .into_optimized()
-            .and_then(|m| m.into_runnable())
-            .map_err(|e| format!("{e:#}"))?;
+        let (plan, dedup) = tract_plan(path)?;
         Ok(Self::with(Backend::Tract(plan, dedup)))
+    }
+
+    /// Load the model at `path` on the backend `STS2_INFER_BACKEND` asks for
+    /// (`auto`, the default: ONNX Runtime when its library loads, DirectML
+    /// first on Windows; `ort-dml`; `ort-cpu`; `tract`), falling back down
+    /// [`chain`] to tract: the in-game advisor's load. Beside the model, one
+    /// line saying what was not used and why, when a backend asked for (an
+    /// ONNX Runtime one) was not.
+    ///
+    /// # Errors
+    ///
+    /// Tract refuses the model too ([`Model::load`]).
+    pub fn load_preferred(path: &Path) -> Result<(Self, Option<String>), String> {
+        let spec = std::env::var("STS2_INFER_BACKEND").unwrap_or_default();
+        Self::load_chain(&spec, path)
+    }
+
+    /// The model at `path` on ONNX Runtime's `ep`, tract behind it
+    /// ([`OrtRt`]); nothing ONNX Runtime does here may take the advisor down
+    /// (a panic is an error).
+    fn load_ort(path: &Path, ep: ort_rt::Ep) -> Result<Self, String> {
+        let pool = tract_pool().map_or(1, rayon::ThreadPool::current_num_threads);
+        std::panic::catch_unwind(|| ort_rt::OrtModel::open(path, ep, pool))
+            .unwrap_or_else(|_| Err("panicked".into()))
+            .map(|ort| {
+                Self::with(Backend::Ort(Box::new(OrtRt {
+                    ort,
+                    path: path.to_path_buf(),
+                    failed: OnceLock::new(),
+                    tract: OnceLock::new(),
+                })))
+            })
+            .map_err(|e| format!("{}: {e}", ep.name()))
+    }
+
+    /// [`Self::load_preferred`] for `spec` in place of `STS2_INFER_BACKEND`
+    /// (an unknown spec reads as `auto`, and says so).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_preferred`].
+    pub fn load_chain(spec: &str, path: &Path) -> Result<(Self, Option<String>), String> {
+        let mut why = Vec::new();
+        let wants = chain(spec).unwrap_or_else(|| {
+            why.push(format!("unknown STS2_INFER_BACKEND {spec:?}, read as auto"));
+            chain("auto").expect("auto")
+        });
+        for want in wants {
+            let ep = match want {
+                Want::Tract => break,
+                Want::Ort(ep) => ep,
+            };
+            match Self::load_ort(path, ep) {
+                Ok(model) => {
+                    let note = (!why.is_empty())
+                        .then(|| format!("{} on {}", why.join("; "), ep.name()));
+                    return Ok((model, note));
+                }
+                Err(e) => why.push(e),
+            }
+        }
+        let model = Self::load(path)?;
+        let note = (!why.is_empty()).then(|| format!("{}; the model runs on tract", why.join("; ")));
+        Ok((model, note))
     }
 
     fn with(backend: Backend) -> Self {
@@ -270,8 +413,10 @@ impl Model {
         }
     }
 
-    /// Open the model a backend spec names: `tract` (the ONNX file at
-    /// `onnx`) or `remote:SOCKET`.
+    /// Open the model a backend spec names: `tract`, `ort-cpu` or `ort-dml`
+    /// (the ONNX file at `onnx`; an ONNX Runtime one that does not open is
+    /// an error, not tract), `auto` ([`Self::load_chain`], its note on
+    /// stderr) or `remote:SOCKET`.
     ///
     /// # Errors
     ///
@@ -280,18 +425,28 @@ impl Model {
     pub fn open(spec: &str, onnx: &Path) -> Result<Self, String> {
         match spec.split_once(':') {
             None if spec == "tract" => Self::load(onnx),
+            None if spec == "ort-cpu" => Self::load_ort(onnx, ort_rt::Ep::Cpu),
+            None if spec == "ort-dml" => Self::load_ort(onnx, ort_rt::Ep::DirectMl),
+            None if spec == "auto" => Self::load_chain(spec, onnx).map(|(m, note)| {
+                if let Some(note) = note {
+                    eprintln!("alphadefect: {note}");
+                }
+                m
+            }),
             Some(("remote", sock)) if !sock.is_empty() => Self::remote(Path::new(sock)),
             _ => Err(format!(
-                "unknown inference backend {spec:?} (tract | remote:SOCKET)"
+                "unknown inference backend {spec:?} (tract | ort-cpu | ort-dml | auto | remote:SOCKET)"
             )),
         }
     }
 
-    /// The backend's name: `tract` or `remote:SOCKET`.
+    /// The backend answering now: `tract`, `ort-cpu`, `ort-dml` or
+    /// `remote:SOCKET`.
     #[must_use]
     pub fn backend(&self) -> String {
         match &self.backend {
             Backend::Tract(..) => "tract".into(),
+            Backend::Ort(o) => o.name().into(),
             #[cfg(unix)]
             Backend::Remote(r) => format!("remote:{}", r.socket().display()),
         }
@@ -384,6 +539,7 @@ impl Model {
         }
         let o = self.timed(1, || match &self.backend {
             Backend::Tract(plan, dedup) => eval_tract(plan, f, *dedup),
+            Backend::Ort(o) => o.eval(f),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
         })?;
@@ -395,7 +551,8 @@ impl Model {
 impl Model {
     /// [`Self::eval`] over several frames: one round trip to a remote
     /// server (the frames batched with the other clients'), side by side on
-    /// [`tract_pool`] through tract. A frame repeated in `fs` is run once.
+    /// [`tract_pool`] through tract or ONNX Runtime's CPU sessions, one by
+    /// one through DirectML. A frame repeated in `fs` is run once.
     ///
     /// # Errors
     ///
@@ -406,8 +563,9 @@ impl Model {
         }
         match &self.backend {
             Backend::Tract(plan, dedup) => {
-                self.eval_side_by_side(fs, |f| eval_tract(plan, f, *dedup))
+                self.eval_side_by_side(fs, true, |f| eval_tract(plan, f, *dedup))
             }
+            Backend::Ort(o) => self.eval_side_by_side(fs, o.side_by_side(), |f| o.eval(f)),
             #[cfg(unix)]
             Backend::Remote(r) => {
                 self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
@@ -429,14 +587,15 @@ impl Model {
         }
     }
 
-    /// The tract half of [`Self::eval_many`]: `run` over each distinct frame
-    /// the cache lacks, on [`tract_pool`] when there are several, the answers
-    /// in `fs`'s order. `calls`, `trips` and the cache hits move as they would
-    /// for one [`Self::eval`] per frame (with the cache off, a repeat is still
-    /// run, and counted, once).
+    /// The local half of [`Self::eval_many`]: `run` over each distinct frame
+    /// the cache lacks, on [`tract_pool`] when there are several and
+    /// `parallel`, the answers in `fs`'s order. `calls`, `trips` and the
+    /// cache hits move as they would for one [`Self::eval`] per frame (with
+    /// the cache off, a repeat is still run, and counted, once).
     fn eval_side_by_side(
         &self,
         fs: &[&Frame],
+        parallel: bool,
         run: impl Fn(&Frame) -> Result<Output, String> + Sync,
     ) -> Result<Vec<Output>, String> {
         self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
@@ -445,7 +604,7 @@ impl Model {
         let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
         if !unique_idx.is_empty() {
             let one = |&i: &usize| run(fs[i]);
-            let pool = (unique_idx.len() > 1).then(tract_pool).flatten();
+            let pool = (parallel && unique_idx.len() > 1).then(tract_pool).flatten();
             let got: Vec<Output> = self.timed(unique_idx.len() as u64, || match pool {
                 Some(pool) => pool.install(|| unique_idx.par_iter().map(one).collect()),
                 None => unique_idx.iter().map(one).collect::<Result<_, _>>(),
@@ -555,8 +714,50 @@ fn candidate_classes(ti: &[i32], tf: &[f32], ci: &[i32], cf: &[f32]) -> Classes 
     classes
 }
 
-/// One frame through tract (privileged features zeroed).
-fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
+/// Load and optimize the model at `path` for tract; whether it takes
+/// `cand_mult`.
+fn tract_plan(path: &Path) -> Result<(Plan, bool), String> {
+    let model = tract_onnx::onnx()
+        .model_for_path(path)
+        .map_err(|e| format!("{e:#}"))?;
+    let inputs = model.input_outlets().map_err(|e| e.to_string())?;
+    let dedup = match inputs.len() {
+        6 => false,
+        7 if model.node(inputs[6].node).name == "cand_mult" => true,
+        _ => return Err("expected six frame inputs and optional seventh input cand_mult".into()),
+    };
+    let plan = model
+        .into_optimized()
+        .and_then(|m| m.into_runnable())
+        .map_err(|e| format!("{e:#}"))?;
+    Ok((plan, dedup))
+}
+
+/// A frame's inputs as the export takes them (the privileged token
+/// features, zeros, are left to the backend): `s` tokens, `c` candidates
+/// (one per class when deduplicated, `counts` their sizes).
+pub(crate) struct Prepared {
+    s: usize,
+    c: usize,
+    header: Vec<i64>,
+    ti: Vec<i64>,
+    tf: Vec<f32>,
+    ci: Vec<i64>,
+    cf: Vec<f32>,
+    counts: Option<Vec<f32>>,
+}
+
+/// The export's outputs, flat, before the classes are scattered back.
+pub(crate) struct Raw {
+    logits: Vec<f32>,
+    value: Vec<f32>,
+    aux: Vec<f32>,
+    fh: Vec<f32>,
+    surv: Option<Vec<f32>>,
+}
+
+/// A frame's inputs, and with `dedup` each candidate's class.
+fn prepare(f: &Frame, dedup: bool) -> Result<(Prepared, Option<Vec<usize>>), String> {
     let s = f.num_tokens();
     let ti = &f.ti[f.tok_base * obs::TOK_INTS..];
     let tf = &f.tf[f.tok_base * obs::TOK_FEATS..];
@@ -582,16 +783,91 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
         (ints(ci), cf.to_vec())
     };
     let c = ci.len() / obs::CAND_INTS;
+    let (counts, scatter) = match classes {
+        Some(Classes { counts, scatter, .. }) => (Some(counts), Some(scatter)),
+        None => (None, None),
+    };
+    Ok((
+        Prepared {
+            s,
+            c,
+            header: ints(&f.header),
+            ti: ints(ti),
+            tf: tf.to_vec(),
+            ci,
+            cf,
+            counts,
+        },
+        scatter,
+    ))
+}
+
+/// The [`Output`] of a frame's `c` (class) candidates' `raw` outputs, the
+/// classes scattered back to the frame's candidates.
+fn finish(c: usize, scatter: Option<&[usize]>, raw: Raw) -> Result<Output, String> {
+    let Raw {
+        logits,
+        value,
+        aux,
+        fh,
+        surv,
+    } = raw;
+    let value = value.first().copied().unwrap_or(0.0);
+    if logits.len() != c || fh.len() != c * 5 || aux.len() != 2 {
+        return Err(format!(
+            "model output shapes: {} logits, {} fh, {} aux for {c} candidates",
+            logits.len(),
+            fh.len(),
+            aux.len()
+        ));
+    }
+    let fh = fh.as_chunks::<5>().0;
+    let (logits, fh) = match scatter {
+        Some(scatter) => (
+            scatter.iter().map(|&i| logits[i]).collect(),
+            scatter.iter().map(|&i| fh[i]).collect(),
+        ),
+        None => (logits, fh.to_vec()),
+    };
+    if let Some(s) = &surv {
+        if s.len() != SURV_MILESTONES + SURV_BINS {
+            return Err(format!(
+                "model survival output shape: {} (expected {})",
+                s.len(),
+                SURV_MILESTONES + SURV_BINS
+            ));
+        }
+    }
+    Ok(Output {
+        logits,
+        value,
+        aux: [aux[0], aux[1]],
+        fh,
+        surv,
+    })
+}
+
+/// One frame through tract (privileged features zeroed).
+fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
+    let (p, scatter) = prepare(f, dedup)?;
+    let Prepared {
+        s,
+        c,
+        header,
+        ti,
+        tf,
+        ci,
+        cf,
+        counts,
+    } = p;
     let e = |e: tract_ndarray::ShapeError| e.to_string();
     let mut inputs: TVec<TValue> = tvec!(
-        tract_ndarray::Array1::from(ints(&f.header))
-            .into_tensor()
-            .into(),
-        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ints(ti))
+        tract_ndarray::Array1::from(header).into_tensor().into(),
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_INTS), ti)
             .map_err(e)?
             .into_tensor()
             .into(),
-        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), tf.to_vec())
+        tract_ndarray::Array2::from_shape_vec((s, obs::TOK_FEATS), tf)
             .map_err(e)?
             .into_tensor()
             .into(),
@@ -608,12 +884,8 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
             .into_tensor()
             .into(),
     );
-    if let Some(classes) = &classes {
-        inputs.push(
-            tract_ndarray::Array1::from(classes.counts.clone())
-                .into_tensor()
-                .into(),
-        );
+    if let Some(counts) = counts {
+        inputs.push(tract_ndarray::Array1::from(counts).into_tensor().into());
     }
     let out = plan.run(inputs).map_err(|e| format!("{e:#}"))?;
     let view = |i: usize| -> Result<Vec<f32>, String> {
@@ -624,46 +896,14 @@ fn eval_tract(plan: &Plan, f: &Frame, dedup: bool) -> Result<Output, String> {
             .copied()
             .collect())
     };
-    let logits = view(0)?;
-    let value = view(1)?.first().copied().unwrap_or(0.0);
-    let aux = view(2)?;
-    let fh = view(3)?;
-    if logits.len() != c || fh.len() != c * 5 || aux.len() != 2 {
-        return Err(format!(
-            "model output shapes: {} logits, {} fh, {} aux for {c} candidates",
-            logits.len(),
-            fh.len(),
-            aux.len()
-        ));
-    }
-    let fh = fh.as_chunks::<5>().0;
-    let (logits, fh) = match classes {
-        Some(classes) => (
-            classes.scatter.iter().map(|&i| logits[i]).collect(),
-            classes.scatter.iter().map(|&i| fh[i]).collect(),
-        ),
-        None => (logits, fh.to_vec()),
+    let raw = Raw {
+        logits: view(0)?,
+        value: view(1)?,
+        aux: view(2)?,
+        fh: view(3)?,
+        surv: if out.len() >= 5 { Some(view(4)?) } else { None },
     };
-    let surv = if out.len() >= 5 {
-        let s = view(4)?;
-        if s.len() != SURV_MILESTONES + SURV_BINS {
-            return Err(format!(
-                "model survival output shape: {} (expected {})",
-                s.len(),
-                SURV_MILESTONES + SURV_BINS
-            ));
-        }
-        Some(s)
-    } else {
-        None
-    };
-    Ok(Output {
-        logits,
-        value,
-        aux: [aux[0], aux[1]],
-        fh,
-        surv,
-    })
+    finish(c, scatter.as_deref(), raw)
 }
 
 #[cfg(test)]
@@ -742,7 +982,7 @@ mod dedup_tests {
                 surv: None,
             })
         };
-        let got = model.eval_side_by_side(&fs, run).unwrap();
+        let got = model.eval_side_by_side(&fs, true, run).unwrap();
         let values: Vec<f32> = got.iter().map(|o| o.value).collect();
         assert_eq!(values, frames.iter().map(|f| f.cf[0]).collect::<Vec<_>>());
         let mut once = ran.lock().unwrap().clone();
@@ -751,16 +991,35 @@ mod dedup_tests {
         assert_eq!((model.calls(), model.trips(), model.cache_hits()), (7, 4, 3));
 
         // All cached now: nothing runs.
-        model.eval_side_by_side(&fs, run).unwrap();
+        model.eval_side_by_side(&fs, true, run).unwrap();
         assert_eq!(ran.lock().unwrap().len(), 4);
         assert_eq!((model.calls(), model.trips(), model.cache_hits()), (14, 4, 10));
 
         // A failed run fails the batch, and nothing of it is kept.
         model.set_cache(true);
-        let bad = model.eval_side_by_side(&fs, |_| Err("no".into()));
+        let bad = model.eval_side_by_side(&fs, true, |_| Err("no".into()));
         assert_eq!(bad.unwrap_err(), "no");
-        model.eval_side_by_side(&fs, run).unwrap();
+        model.eval_side_by_side(&fs, true, run).unwrap();
         assert_eq!(ran.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn backend_chains() {
+        use ort_rt::Ep::{Cpu, DirectMl};
+        let ort_first = if cfg!(windows) {
+            vec![Want::Ort(DirectMl), Want::Ort(Cpu), Want::Tract]
+        } else {
+            vec![Want::Ort(Cpu), Want::Tract]
+        };
+        assert_eq!(chain("").unwrap(), ort_first);
+        assert_eq!(chain(" Auto ").unwrap(), ort_first);
+        assert_eq!(
+            chain("ort-dml").unwrap(),
+            [Want::Ort(DirectMl), Want::Ort(Cpu), Want::Tract]
+        );
+        assert_eq!(chain("ORT-CPU").unwrap(), [Want::Ort(Cpu), Want::Tract]);
+        assert_eq!(chain("tract").unwrap(), [Want::Tract]);
+        assert!(chain("cuda").is_none());
     }
 
     #[test]

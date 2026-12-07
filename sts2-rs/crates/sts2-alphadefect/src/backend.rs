@@ -976,13 +976,17 @@ impl AlphaDefect {
         if !s.loaded {
             s.loaded = true;
             let t0 = Instant::now();
-            match Model::load(&self.path) {
-                Ok(m) => {
+            match Model::load_preferred(&self.path) {
+                Ok((m, note)) => {
+                    if let Some(note) = note {
+                        log.push(("warning", format!("alphadefect: {note}")));
+                    }
                     log.push((
                         "info",
                         format!(
-                            "alphadefect: loaded {} ({:.1}s)",
+                            "alphadefect: loaded {} on {} ({:.1}s)",
                             self.path.display(),
+                            m.backend(),
                             t0.elapsed().as_secs_f64()
                         ),
                     ));
