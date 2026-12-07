@@ -8,8 +8,10 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use fool_alphadefect_adapter::obs::{self, Frame};
+use rayon::prelude::*;
 use tract_onnx::prelude::*;
 
 type Plan = std::sync::Arc<TypedSimplePlan>;
@@ -22,6 +24,7 @@ pub struct Model {
     calls: AtomicU64,
     /// Wall time inside the model (tract's run, or the remote round
     /// trip: sending, the server's batching wait, the GPU, the answer).
+    /// Tract runs made side by side count their wall time once.
     eval_ns: AtomicU64,
     /// Model invocations: tract runs, or remote round trips.
     trips: AtomicU64,
@@ -70,6 +73,33 @@ enum Backend {
     Tract(Plan, bool),
     #[cfg(unix)]
     Remote(crate::remote::Remote),
+}
+
+/// Most threads [`tract_pool`] takes without `STS2_TRACT_THREADS`.
+const TRACT_THREADS_CAP: usize = 8;
+
+/// `STS2_TRACT_THREADS` when it is a number, else half the logical cores up
+/// to [`TRACT_THREADS_CAP`] (the game runs beside the advisor); at least one.
+fn tract_threads(var: Option<&str>, cores: usize) -> usize {
+    var.and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| (cores / 2).min(TRACT_THREADS_CAP))
+        .max(1)
+}
+
+/// The threads [`Model::eval_many`] runs tract on (its own pool, not rayon's
+/// global one). `None` if the OS refused them: the frames then run one by one.
+fn tract_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let var = std::env::var("STS2_TRACT_THREADS").ok();
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(tract_threads(var.as_deref(), cores))
+            .thread_name(|i| format!("tract-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 /// The model's read of one frame.
@@ -328,12 +358,13 @@ impl Model {
         c.map.insert(k, o.clone());
     }
 
-    fn timed<T>(&self, f: impl FnOnce() -> T) -> T {
+    /// Run `f`, which makes `trips` model invocations, and count them.
+    fn timed<T>(&self, trips: u64, f: impl FnOnce() -> T) -> T {
         let t = std::time::Instant::now();
         let out = f();
         self.eval_ns
             .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        self.trips.fetch_add(1, Ordering::Relaxed);
+        self.trips.fetch_add(trips, Ordering::Relaxed);
         out
     }
 
@@ -351,7 +382,7 @@ impl Model {
         if let Some(o) = self.cached(k) {
             return Ok(o);
         }
-        let o = self.timed(|| match &self.backend {
+        let o = self.timed(1, || match &self.backend {
             Backend::Tract(plan, dedup) => eval_tract(plan, f, *dedup),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
@@ -363,8 +394,8 @@ impl Model {
 
 impl Model {
     /// [`Self::eval`] over several frames: one round trip to a remote
-    /// server (the frames batched with the other clients'), one by one
-    /// through tract.
+    /// server (the frames batched with the other clients'), side by side on
+    /// [`tract_pool`] through tract. A frame repeated in `fs` is run once.
     ///
     /// # Errors
     ///
@@ -374,7 +405,9 @@ impl Model {
             return Err("a frame with no candidates".into());
         }
         match &self.backend {
-            Backend::Tract(..) => fs.iter().map(|f| self.eval(f)).collect(),
+            Backend::Tract(plan, dedup) => {
+                self.eval_side_by_side(fs, |f| eval_tract(plan, f, *dedup))
+            }
             #[cfg(unix)]
             Backend::Remote(r) => {
                 self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
@@ -383,7 +416,7 @@ impl Model {
                 let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
                 if !unique_idx.is_empty() {
                     let send: Vec<&Frame> = unique_idx.iter().map(|&i| fs[i]).collect();
-                    let got = self.timed(|| r.eval_many(&send));
+                    let got = self.timed(1, || r.eval_many(&send));
                     for (&i, o) in unique_idx.iter().zip(&got) {
                         self.remember(keys[i], o);
                     }
@@ -395,12 +428,47 @@ impl Model {
             }
         }
     }
+
+    /// The tract half of [`Self::eval_many`]: `run` over each distinct frame
+    /// the cache lacks, on [`tract_pool`] when there are several, the answers
+    /// in `fs`'s order. `calls`, `trips` and the cache hits move as they would
+    /// for one [`Self::eval`] per frame (with the cache off, a repeat is still
+    /// run, and counted, once).
+    fn eval_side_by_side(
+        &self,
+        fs: &[&Frame],
+        run: impl Fn(&Frame) -> Result<Output, String> + Sync,
+    ) -> Result<Vec<Output>, String> {
+        self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
+        let keys: Vec<(u64, u64)> = fs.iter().map(|f| frame_key(f)).collect();
+        let mut out: Vec<Option<Output>> = keys.iter().map(|&k| self.cached(k)).collect();
+        let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
+        if !unique_idx.is_empty() {
+            let one = |&i: &usize| run(fs[i]);
+            let pool = (unique_idx.len() > 1).then(tract_pool).flatten();
+            let got: Vec<Output> = self.timed(unique_idx.len() as u64, || match pool {
+                Some(pool) => pool.install(|| unique_idx.par_iter().map(one).collect()),
+                None => unique_idx.iter().map(one).collect::<Result<_, _>>(),
+            })?;
+            for (&i, o) in unique_idx.iter().zip(&got) {
+                self.remember(keys[i], o);
+            }
+            let mut cache = self.cache_guard();
+            if cache.on {
+                cache.hits += (scatter.len() - unique_idx.len()) as u64;
+            }
+            drop(cache);
+            for (orig_i, uniq_i) in scatter {
+                out[orig_i] = Some(got[uniq_i].clone());
+            }
+        }
+        Ok(out.into_iter().map(|o| o.expect("answered")).collect())
+    }
 }
 
 /// Collapse duplicate cache-miss frame keys within a single `eval_many` batch.
 /// Returns `(unique_orig_indices, (orig_index, unique_pos) pairs)` preserving
-/// first-seen order so the remote backend evaluates each distinct frame once.
-#[cfg(any(unix, test))]
+/// first-seen order so the backend evaluates each distinct frame once.
 fn dedup_batch_misses(keys: &[(u64, u64)], out: &[Option<Output>]) -> (Vec<usize>, Vec<(usize, usize)>) {
     let mut unique_idx = Vec::new();
     let mut scatter = Vec::new();
@@ -635,6 +703,106 @@ mod dedup_tests {
         let (u2, s2) = dedup_batch_misses(&[(1, 1), (1, 1)], &all_hit);
         assert!(u2.is_empty());
         assert!(s2.is_empty());
+    }
+
+    /// A model whose plan is never run: the tests give their own `run`.
+    fn idle_model() -> Model {
+        let mut m = TypedModel::default();
+        let x = m.add_source("x", f32::fact([1])).unwrap();
+        m.select_output_outlets(&[x]).unwrap();
+        let model = Model::with(Backend::Tract(m.into_runnable().unwrap(), false));
+        model.set_cache(true);
+        model
+    }
+
+    /// A frame with one token and two candidates, told apart by `tag`.
+    fn tagged_frame(tag: u8) -> Frame {
+        let mut f = Frame::default();
+        f.ti = vec![0; obs::TOK_INTS];
+        f.tf = vec![0.0; obs::TOK_FEATS];
+        f.ci = vec![0; 2 * obs::CAND_INTS];
+        f.cf = vec![0.0; 2 * obs::CAND_FEATS];
+        f.cf[0] = f32::from(tag) / 8.0;
+        f
+    }
+
+    #[test]
+    fn eval_many_side_by_side_keeps_order_and_runs_a_repeat_once() {
+        let model = idle_model();
+        let frames: Vec<Frame> = [1, 2, 1, 3, 3, 4, 1].map(tagged_frame).into();
+        let fs: Vec<&Frame> = frames.iter().collect();
+        let ran = std::sync::Mutex::new(Vec::new());
+        let run = |f: &Frame| {
+            ran.lock().unwrap().push(f.cf[0]);
+            Ok(Output {
+                logits: vec![f.cf[0], 0.0],
+                value: f.cf[0],
+                aux: [0.0; 2],
+                fh: vec![],
+                surv: None,
+            })
+        };
+        let got = model.eval_side_by_side(&fs, run).unwrap();
+        let values: Vec<f32> = got.iter().map(|o| o.value).collect();
+        assert_eq!(values, frames.iter().map(|f| f.cf[0]).collect::<Vec<_>>());
+        let mut once = ran.lock().unwrap().clone();
+        once.sort_by(f32::total_cmp);
+        assert_eq!(once, [0.125, 0.25, 0.375, 0.5]);
+        assert_eq!((model.calls(), model.trips(), model.cache_hits()), (7, 4, 3));
+
+        // All cached now: nothing runs.
+        model.eval_side_by_side(&fs, run).unwrap();
+        assert_eq!(ran.lock().unwrap().len(), 4);
+        assert_eq!((model.calls(), model.trips(), model.cache_hits()), (14, 4, 10));
+
+        // A failed run fails the batch, and nothing of it is kept.
+        model.set_cache(true);
+        let bad = model.eval_side_by_side(&fs, |_| Err("no".into()));
+        assert_eq!(bad.unwrap_err(), "no");
+        model.eval_side_by_side(&fs, run).unwrap();
+        assert_eq!(ran.lock().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn tract_thread_count() {
+        assert_eq!(tract_threads(None, 32), TRACT_THREADS_CAP);
+        assert_eq!(tract_threads(None, 12), 6);
+        assert_eq!(tract_threads(None, 1), 1);
+        assert_eq!(tract_threads(Some(" 12 "), 4), 12);
+        assert_eq!(tract_threads(Some("0"), 16), 1);
+        assert_eq!(tract_threads(Some("many"), 4), 2);
+    }
+
+    /// The real model: `eval_many` against one `eval` per frame, bit for bit.
+    #[test]
+    #[ignore = "requires STS2_AD_LIVE_MODEL"]
+    fn tract_eval_many_matches_eval_bitwise() {
+        let path = std::env::var("STS2_AD_LIVE_MODEL").unwrap();
+        let (one_by_one, batched) = (
+            Model::load(Path::new(&path)).unwrap(),
+            Model::load(Path::new(&path)).unwrap(),
+        );
+        let frames: Vec<Frame> = [1, 2, 3, 1, 4, 5, 6, 7, 2].map(tagged_frame).into();
+        let fs: Vec<&Frame> = frames.iter().collect();
+        let bits = |o: &Output| {
+            let mut v = o.logits.clone();
+            v.push(o.value);
+            v.extend(o.aux);
+            v.extend(o.fh.concat());
+            v.extend(o.surv.iter().flatten());
+            v.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        for cache in [true, false] {
+            one_by_one.set_cache(cache);
+            batched.set_cache(cache);
+            let want: Vec<_> = fs.iter().map(|f| bits(&one_by_one.eval(f).unwrap())).collect();
+            let got: Vec<_> = batched.eval_many(&fs).unwrap().iter().map(bits).collect();
+            assert_eq!(got, want);
+            assert_ne!(want[0], want[1], "the frames must be told apart");
+        }
+        assert_eq!(one_by_one.calls(), batched.calls());
+        // Cache on: seven runs each. Off: `eval` runs all nine, a batch seven.
+        assert_eq!((one_by_one.trips(), batched.trips()), (16, 14));
     }
 
     #[test]
