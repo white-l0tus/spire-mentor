@@ -281,14 +281,26 @@ public sealed class SimConfig
     /// research_notes/fable_simadvisor_direct_frame_design_20261207.md 7):
     /// <c>"off"</c> (default) / <c>"shadow"</c> / <c>"on"</c>. Off never
     /// loads the in-process encoder kit, so today's behaviour is untouched.
-    /// Shadow (Wave 0) encodes each settled combat turn with the kit and
+    /// Shadow (Wave 0) encodes each settled decision with the kit and
     /// logs the frame next to the advisor logs; advice is unchanged. On
-    /// (Wave 1) also sends the combat frame to an advisor that advertises
-    /// <c>capabilities.frame</c> (wire v6) and executes its candidate by
-    /// handle; shadow without that advisor, today's path if the kit fails.
-    /// Parsed by FrameLaneRules.Parse; an unknown value is off.
+    /// (Waves 1-2) also sends the frame -- a fight turn, a card select in a
+    /// fight, every decision screen out of one -- to an advisor that
+    /// advertises <c>capabilities.frame</c> (wire v6) and executes its
+    /// candidate by handle; shadow without that advisor, today's path if the
+    /// kit fails. Parsed by FrameLaneRules.Parse; an unknown value is off.
     /// </summary>
     public string FrameLane { get; init; } = "off";
+
+    /// <summary>
+    /// Which decision kinds the frame lane covers (design 7 Wave 2: the
+    /// per-kind rollback): the kit's names separated by commas --
+    /// Combat, CardSelect, CardReward, Bundle, Rewards, CrystalSphere,
+    /// Event, Rest, Shop, Treasure, Map (snake case and the wire's
+    /// advice_for names work too). Null or blank = every kind; "none" = no
+    /// kind. A kind left out is today's path, nothing captured. Parsed by
+    /// FrameLaneRules.ParseKinds.
+    /// </summary>
+    public string? FrameLaneKinds { get; init; } = null;
 
     /// <summary>
     /// Where Sts2LiveFrame.dll and its vocab.txt live; null = the package's
@@ -428,6 +440,7 @@ public sealed class SimConfig
                     root, "stall_timeout_seconds", defaults.StallTimeoutSeconds),
                 ThinkFps = ReadInt(root, "think_fps", defaults.ThinkFps),
                 FrameLane = ReadString(root, "frame_lane", defaults.FrameLane),
+                FrameLaneKinds = ReadNullableString(root, "frame_lane_kinds", defaults.FrameLaneKinds),
                 FrameKitDir = ReadNullableString(root, "frame_kit_dir", defaults.FrameKitDir),
                 RunTimeoutMinutes = ReadInt(
                     root, "run_timeout_minutes", defaults.RunTimeoutMinutes),

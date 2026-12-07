@@ -858,6 +858,17 @@ public static class SimCardSelectContext
     /// </summary>
     public static string? PendingEnchantment;
 
+    /// <summary>
+    /// The same capture as objects, for the frame lane's kit (FrameLane,
+    /// LiveContext.SelectSource / SelectEnchantment / SelectPromptTable):
+    /// the model that opened the selection, the enchantment a deck-enchant
+    /// select stamps, and the prompt's loc table. Null when the entry point
+    /// has none.
+    /// </summary>
+    public static object? SourceObject;
+    public static MegaCrit.Sts2.Core.Models.EnchantmentModel? EnchantmentObject;
+    public static string? PromptTable;
+
     /// <summary>The <c>Id.Entry</c> of an entry point's enchantment argument;
     /// null when it takes none. The one rule for every lane (this capture and
     /// the AI partner's deck screens).</summary>
@@ -977,6 +988,9 @@ public static class SimCardSelectContext
         SourceTargetIndex = null;
         SourceUpgraded = null;
         PendingEnchantment = null;
+        SourceObject = null;
+        EnchantmentObject = null;
+        PromptTable = null;
         return v;
     }
 
@@ -1110,7 +1124,13 @@ public static class CardSelectContextPatch
             // previous selection's enchantment standing (GH #574).
             SimCardSelectContext.PendingEnchantment =
                 SimCardSelectContext.PendingEnchantmentFrom(__args);
+            SimCardSelectContext.EnchantmentObject =
+                __args?.OfType<MegaCrit.Sts2.Core.Models.EnchantmentModel>().FirstOrDefault();
+            SimCardSelectContext.PromptTable = null;
+            SimCardSelectContext.SourceObject = null;
             object? source = SimCardSelectContext.SourceObjectFrom(__args);
+            SimCardSelectContext.SourceObject = source;
+            SimCardSelectContext.PromptTable = prefs.Prompt.LocTable;
             SimCardSelectContext.Set(
                 __originalMethod.Name,
                 prefs.Prompt.LocEntryKey,
@@ -1145,6 +1165,8 @@ public static class CardSelectContextNoPrefsPatch
             if (SimMp.IsAnotherPlayers(__args))
                 return;
             SimCardSelectContext.PendingEnchantment = null;
+            SimCardSelectContext.EnchantmentObject = null;
+            SimCardSelectContext.PromptTable = null;
             bool isUpgrade = __originalMethod.Name == "FromHandForUpgrade";
             string? key = isUpgrade ? "TO_UPGRADE" : "TO_OBTAIN";
             // `FromChooseACardScreen(context, cards, player, bool canSkip)` —
@@ -1155,6 +1177,7 @@ public static class CardSelectContextNoPrefsPatch
                 ? false
                 : (__args?.OfType<bool>().Cast<bool?>().FirstOrDefault() ?? false);
             object? source = SimCardSelectContext.SourceObjectFrom(__args);
+            SimCardSelectContext.SourceObject = source;
             SimCardSelectContext.Set(
                 __originalMethod.Name,
                 key,

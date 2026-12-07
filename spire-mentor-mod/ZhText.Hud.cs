@@ -222,5 +222,20 @@ internal static partial class ZhText
         ("▴ show fewer", "▴ 收起"),
         ("… {0} more ▾", "… 还有 {0} 项 ▾"),
         ("{0} HP", "{0} 生命"),
+        // Direct Frame Bridge screen handles (HandleExec.ScreenLabel) and the
+        // frame lane's automatic steps (SimAdvisor.AutoDecision).
+        ("Card reward", "卡牌奖励"),
+        ("Card removal", "移除卡牌"),
+        ("Buy {0} ({1})", "购买{0}（{1}）"),
+        ("Skip relic", "跳过遗物"),
+        ("Leave", "离开"),
+        ("Confirm", "确认"),
+        ("Skip", "跳过"),
+        ("Use {0}", "使用{0}"),
+        ("Discard {0}", "丢弃{0}"),
+        ("Reveal ({0},{1}) big", "占卜 ({0},{1})（大）"),
+        ("Reveal ({0},{1}) small", "占卜 ({0},{1})（小）"),
+        ("automatic step: {0}", "自动步骤：{0}"),
+        ("take all {0}", "全部选取 {0} 张"),
     };
 }

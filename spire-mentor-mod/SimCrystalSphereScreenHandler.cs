@@ -227,6 +227,19 @@ public class SimCrystalSphereScreenHandler : IScreenHandler, IHandler
     private static readonly FieldInfo? EntityField =
         AccessTools.Field(typeof(NCrystalSphereScreen), "_entity");
 
+    /// <summary>The screen's minigame (the frame lane's LiveContext.Minigame); null when unreadable.</summary>
+    internal static CrystalSphereMinigame? MinigameOf(NCrystalSphereScreen screen)
+    {
+        try
+        {
+            return GodotObject.IsInstanceValid(screen) ? EntityField?.GetValue(screen) as CrystalSphereMinigame : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     /// <summary>The largest DivinationCount seen per screen: the total.</summary>
     private static readonly ConditionalWeakTable<NCrystalSphereScreen, StrongBox<int>> TotalSeen = new();
 

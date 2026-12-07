@@ -121,6 +121,14 @@ internal sealed class SimBestAction
     /// </summary>
     public int Cand = -1;
     public HandleTable? Frame;
+
+    /// <summary>
+    /// A frame-lane automatic step's own press (LiveFrame.Auto: an empty
+    /// select's confirm, the chest, a gold or side-effect-free relic reward;
+    /// design 4.2.3), done on the screen it was read on instead of an option
+    /// index. Null on every other recommendation.
+    /// </summary>
+    public Func<bool>? Act;
 }
 
 /// <summary>One node of the projected route (advice `path[]`).</summary>

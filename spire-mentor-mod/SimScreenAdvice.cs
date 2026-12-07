@@ -29,6 +29,7 @@ using Godot;
 using MegaCrit.Sts2.Core.AutoSlay.Helpers;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -155,6 +156,55 @@ internal sealed class SimScreenDecision
 
     /// <summary>The node that skips this screen, when it has one to ring.</summary>
     public Control? SkipNode;
+
+    // ---- Direct Frame Bridge (design 4.2.1 / appendix C, W2-3): what the
+    // kit encodes this decision from, and how a candidate's handle is
+    // executed on this screen (HandleExec.ExecuteScreen).
+
+    /// <summary>
+    /// The kit's decision kind for this screen (a LiveScreen name: "Map",
+    /// "CardSelect", ...); null = the frame lane never sees this decision.
+    /// </summary>
+    public string? FrameScreen;
+
+    /// <summary>LiveContext property name -> value (the screen's own model objects; LiveContext.cs's table).</summary>
+    public Dictionary<string, object?> FrameInputs = new();
+
+    /// <summary>
+    /// Picks the option whose object (OptionRefs) is the argument. Default:
+    /// its OptionRefs index through <see cref="Choose"/>. Main thread; false
+    /// when the object is not offered.
+    /// </summary>
+    public Func<object, bool>? ChooseRef;
+
+    /// <summary>The kit's ConfirmSelection: commit the selection as it stands (default: the skip leg, Choose(OptionCount)).</summary>
+    public Func<bool>? Confirm;
+
+    /// <summary>The kit's Leave / SkipRelic: cancel a select, leave the shop, proceed past the rest site or the loot, skip the chest's relic.</summary>
+    public Func<bool>? Leave;
+
+    /// <summary>A card reward's alternative (the kit's CardRewardAlt), by its index among the alternatives.</summary>
+    public Func<int, bool>? Alternative;
+
+    /// <summary>A crystal sphere divination: the cell (CrystalSphereCell) and the tool (0 small, 1 big).</summary>
+    public Func<object, int, bool>? Cell;
+
+    /// <summary>The option index of <paramref name="o"/> (by reference); -1 when it is not offered.</summary>
+    public int IndexOfRef(object? o)
+    {
+        if (o == null)
+        {
+            return -1;
+        }
+        for (int i = 0; i < OptionRefs.Count; i++)
+        {
+            if (ReferenceEquals(OptionRefs[i], o))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
 }
 
 internal static class SimScreenAdvice
@@ -495,7 +545,7 @@ internal static class SimScreenAdvice
                 return null;
             }
             string label = canOpen ? "open the chest" : "proceed";
-            return LocalDecision(
+            SimScreenDecision mechanical = LocalDecision(
                 NonCombatBridgeProtocol.TreasureState, room, nameof(NTreasureRoom),
                 canOpen ? L10n.T("treasure: open the chest") : L10n.T("treasure: proceed"), label,
                 index =>
@@ -512,6 +562,16 @@ internal static class SimScreenAdvice
                     }
                     return false;
                 });
+            // The kit answers both with an automatic step (OpenChest: a shut
+            // chest; EmptyChest: no relic left in it, the proceed), never a
+            // decision: the same click, the kit's word for it in the log.
+            mechanical.FrameScreen = "Treasure";
+            mechanical.FrameInputs["ChestOpened"] = !canOpen;
+            if (!canOpen)
+            {
+                mechanical.FrameInputs["Relics"] = new List<RelicModel>();
+            }
+            return mechanical;
         }
 
         if (SimMp.HasVotedOnTreasure(LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState())))
@@ -554,6 +614,16 @@ internal static class SimScreenAdvice
             ScreenName = nameof(NTreasureRoom),
             OptionNodes = holders.Select(ChestRelicFrame).ToList(),
             Choose = index => ClickHolder(holders, index),
+            FrameScreen = "Treasure",
+            FrameInputs =
+            {
+                ["Relics"] = holders.Select(h => SafeRelicModel(h.Relic)!).ToList(),
+                ["ChestOpened"] = true,
+            },
+            OptionRefs = holders.Select(h => (object?)SafeRelicModel(h.Relic)).ToList(),
+            // SkipRelic: the room's Proceed, labelled SKIP while a relic is
+            // up (enabled 2.5 s after the chest opens; refused until then).
+            Leave = () => ClickProceed(room.ProceedButton),
         };
     }
 
@@ -578,6 +648,17 @@ internal static class SimScreenAdvice
     private static NClickableControl? FindChest(NTreasureRoom room) =>
         room.GetNodeOrNull<NClickableControl>("%Chest")
         ?? room.GetNodeOrNull<NClickableControl>("Chest");
+
+    /// <summary>Clicks a proceed button when it is live and enabled.</summary>
+    internal static bool ClickProceed(NProceedButton? proceed)
+    {
+        if (proceed == null || !GodotObject.IsInstanceValid(proceed) || !proceed.IsEnabled)
+        {
+            return false;
+        }
+        TaskHelper.RunSafely(UiHelper.Click(proceed));
+        return true;
+    }
 
     private static bool ClickHolder<T>(List<T> holders, int index) where T : NClickableControl
     {
@@ -684,6 +765,10 @@ internal static class SimScreenAdvice
             OptionRefs = buttons.Select(b => (object?)b.Option).ToList(),
             OptionNodes = buttons.Select(b => (Control?)b).ToList(),
             Choose = index => ClickHolder(buttons, index),
+            // The kit reads the options off RestSiteSynchronizer and tracks
+            // which one was taken (Leave appears once one has been).
+            FrameScreen = "Rest",
+            Leave = () => ClickProceed(room.ProceedButton),
         };
     }
 
@@ -735,6 +820,13 @@ internal static class SimScreenAdvice
             ScreenName = nameof(NChooseABundleSelectionScreen),
             OptionNodes = bundles.Select(b => (Control?)b).ToList(),
             Choose = index => ChooseBundle(screen, bundles, index),
+            FrameScreen = "Bundle",
+            FrameInputs =
+            {
+                ["Bundles"] = bundles.Select(b => (IReadOnlyList<CardModel>)b.Bundle.ToList()).ToList(),
+            },
+            // The kit's PickBundle names the bundle's first card (A) and its index (At).
+            OptionRefs = bundles.Select(b => (object?)b.Bundle.FirstOrDefault()).ToList(),
         };
     }
 
@@ -853,6 +945,16 @@ internal static class SimScreenAdvice
         // No HandBack: the reveal now follows a policy (GH #872), so F7 plays
         // it under the default `pause_on: "unsupported"`. A player who wants to
         // read the board themselves lists "CrystalSphere" in `pause_on`.
+        //
+        // The frame lane (W2-3) asks the model instead, cell AND tool, when
+        // CrystalSphere is one of its kinds: the decision then stops being
+        // local (SimAdvisor.RequestScreenAdvice).
+        if (reveal && SimCrystalSphereScreenHandler.MinigameOf(screen) is { } minigame)
+        {
+            decision.FrameScreen = "CrystalSphere";
+            decision.FrameInputs["Minigame"] = minigame;
+            decision.Cell = (cell, tool) => RevealCell(screen, cell, tool);
+        }
         return decision;
     }
 
@@ -1020,6 +1122,43 @@ internal static class SimScreenAdvice
             Logger.Log($"[SimScreenAdvice] Crystal sphere: the reveal failed: {ex.Message}");
             ForgetSphereAsk();
         }
+    }
+
+    /// <summary>
+    /// A frame-lane divination: <paramref name="tool"/> (0 small, 1 big)
+    /// through the screen's own buttons, then the hidden cell whose entity is
+    /// <paramref name="cell"/>. False when the cell is no longer hidden.
+    /// </summary>
+    private static bool RevealCell(NCrystalSphereScreen screen, object cell, int tool)
+    {
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+        Control? cells = screen.GetNodeOrNull<Control>("%Cells");
+        NCrystalSphereCell? node = cells == null
+            ? null
+            : UiHelper.FindAll<NCrystalSphereCell>(cells)
+                .FirstOrDefault(c => GodotObject.IsInstanceValid(c) && ReferenceEquals(c.Entity, cell) && c.Entity.IsHidden);
+        if (node == null)
+        {
+            return false;
+        }
+        if (tool == 1)
+        {
+            SelectBigDivination(screen);
+        }
+        else
+        {
+            Node? small = screen.GetNodeOrNull<Node>("%SmallDivinationButton");
+            if (small == null || !GodotObject.IsInstanceValid(small))
+            {
+                return false;
+            }
+            screen.Call(NCrystalSphereScreen.MethodName.SetSmallDivination, small);
+        }
+        TaskHelper.RunSafely(UiHelper.Click(node));
+        return true;
     }
 
     private static void ForgetSphereAsk()
@@ -1194,6 +1333,8 @@ internal static class SimScreenAdvice
             OptionRefs = options.Select(o => (object?)o.Option).ToList(),
             OptionNodes = options.Select(o => (Control?)o).ToList(),
             Choose = index => ChooseEventOption(room, index),
+            // The kit reads the event off EventSynchronizer (the same option objects).
+            FrameScreen = "Event",
         };
     }
 
@@ -1284,6 +1425,12 @@ internal static class SimScreenAdvice
             ScreenName = nameof(NFakeMerchant),
             OptionNodes = new List<Control?> { null }.Concat(slots.Select(s => (Control?)s)).ToList(),
             Choose = index => ChooseFakeMerchantOption(merchant, slots, index),
+            // The kit tells the fake merchant from a shop itself (its
+            // FakeMerchant event, not yet fought); Buy names the entry (Ref).
+            FrameScreen = "Shop",
+            FrameInputs = { ["ShopFailed"] = ScreenProgress.ShopFailed() },
+            OptionRefs = new List<object?> { null }.Concat(slots.Select(s => (object?)s.Entry)).ToList(),
+            Leave = () => ChooseFakeMerchantOption(merchant, slots, 0),
         };
     }
 
@@ -1521,6 +1668,12 @@ internal static class SimScreenAdvice
             // Option 0 is "leave" (no slot); the slots follow in option order.
             OptionNodes = new List<Control?> { null }.Concat(slots.Select(s => (Control?)s)).ToList(),
             Choose = index => ChooseShopOption(room, slots, index),
+            // The kit reads the stock off MerchantSynchronizer; what failed
+            // this visit (ScreenProgress) is the mod's to say.
+            FrameScreen = "Shop",
+            FrameInputs = { ["ShopFailed"] = ScreenProgress.ShopFailed() },
+            OptionRefs = new List<object?> { null }.Concat(slots.Select(s => (object?)s.Entry)).ToList(),
+            Leave = () => ChooseShopOption(room, slots, 0),
         };
     }
 
@@ -1556,7 +1709,9 @@ internal static class SimScreenAdvice
         {
             return false;
         }
-        TaskHelper.RunSafely(SimGameApi.Purchase(slot.Entry, room.Inventory.Inventory));
+        System.Threading.Tasks.Task<bool> purchase = SimGameApi.Purchase(slot.Entry, room.Inventory.Inventory);
+        ScreenProgress.NoteBuy(slot.Entry, purchase);
+        TaskHelper.RunSafely(purchase);
         return true;
     }
 
@@ -1665,6 +1820,10 @@ internal static class SimScreenAdvice
             Screen = map,
             ScreenName = nameof(NMapScreen),
             Choose = ChooseMapNode,
+            // The kit lists the travellable nodes itself (RunSessionMap) and
+            // adds the belt's usable potions (use_potion_ooc).
+            FrameScreen = "Map",
+            OptionRefs = available.Select(p => (object?)p.Point).ToList(),
         };
     }
 
@@ -1767,7 +1926,95 @@ internal static class SimScreenAdvice
             // (CardRewardAlternative.Generate adds Skip before any other).
             SkipNode = RewardSkipButton(screen),
             Choose = index => ChooseCardReward(screen, index),
+            FrameScreen = "CardReward",
+            FrameInputs = CardRewardInputs(screen, holders),
+            OptionRefs = holders.Select(h => (object?)h.CardModel).ToList(),
+            Alternative = j => ChooseCardRewardAlternative(screen, j),
         };
+    }
+
+    private static readonly FieldInfo? RewardExtraOptionsField =
+        typeof(NCardRewardSelectionScreen).GetField("_extraOptions", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly MethodInfo? RewardAlternateSelected =
+        typeof(NCardRewardSelectionScreen).GetMethod("OnAlternateRewardSelected", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? RewardsScreenSetField =
+        typeof(NRewardsScreen).GetField("_rewardsSet", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? CardRewardShownScreenField =
+        typeof(CardReward).GetField("_currentlyShownScreen", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    /// <summary>A card reward screen's alternatives (skip, reroll ...), in button order; empty when unreadable.</summary>
+    private static IReadOnlyList<CardRewardAlternative> RewardAlternatives(NCardRewardSelectionScreen screen) =>
+        RewardExtraOptionsField?.GetValue(screen) as IReadOnlyList<CardRewardAlternative> ?? Array.Empty<CardRewardAlternative>();
+
+    /// <summary>The loot screen's reward set (NRewardsScreen._rewardsSet).</summary>
+    internal static RewardsSet? RewardSetOf(NRewardsScreen screen) => RewardsScreenSetField?.GetValue(screen) as RewardsSet;
+
+    /// <summary>
+    /// The kit's inputs for a card reward: the cards and alternatives on
+    /// screen, and when the reward was opened from the loot screen
+    /// underneath, that loot's set, the reward being picked (the card reward
+    /// whose shown screen this is) and the ones already tried (the kit's
+    /// reward-set view: the rest of the loot stays in the frame).
+    /// </summary>
+    private static Dictionary<string, object?> CardRewardInputs(NCardRewardSelectionScreen screen, List<NGridCardHolder> holders)
+    {
+        var inputs = new Dictionary<string, object?>
+        {
+            ["RewardCards"] = holders.Select(h => h.CardModel!).ToList(),
+            ["RewardAlternatives"] = RewardAlternatives(screen),
+        };
+        NRewardsScreen? loot = UiHelper.FindAll<NRewardsScreen>(NOverlayStack.Instance ?? (Node)screen.GetParent())
+            .FirstOrDefault(n => GodotObject.IsInstanceValid(n));
+        if (loot != null && RewardSetOf(loot) is { } set)
+        {
+            Reward? active = set.Rewards.OfType<CardReward>()
+                .FirstOrDefault(r => ReferenceEquals(CardRewardShownScreenField?.GetValue(r), screen));
+            if (active != null)
+            {
+                inputs["RewardSet"] = set;
+                inputs["ActiveReward"] = active;
+                inputs["RewardAttempted"] = AttemptedRewards(set);
+            }
+        }
+        return inputs;
+    }
+
+    /// <summary>
+    /// A card reward's alternative <paramref name="j"/>, as its button does
+    /// (OnAlternateRewardSelected(j) completes the screen with cards + j). A
+    /// skip that leaves the reward on the loot screen is remembered there
+    /// (SkippedCardRewards), as the takeover's skip is.
+    /// </summary>
+    private static bool ChooseCardRewardAlternative(NCardRewardSelectionScreen screen, int j)
+    {
+        if (!(GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree()) || RewardAlternateSelected == null)
+        {
+            return false;
+        }
+        IReadOnlyList<CardRewardAlternative> alternatives = RewardAlternatives(screen);
+        if (j < 0 || j >= alternatives.Count)
+        {
+            return false;
+        }
+        try
+        {
+            bool leavesReward = alternatives[j].AfterSelected != MegaCrit.Sts2.Core.Entities.Rewards.PostAlternateCardRewardAction.EndSelectionAndCompleteReward;
+            RewardAlternateSelected.Invoke(screen, new object[] { j });
+            if (leavesReward && _openedCardReward != null)
+            {
+                SkippedCardRewards.Add(_openedCardReward);
+                _openedCardReward = null;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[SimScreenAdvice] Card-reward alternative {j} failed: {ex.GetBaseException().Message}");
+            return false;
+        }
     }
 
     /// <summary>
@@ -1903,6 +2150,22 @@ internal static class SimScreenAdvice
             OptionNodes = holders.Select(h => (Control?)h).ToList(),
             SkipNode = SkipButton(screen),
             Choose = index => ChooseGeneratedCard(screen, index),
+            // The headless engine's CardSelect for FromChooseACardScreen:
+            // one card, none when the screen can be skipped (the kit's
+            // ConfirmSelection with nothing picked = the skip button).
+            FrameScreen = "CardSelect",
+            FrameInputs =
+            {
+                ["SelectOptions"] = holders.Select(h => h.CardModel!).ToList(),
+                ["SelectMin"] = canSkip ? 0 : 1,
+                ["SelectMax"] = 1,
+                ["SelectCancelable"] = false,
+                ["SelectedIndices"] = new List<int>(),
+                ["SelectMethod"] = "FromChooseACardScreen",
+                ["SelectCancelUsed"] = ScreenProgress.CancelUsedHere(),
+            },
+            OptionRefs = holders.Select(h => (object?)h.CardModel).ToList(),
+            Confirm = () => ChooseGeneratedCard(screen, holders.Count),
         };
     }
 
@@ -2039,6 +2302,13 @@ internal static class SimScreenAdvice
         // answer it (PotionSwapAdvice). Otherwise, as before, proceed past it.
         if (buttons.Count == 0)
         {
+            // The frame lane's Rewards decision covers the full belt itself
+            // (discard, drink, or leave it), ahead of the potion_swap surface.
+            SimScreenDecision? blockedLoot = DescribeBlockedLoot(screen);
+            if (blockedLoot != null)
+            {
+                return blockedLoot;
+            }
             SimScreenDecision? swap = DescribePotionSwap(screen);
             if (swap != null)
             {
@@ -2073,7 +2343,7 @@ internal static class SimScreenAdvice
             Label = advice.Options[bestIndex].Label,
         };
 
-        return new SimScreenDecision
+        var loot = new SimScreenDecision
         {
             AdviceFor = NonCombatBridgeProtocol.RewardScreenState,
             OptionCount = buttons.Count + 1,
@@ -2082,7 +2352,59 @@ internal static class SimScreenAdvice
             Local = true,
             LocalAdvice = advice,
             Choose = index => ChooseReward(screen, index),
+            OptionRefs = buttons.Select(b => (object?)b.Reward).Append(null).ToList(),
         };
+        AttachRewardsFrame(loot, screen);
+        return loot;
+    }
+
+    /// <summary>
+    /// The loot screen as the kit's Rewards decision (frame lane, W2-3): the
+    /// set and what was tried on it, a reward taken by its object (any
+    /// enabled button holding it), the proceed as Leave. With the lane on
+    /// for Rewards, the take-it-all local answer is replaced by the model's
+    /// pick (SimAdvisor.RequestScreenAdvice); gold and side-effect-free
+    /// relics come back from the kit as automatic steps.
+    /// </summary>
+    private static void AttachRewardsFrame(SimScreenDecision d, NRewardsScreen screen)
+    {
+        if (RewardSetOf(screen) is not { } set)
+        {
+            return;
+        }
+        d.FrameScreen = "Rewards";
+        d.FrameInputs["RewardSet"] = set;
+        d.FrameInputs["RewardAttempted"] = AttemptedRewards(set);
+        d.ChooseRef = reward => ClickRewardOf(screen, reward);
+        d.Leave = () => ClickProceed(UiHelper.FindFirst<NProceedButton>(screen));
+        if (d.State.Count == 0)
+        {
+            RunState? runState = RunManager.Instance.DebugOnlyGetState();
+            d.State = new Dictionary<string, object> { [NonCombatBridgeProtocol.TypeField] = NonCombatBridgeProtocol.RewardScreenState };
+            SimStateExtractor.ApplyEnvelope(d.State, runState, LocalContext.GetMe(runState));
+        }
+    }
+
+    /// <summary>The rewards of <paramref name="set"/> the mod already opened and left, or declined (the kit's RewardAttempted).</summary>
+    private static List<Reward> AttemptedRewards(RewardsSet set) =>
+        set.Rewards.Where(r => SkippedCardRewards.Contains(r) || ShownCardRewards.Contains(r) || DeclinedSwapRewards.Contains(r)).ToList();
+
+    /// <summary>Clicks the enabled loot button holding <paramref name="reward"/>.</summary>
+    private static bool ClickRewardOf(NRewardsScreen screen, object reward)
+    {
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return false;
+        }
+        NRewardButton? button = UiHelper.FindAll<NRewardButton>(screen)
+            .FirstOrDefault(b => GodotObject.IsInstanceValid(b) && b.IsEnabled && ReferenceEquals(b.Reward, reward));
+        if (button == null)
+        {
+            return false;
+        }
+        _openedCardReward = button.Reward is CardReward card ? card : null;
+        TaskHelper.RunSafely(UiHelper.Click(button));
+        return true;
     }
 
     /// <summary>A potion's display name, or its id if the loc lookup throws.</summary>
@@ -2175,6 +2497,47 @@ internal static class SimScreenAdvice
                         string.Join(",", belt),
             Choose = index => ChoosePotionSwap(screen, button, index, belt.Count),
         };
+    }
+
+    /// <summary>
+    /// The loot screen with only a full-belt potion left (or nothing): as the
+    /// kit's Rewards decision when the frame lane takes it, else null. The
+    /// kit offers the discards, a drink and the proceed; a discard frees the
+    /// slot, and the potion is then a plain TakeReward on the next frame.
+    /// </summary>
+    private static SimScreenDecision? DescribeBlockedLoot(NRewardsScreen screen)
+    {
+        if (!FrameLane.Covers("Rewards"))
+        {
+            return null;
+        }
+        NProceedButton? proceed = UiHelper.FindFirst<NProceedButton>(screen);
+        Player? me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+        List<NRewardButton> blocked = me == null ? new List<NRewardButton>() : FullBeltPotionRewards(screen, me);
+        if (blocked.Count == 0 || proceed == null || !proceed.IsEnabled)
+        {
+            return null;
+        }
+        var d = new SimScreenDecision
+        {
+            AdviceFor = NonCombatBridgeProtocol.RewardScreenState,
+            OptionCount = 1,
+            Screen = screen,
+            ScreenName = nameof(NRewardsScreen) + " (full belt)",
+            Local = true,
+            LocalAdvice = new SimAdvice
+            {
+                Note = L10n.T("loot: claim everything, then proceed"),
+                Best = new SimBestAction { Action = "choose", Index = 0, Label = "proceed" },
+                Options = { new SimAdviceOption { Label = "proceed", IsBest = true } },
+            },
+            OptionLabels = new List<string> { "proceed" },
+            OptionRefs = new List<object?> { null },
+            Choose = index => ChooseReward(screen, index),
+            Signature = "loot-full-belt:" + string.Join(",", me!.PotionSlots.Select(p => p?.Id.Entry ?? "-")),
+        };
+        AttachRewardsFrame(d, screen);
+        return d.FrameScreen != null ? d : null;
     }
 
     /// <summary>Full-belt potion rewards still on the screen that we have not
@@ -2611,7 +2974,83 @@ internal static class SimScreenAdvice
                 index >= holders.Count
                     ? ConfirmHandSelection(hand)
                     : ChooseHandCard(hand, index),
+            FrameScreen = "CardSelect",
+            FrameInputs = HandSelectInputs(hand, holders.Select(h => h.CardNode!.Model!).ToList(), minSelect, maxSelect),
+            OptionRefs = holders.Select(h => (object?)h.CardNode!.Model).ToList(),
+            Confirm = () => ConfirmHandSelection(hand),
         };
+    }
+
+    private static readonly FieldInfo? HandSelectedField =
+        typeof(NPlayerHand).GetField("_selectedCards", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? HandPrefsField =
+        typeof(NPlayerHand).GetField("_prefs", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    /// <summary>The hand selection's options in the order it opened with (a picked card leaves the hand, the kit keeps its slot).</summary>
+    private static List<CardModel>? _handSelectOrder;
+
+    /// <summary>
+    /// The kit's inputs for an in-hand selection: every option the selection
+    /// opened with (what is still in hand plus what is already picked, in
+    /// the hand's order when the selection began), the picked ones as
+    /// SelectedIndices, and the prefs and source the CardSelectCmd entry
+    /// point was called with (SimCardSelectContext).
+    /// </summary>
+    private static Dictionary<string, object?> HandSelectInputs(NPlayerHand hand, List<CardModel> inHand, int min, int max)
+    {
+        var picked = new List<CardModel>();
+        if (HandSelectedField?.GetValue(hand) is System.Collections.IEnumerable sel)
+        {
+            foreach (object? o in sel)
+            {
+                if (o is CardModel c)
+                {
+                    picked.Add(c);
+                }
+            }
+        }
+        List<CardModel> options;
+        if (picked.Count == 0)
+        {
+            options = inHand;
+            _handSelectOrder = inHand;
+        }
+        else if (_handSelectOrder != null && picked.All(_handSelectOrder.Contains) && inHand.All(_handSelectOrder.Contains))
+        {
+            options = _handSelectOrder.Where(c => inHand.Contains(c) || picked.Contains(c)).ToList();
+        }
+        else
+        {
+            options = inHand.Concat(picked).ToList();
+        }
+        var inputs = CardSelectContextInputs(HandPrefsField?.GetValue(hand) as CardSelectorPrefs?, min, max);
+        inputs["SelectOptions"] = options;
+        inputs["SelectedIndices"] = picked.Select(c => options.IndexOf(c)).Where(i => i >= 0).ToList();
+        return inputs;
+    }
+
+    /// <summary>
+    /// The select's prefs and source as the kit's LiveContext spells them
+    /// (SelectMin/Max/Cancelable, the prompt, the CardSelectCmd method, the
+    /// enchantment and the model that opened it), plus the room's one cancel.
+    /// </summary>
+    private static Dictionary<string, object?> CardSelectContextInputs(CardSelectorPrefs? prefs, int min, int max)
+    {
+        (string? source, string? promptKey, _, bool? cancelable) = SimCardSelectContext.Peek();
+        var inputs = new Dictionary<string, object?>
+        {
+            ["SelectMin"] = prefs?.MinSelect ?? min,
+            ["SelectMax"] = prefs?.MaxSelect ?? max,
+            ["SelectCancelable"] = prefs?.Cancelable ?? cancelable ?? false,
+            ["SelectMethod"] = source,
+            ["SelectPromptTable"] = prefs?.Prompt?.LocTable ?? SimCardSelectContext.PromptTable,
+            ["SelectPromptKey"] = prefs?.Prompt?.LocEntryKey ?? promptKey,
+            ["SelectEnchantment"] = SimCardSelectContext.EnchantmentObject,
+            ["SelectSource"] = SimCardSelectContext.SourceObject as AbstractModel,
+            ["SelectCancelUsed"] = ScreenProgress.CancelUsedHere(),
+        };
+        return inputs;
     }
 
     /// <summary>
@@ -3003,7 +3442,98 @@ internal static class SimScreenAdvice
                 index >= holders.Count
                     ? ConfirmGridSelection(screen)
                     : ChooseGridCard(screen, index),
+            FrameScreen = "CardSelect",
+            FrameInputs = GridSelectInputs(screen, holders, minSelect, maxSelect),
+            ChooseRef = card => ChooseGridCardRef(screen, card),
+            Confirm = () => ConfirmGridSelection(screen),
+            Leave = () => CancelGridSelection(screen),
         };
+    }
+
+    private static readonly FieldInfo? GridCardsField =
+        typeof(NCardGridSelectionScreen).GetField("_cards", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly MethodInfo? GridCardClicked =
+        typeof(NCardGridSelectionScreen).GetMethod("OnCardClicked", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    /// <summary>
+    /// The kit's inputs for a grid select: every card the screen was opened
+    /// with (its <c>_cards</c>, the grid's whole list, not only the chunk
+    /// that has holders), the picked ones as SelectedIndices, the prefs and
+    /// the source (SimCardSelectContext), the enchantment an enchant grid
+    /// stamps.
+    /// </summary>
+    private static Dictionary<string, object?> GridSelectInputs(
+        NCardGridSelectionScreen screen, List<NGridCardHolder> holders, int min, int max)
+    {
+        List<CardModel> options = (GridCardsField?.GetValue(screen) as IEnumerable<CardModel>)?.ToList()
+            ?? holders.Select(h => h.CardModel!).ToList();
+        HashSet<CardModel>? picked = SelectedCards(screen);
+        object? prefs = screen.GetType().GetField("_prefs", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(screen);
+        var inputs = CardSelectContextInputs(prefs as CardSelectorPrefs?, min, max);
+        inputs["SelectOptions"] = options;
+        inputs["SelectedIndices"] = picked == null
+            ? new List<int>()
+            : options.Select((c, i) => (c, i)).Where(x => picked.Contains(x.c)).Select(x => x.i).ToList();
+        if (screen is NDeckEnchantSelectScreen && DeckEnchantField?.GetValue(screen) is EnchantmentModel enchantment)
+        {
+            inputs["SelectEnchantment"] = enchantment;
+        }
+        return inputs;
+    }
+
+    /// <summary>
+    /// Picks <paramref name="card"/> on a grid: its holder when it has one
+    /// (the same press as <see cref="ChooseGridCard"/>), else the screen's
+    /// own OnCardClicked (a card in a chunk of the grid without holders).
+    /// </summary>
+    private static bool ChooseGridCardRef(NCardGridSelectionScreen screen, object card)
+    {
+        if (!(GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree()) || card is not CardModel model)
+        {
+            return false;
+        }
+        List<NGridCardHolder> holders = SelectableHolders(screen);
+        int index = holders.FindIndex(h => ReferenceEquals(h.CardModel, model));
+        if (index >= 0)
+        {
+            return ChooseGridCard(screen, index);
+        }
+        if (GridCardClicked == null || (GridCardsField?.GetValue(screen) as IEnumerable<CardModel>)?.Contains(model) != true)
+        {
+            return false;
+        }
+        try
+        {
+            GridCardClicked.Invoke(screen, new object[] { model });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Log($"[SimScreenAdvice] Grid pick by reference failed: {ex.GetBaseException().Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Cancels a grid select (the kit's Leave on a cancelable select): its
+    /// close button (<c>%Close</c>, enabled only when the prefs allow it).
+    /// The room's one cancel is then used (ScreenProgress).
+    /// </summary>
+    private static bool CancelGridSelection(NCardGridSelectionScreen screen)
+    {
+        if (!(GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree()))
+        {
+            return false;
+        }
+        NBackButton? close = screen.GetNodeOrNull<NBackButton>("%Close");
+        if (close == null || !GodotObject.IsInstanceValid(close) || !close.IsEnabled || !close.IsVisibleInTree())
+        {
+            return false;
+        }
+        ScreenProgress.NoteCancel();
+        TaskHelper.RunSafely(UiHelper.Click(close));
+        return true;
     }
 
     /// <summary>

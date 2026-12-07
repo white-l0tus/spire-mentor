@@ -1537,7 +1537,20 @@ internal sealed class SimAdvisor
         // first card reward, measured 2026-08-05) the reply ALWAYS arrived
         // after a cancellation, so a card reward screen showed nothing at
         // all. Let a request for the same screen node run to completion.
-        if (!screen.Local && _inflightRequestId != null &&
+        // Direct Frame Bridge (W2-3): a decision whose kind the frame lane
+        // takes goes to the advisor as a v6 frame, even one the mod answers
+        // itself today (the loot, the crystal sphere); a step the learning
+        // host takes without a decision (the kit's LiveFrame.Auto) becomes a
+        // local answer. Every other way, today's path below, untouched.
+        FrameRoute frameRoute = FrameRoute.Legacy;
+        if (screen.FrameScreen != null)
+        {
+            // An unusable v6 reply re-asks this decision once on today's path.
+            frameRoute = _frameSkipOnce ? FrameRoute.Shadow : FrameLane.Route(screen.FrameScreen, AdvisorFrameCapability);
+            _frameSkipOnce = false;
+        }
+        bool asks = !screen.Local || frameRoute == FrameRoute.V6;
+        if (asks && _inflightRequestId != null &&
             _inflightScreen != null && ReferenceEquals(_inflightScreen, screen.Screen))
         {
             return;
@@ -1557,7 +1570,23 @@ internal sealed class SimAdvisor
             SimActionLog.Note(L10n.T("Auto-play off — run over"));
         }
 
-        if (screen.Local)
+        FrameCapture? screenFrame = null;
+        if (frameRoute != FrameRoute.Legacy)
+        {
+            long frameStateId = screen.State.TryGetValue("state_id", out object? fsid) && fsid is long fs ? fs : -1;
+            KitRead? read = FrameLane.CaptureScreen(screen, frameStateId);
+            if (frameRoute == FrameRoute.V6 && read?.Auto is KitAuto auto && AutoDecision(screen, auto, frameStateId) is { } local)
+            {
+                screen = local;
+                _lastScreen = screen;
+            }
+            else if (frameRoute == FrameRoute.V6 && read?.Frame is FrameCapture f)
+            {
+                screenFrame = f;
+            }
+        }
+
+        if (screen.Local && screenFrame == null)
         {
             DropInflight();
             _lastBest = screen.LocalAdvice?.Best;
@@ -1589,7 +1618,16 @@ internal sealed class SimAdvisor
             return;
         }
 
+        if (screenFrame != null && screen.State.Count == 0)
+        {
+            // A decision the mod answered itself has no request yet: the
+            // envelope the advisor's run tracking reads, under its advice_for.
+            RunState? frameRun = RunManager.Instance.DebugOnlyGetState();
+            screen.State = new Dictionary<string, object> { [NonCombatBridgeProtocol.TypeField] = screen.AdviceFor };
+            SimStateExtractor.ApplyEnvelope(screen.State, frameRun, LocalContext.GetMe(frameRun));
+        }
         long stateId = screen.State.TryGetValue("state_id", out object? sidObj) && sidObj is long sid ? sid : -1;
+        HandleTable? screenHandles = null;
         // Given back on every way out but a sent request, as in
         // RequestAdviceNow (GH #989).
         List<Dictionary<string, object?>>? screenLog = SimCombatLog.Drain();
@@ -1608,6 +1646,15 @@ internal sealed class SimAdvisor
                 ["brain"] = brain,
             };
             AddLanguage(payload);
+            if (screenFrame != null)
+            {
+                Player? framePlayer = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+                screenHandles = HandleTable.ForScreen(
+                    stateId, screenFrame.Kind, screen.Screen, screen.SignatureOrDefault,
+                    framePlayer != null ? HandleExec.CombatRefOf(framePlayer) : null, screenFrame.CombatUid,
+                    screenFrame.Round, screenFrame.Turn, screenFrame.Crc32, screenFrame.Handles, screen);
+                FrameWire.Attach(payload, screenFrame, Array.Empty<int>());
+            }
 
             DropInflight();
 
@@ -1637,6 +1684,11 @@ internal sealed class SimAdvisor
             _inflightEpoch = _positionEpoch;
             _inflightSignature = screen.SignatureOrDefault;
             _inflightBrain = brain;
+            if (screenHandles != null)
+            {
+                screenHandles.RequestId = requestId;
+            }
+            _inflightHandles = screenHandles;
             ClearActedFrom();
             UpdateThinkFps();
             SimHud.Instance.SetAdvisorStatus(SimAdvisorStatus.Thinking);
@@ -1645,6 +1697,110 @@ internal sealed class SimAdvisor
         {
             SimCombatLog.Requeue(screenLog);
         }
+    }
+
+    /// <summary>
+    /// The kit's automatic step (LiveFrame.Auto, design 4.2.3) as a local
+    /// decision on <paramref name="d"/>'s screen: shown, and pressed by F6 /
+    /// autoplay through <see cref="SimBestAction.Act"/> without asking the
+    /// model -- the learning host never asked it either. Null when the step
+    /// has no press on this screen (today's answer stands then).
+    /// </summary>
+    private static SimScreenDecision? AutoDecision(SimScreenDecision d, KitAuto auto, long stateId)
+    {
+        Func<bool>? act = null;
+        string what = auto.Kind;
+        switch (auto.Kind)
+        {
+            case "OpenChest":
+            case "EmptyChest":
+                // The treasure room's own mechanical decision: its one press is
+                // the chest while it is shut, the proceed once it is open.
+                if (d.Local && d.FrameScreen == "Treasure")
+                {
+                    act = () => d.Choose(0);
+                    what = auto.Kind == "OpenChest" ? L10n.T("treasure: open the chest") : L10n.T("treasure: proceed");
+                }
+                break;
+            case "TakeRelic":
+            case "TakeReward":
+                if (auto.Target is object target)
+                {
+                    act = () => d.ChooseRef?.Invoke(target) ?? (d.IndexOfRef(target) is int i && i >= 0 && d.Choose(i));
+                    what = d.IndexOfRef(target) is int at && at >= 0 && at < d.OptionLabels.Count
+                        ? d.OptionLabels[at]
+                        : target is MegaCrit.Sts2.Core.Rewards.GoldReward gold ? L10n.F("Gold {0}", gold.Amount) : auto.Kind;
+                }
+                break;
+            case "SubmitSelection":
+                act = () => SubmitSelectionStep(d, auto.Count);
+                what = auto.Count == 0 ? L10n.T("Confirm") : L10n.F("take all {0}", auto.Count);
+                break;
+        }
+        if (act == null)
+        {
+            FrameLane.LogAutoDone(stateId, d.FrameScreen ?? "?", auto.Kind, ok: false);
+            return null;
+        }
+        Func<bool> press = act;
+        string screenName = d.FrameScreen ?? "?";
+        string kind = auto.Kind;
+        var best = new SimBestAction
+        {
+            Action = "choose",
+            Index = 0,
+            Label = what,
+            Act = () =>
+            {
+                bool ok = press();
+                FrameLane.LogAutoDone(stateId, screenName, kind, ok);
+                return ok;
+            },
+        };
+        return new SimScreenDecision
+        {
+            AdviceFor = d.AdviceFor,
+            State = d.State,
+            OptionCount = 1,
+            OptionLabels = new List<string> { what },
+            Signature = d.SignatureOrDefault,
+            Screen = d.Screen,
+            ScreenName = d.ScreenName,
+            Local = true,
+            LocalAdvice = new SimAdvice
+            {
+                Note = L10n.F("automatic step: {0}", what),
+                Best = best,
+                Options = { new SimAdviceOption { Label = what, IsBest = true } },
+            },
+            Choose = _ => best.Act(),
+            OptionRefs = d.OptionRefs,
+            OptionNodes = d.OptionNodes,
+            FrameScreen = d.FrameScreen,
+        };
+    }
+
+    /// <summary>
+    /// One press of the kit's SubmitSelection (nothing to choose: the first
+    /// <paramref name="count"/> options, then confirm): the next of them not
+    /// yet picked, or the confirm once all are.
+    /// </summary>
+    private static bool SubmitSelectionStep(SimScreenDecision d, int count)
+    {
+        if (count > 0 && d.FrameInputs.TryGetValue("SelectOptions", out object? o) && o is System.Collections.IList options)
+        {
+            var picked = d.FrameInputs.TryGetValue("SelectedIndices", out object? s) && s is IEnumerable<int> sel
+                ? new HashSet<int>(sel)
+                : new HashSet<int>();
+            for (int i = 0; i < Math.Min(count, options.Count); i++)
+            {
+                if (!picked.Contains(i) && options[i] is object card)
+                {
+                    return d.ChooseRef?.Invoke(card) ?? (d.IndexOfRef(card) is int at && at >= 0 && d.Choose(at));
+                }
+            }
+        }
+        return d.Confirm != null ? d.Confirm() : d.Choose(d.OptionCount);
     }
 
     /// <summary>Bumped on every SetAutoPlay (arm, disarm, autobattle):
@@ -1816,14 +1972,18 @@ internal sealed class SimAdvisor
                 if (v6 != null)
                 {
                     Player? me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
-                    string? why = !isCombat ? "a v6 reply to a screen request"
-                        : forHandles == null ? "a v6 reply to a request without a frame"
-                        : me == null ? "no local player"
+                    string? why = forHandles == null ? "a v6 reply to a request without a frame"
+                        : forHandles.IsScreen == isCombat ? "a v6 reply to another kind of decision"
+                        : !forHandles.IsScreen && me == null ? "no local player"
+                        : forHandles.IsScreen && forHandles.Decision is not SimScreenDecision ? "a screen frame without its decision"
                         : null;
                     string? stale = null;
-                    SimAdvice? converted = why == null
-                        ? AdviceV6.ToSimAdvice(v6, forHandles!, new LiveCombatIndexView(me!), out why, out stale)
-                        : null;
+                    // A screen frame (W2-3): option indices, map nodes and belt
+                    // slots from the decision it was captured on.
+                    SimAdvice? converted = why != null ? null
+                        : forHandles!.IsScreen
+                            ? AdviceV6.ToScreenAdvice(v6, forHandles, new ScreenView((SimScreenDecision)forHandles.Decision!, me), out why, out stale)
+                            : AdviceV6.ToSimAdvice(v6, forHandles, new LiveCombatIndexView(me!), out why, out stale);
                     if (converted == null)
                     {
                         FrameLane.NoteV6Failure(why ?? "unusable");
@@ -1832,7 +1992,7 @@ internal sealed class SimAdvisor
                         return;
                     }
                     FrameLane.NoteV6Ok();
-                    FrameLane.LogV6Reply(requestId, forStateId, v6, stale);
+                    FrameLane.LogV6Reply(requestId, forStateId, v6, stale, forHandles!.Kind);
                     if (stale != null)
                     {
                         Logger.Log($"[SimAdvisor] v6 advice {requestId}: {stale}; shown, not played.");
@@ -2008,8 +2168,10 @@ internal sealed class SimAdvisor
             // Screen decisions (card reward, Armaments-style card select,
             // loot) are executed by clicking the live screen, not by queuing
             // a combat action -- and they can be open mid-combat, so they
-            // have to be handled before the combat guards below.
-            if (best.Action is "choose" or "skip")
+            // have to be handled before the combat guards below. A screen
+            // frame's handle (a potion drunk on the map too) and a frame-lane
+            // automatic step are screen decisions whatever their verb.
+            if (best.Action is "choose" or "skip" || best.Frame is { IsScreen: true } || best.Act != null)
             {
                 ExecuteScreenChoice(best);
                 return;
@@ -2422,13 +2584,18 @@ internal sealed class SimAdvisor
             return;
         }
 
-        int index = best.Action == "skip" ? current.OptionCount : best.Index;
-        if (index < 0)
+        // Wire v6 (W2-3): the candidate's handle on the screen it was
+        // captured on, by its object; a frame-lane automatic step by its
+        // own press. Neither goes through an option index.
+        bool byHandle = best.Frame is { IsScreen: true };
+        bool byAct = !byHandle && best.Act != null;
+        int index = byHandle || byAct ? -1 : best.Action == "skip" ? current.OptionCount : best.Index;
+        if (!byHandle && !byAct && index < 0)
         {
             Logger.Log($"[SimAdvisor] Takeover: recommendation has no option index ({best.Action}).");
             return;
         }
-        if (best.Action != "skip")
+        if (!byHandle && !byAct && best.Action != "skip")
         {
             index = ReconcileIndex(current, best, index);
             if (index < 0)
@@ -2465,7 +2632,8 @@ internal sealed class SimAdvisor
             _choiceWindowHistoryMark = historyMark;
         }
 
-        string key = $"{current.Screen?.GetInstanceId()}|{current.SignatureOrDefault}|{index}";
+        string key = $"{current.Screen?.GetInstanceId()}|{current.SignatureOrDefault}|" +
+                     (byHandle ? $"cand{best.Cand}:{best.Label}" : byAct ? "auto:" + best.Label : index.ToString());
 
         // Rapid-repeat dedupe (autoplay only). A screen needs real time to
         // retire after a press (animation + save write), and while it lingers
@@ -2548,7 +2716,26 @@ internal sealed class SimAdvisor
 
         // Whatever this decision resolves to is the AI's pick, not the human's.
         SimChoiceCapture.MarkAiChoice(current.Screen, current.SignatureOrDefault);
-        if (!current.Choose(index))
+        if (byHandle)
+        {
+            HandleTable table = best.Frame!;
+            HandleExec.Outcome outcome = HandleExec.ExecuteScreen(best, current, _shownRequestId, out string why);
+            FrameLane.LogExecuted(table, best.Cand, outcome.ToString().ToLowerInvariant(), why);
+            if (outcome == HandleExec.Outcome.Stale)
+            {
+                Logger.Log($"[SimAdvisor] Takeover: {best.Label} (cand {best.Cand}) on {current.ScreenName} no longer stands: {why}; asking again.");
+                _lastScreen = null;
+                ScheduleAdvice();
+                return;
+            }
+            if (outcome == HandleExec.Outcome.Refused)
+            {
+                Logger.Log($"[SimAdvisor] Takeover: {best.Label} (cand {best.Cand}) on {current.ScreenName} refused: {why}; asking again.");
+                ScheduleReaskAfterCooldown("Refused handle");
+                return;
+            }
+        }
+        else if (byAct ? !best.Act!() : !current.Choose(index))
         {
             // The screen is still up and unchanged, so no game event will ask
             // again: without a re-ask, a press the game dropped wedges the run
@@ -2574,6 +2761,7 @@ internal sealed class SimAdvisor
         });
         Logger.Log($"[SimAdvisor] Takeover executed on {current.ScreenName}: " +
                    $"{(string.IsNullOrEmpty(best.Label) ? index.ToString() : best.Label)}" +
+                   (byHandle ? $" (cand {best.Cand})" : "") +
                    NoteSuffix());
 
         // The click either closes the screen or advances it (loot claims one

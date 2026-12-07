@@ -23,6 +23,8 @@
   "stall_timeout_seconds": 300,
   "think_fps": 10,
   "run_timeout_minutes": 360,
-  "_frame_lane": "Development only: \"off\" (default) keeps today's advice path untouched. \"shadow\" also encodes each combat turn with the in-game frame kit and writes it to logs/frames; advice does not change. \"on\" sends those combat frames to an advisor that supports them (wire v6) and plays its pick by the frame's own card and target; anything else falls back to today's path.",
-  "frame_lane": "off"
+  "_frame_lane": "Development only: \"off\" (default) keeps today's advice path untouched. \"shadow\" also encodes each decision (fight turns, card selects, every screen out of a fight) with the in-game frame kit and writes it to logs/frames; advice does not change. \"on\" sends those frames to an advisor that supports them (wire v6) and plays its pick by the frame's own objects (card, target, reward, map node ...); anything else falls back to today's path.",
+  "frame_lane": "off",
+  "_frame_lane_kinds": "Development only: which decision kinds frame_lane covers, comma-separated: Combat, CardSelect, CardReward, Bundle, Rewards, CrystalSphere, Event, Rest, Shop, Treasure, Map. Empty = all of them; \"none\" = none. A kind left out goes today's path (the per-kind rollback).",
+  "frame_lane_kinds": ""
 }
