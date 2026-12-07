@@ -32,6 +32,22 @@ pub const H_IN_FIGHT: usize = 11;
 /// Header index of the encoder's running count of keys missing from the vocabulary.
 pub const H_VOCAB_MISSING: usize = 14;
 
+/// A copy of `f` (the adapter's `Frame` is not `Clone`): its records and
+/// header; the encoder's scratch rows start empty.
+#[must_use]
+pub fn copy(f: &Frame) -> Frame {
+    let mut c = Frame::default();
+    c.header = f.header;
+    c.ti.clone_from(&f.ti);
+    c.tf.clone_from(&f.tf);
+    c.tp.clone_from(&f.tp);
+    c.ci.clone_from(&f.ci);
+    c.cf.clone_from(&f.cf);
+    c.tok_base = f.tok_base;
+    c.cand_base = f.cand_base;
+    c
+}
+
 /// The byte length of a frame of `tokens` records and `cands` candidates.
 #[must_use]
 pub const fn frame_len(tokens: usize, cands: usize) -> usize {

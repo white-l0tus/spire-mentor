@@ -675,6 +675,35 @@ impl Checked {
     pub(super) fn into_value(self) -> Value {
         self.0
     }
+
+    /// A display-only addition to a checked answer (the annotation lane,
+    /// [`super::annotate`]): `add` may put fields on it but never change what
+    /// the contract checked. When `best`, `plan`, `estimate`, `contract`,
+    /// `hand_back`, an option row's `cand` / `prob` / `rank` / `is_best`, or
+    /// the rows themselves changed, or a position field appeared, the
+    /// addition is dropped whole and the answer leaves as it was checked.
+    /// Returns whether the addition stood.
+    #[must_use]
+    pub(super) fn with_display(self, add: impl FnOnce(&mut Value)) -> (Self, bool) {
+        const FIXED: [&str; 5] = ["best", "plan", "estimate", "contract", "hand_back"];
+        const ROW: [&str; 4] = ["cand", "prob", "rank", "is_best"];
+        let rows = |v: &Value| -> Vec<Vec<Value>> {
+            v.get("options")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|o| ROW.iter().map(|k| o[*k].clone()).collect()).collect())
+                .unwrap_or_default()
+        };
+        let mut next = self.0.clone();
+        add(&mut next);
+        let same = FIXED.iter().all(|k| self.0.get(*k) == next.get(*k))
+            && rows(&self.0) == rows(&next)
+            && strip_positions(&mut next.clone()) == 0;
+        if same {
+            (Self(next), true)
+        } else {
+            (self, false)
+        }
+    }
 }
 
 /// What [`check_out`] checks an answer against.

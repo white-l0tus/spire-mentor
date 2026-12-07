@@ -9,7 +9,8 @@
 //!                               ├─ sync    board -> EntityMap (UIDs), handles -> keys
 //!                               ├─ tactics track B: the rebuild's rules and search,
 //!                               │          only through the gate (G-B1), track A's prior
-//!                               └─ contract (C-OUT) ─▶ reply (v6 advice)
+//!                               ├─ contract (C-OUT) ─▶ Checked
+//!                               └─ annotate (display only, out of a fight) ─▶ reply (v6 advice)
 //! ```
 //!
 //! Track A answers every frame: a fight turn, a card select in a fight, and
@@ -18,9 +19,12 @@
 //! Track B may only improve a fight turn's move; on any other decision it is
 //! skipped with the kind as the reason, and any failure of it (an unknown
 //! id, a board without UIDs, candidates that do not pair) skips it and track
-//! A's move goes out as it was. A request without `frame` never reaches
-//! this module.
+//! A's move goes out as it was. The annotation lane adds the old screen
+//! path's values ahead and route preview after the answer is checked, only
+//! through its own gate, and can never change it. A request without `frame`
+//! never reaches this module.
 
+pub mod annotate;
 pub mod contract;
 pub mod frame_codec;
 pub mod gate;
@@ -131,8 +135,9 @@ impl Lane {
         self.answer_checked(infer, board, req, adm, runner, note_tag).map(reply::send)
     }
 
-    /// [`Self::answer`] before it leaves: the checked answer, for
-    /// [`reply::send`].
+    /// [`Self::answer`] before it leaves: the checked answer, which the
+    /// annotation lane may still add display fields to
+    /// ([`annotate::attach`]) before [`reply::send`].
     ///
     /// # Errors
     ///

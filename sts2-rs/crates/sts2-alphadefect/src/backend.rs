@@ -1020,6 +1020,22 @@ impl AlphaDefect {
         advice_for: &str,
         ctx: Context<'_>,
     ) -> Result<Value, InstinctError> {
+        self.dispatch_keep(model, t, state, advice_for, ctx, &mut None)
+    }
+
+    /// [`Self::dispatch`], leaving the screen path's first read in `keep`
+    /// (the frame lane's annotation: the rebuild's frame of the decision and
+    /// each candidate's value ahead), even when the screen's answer fails
+    /// after the read.
+    fn dispatch_keep(
+        &self,
+        model: &Model,
+        t: &mut RunTrack,
+        state: &Value,
+        advice_for: &str,
+        ctx: Context<'_>,
+        keep: &mut Option<Read>,
+    ) -> Result<Value, InstinctError> {
         let version = FOOL_EXTERNAL_GAME_VERSION;
         match advice_for {
             "combat_action" => return self.combat(model, t, state, ctx),
@@ -1140,6 +1156,7 @@ impl AlphaDefect {
             }
         };
         let read = ev.first.take();
+        keep.clone_from(&read);
         if let (Some(r), Some(p)) = (&read, ev.pick.take()) {
             *lock(&self.last) = Some((p, r.clone()));
         }
@@ -3302,8 +3319,8 @@ impl AlphaDefect {
 
     /// A request that carries the kit's frame (protocol v6), of any
     /// decision kind: answered from the frame ([`crate::live`]), track B on
-    /// a fight turn; the old way, with the reason on `advice.contract`,
-    /// when the lane is off or refuses it.
+    /// a fight turn, the annotation lane out of a fight; the old way, with
+    /// the reason on `advice.contract`, when the lane is off or refuses it.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn frame_v6(
         &self,
@@ -3316,7 +3333,7 @@ impl AlphaDefect {
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<Value, InstinctError> {
         use crate::live::contract::{self, Violation, KIND_COMBAT};
-        use crate::live::reply;
+        use crate::live::{annotate, reply};
         let refused = |advice: Result<Value, InstinctError>, contract: Value| {
             advice.map(|mut a| {
                 a["contract"] = contract;
@@ -3352,6 +3369,7 @@ impl AlphaDefect {
             adm.notes.push(v);
         }
         let fight_turn = req.kind == KIND_COMBAT;
+        let kit = (!fight_turn).then(|| crate::live::frame_codec::copy(&adm.frame));
         let Context { names, cfg, mirror, session, sims } = ctx;
         let answered = if fight_turn {
             let mut runner = LaneTrackB { brain: self, model, t: &mut *t, names, cfg };
@@ -3360,7 +3378,24 @@ impl AlphaDefect {
             lane.answer_checked(model, state, &req, adm, None, LANE_NOTE_TAG)
         };
         match answered {
-            Ok(checked) => Ok(reply::send(checked)),
+            Ok(checked) => {
+                // The answer is whole and checked; the annotation lane may
+                // only add display fields to it.
+                let checked = match &kit {
+                    Some(kit) => {
+                        let ctx = Context { names, cfg, mirror, session, sims };
+                        let outcome = self.annotation(model, t, state, advice_for, ctx, kit);
+                        let ann = annotate::annotate(outcome, kit);
+                        if ann.status == "failed" {
+                            let why = ann.why.as_deref().unwrap_or("?");
+                            log.push(("info", format!("alphadefect: annotation failed ({advice_for}): {why}")));
+                        }
+                        annotate::attach(checked, &ann)
+                    }
+                    None => checked,
+                };
+                Ok(reply::send(checked))
+            }
             Err(e) => {
                 log.push(("warning", format!("alphadefect: frame lane failed: {e}")));
                 let ctx = Context { names, cfg, mirror, session, sims };
@@ -3371,6 +3406,125 @@ impl AlphaDefect {
             }
         }
     }
+
+    /// The annotation lane's run of the old screen path on the rebuild
+    /// (`W2-4`): isolated from the answer (a panic is caught, an error is a
+    /// reason), off in a fight and when `STS2_LIVE_ANNOTATE` is `off` / `0`.
+    fn annotation(
+        &self,
+        model: &Model,
+        t: &mut RunTrack,
+        state: &Value,
+        advice_for: &str,
+        ctx: Context<'_>,
+        kit: &fool_alphadefect_adapter::obs::Frame,
+    ) -> crate::live::annotate::Outcome {
+        use crate::live::annotate::{Outcome, Rebuild};
+        if !annotate_on() {
+            return Outcome::Off("switched off (STS2_LIVE_ANNOTATE)".into());
+        }
+        if crate::live::contract::in_fight(kit) {
+            return Outcome::Off("in a fight: the frame lane answers it alone".into());
+        }
+        let t0 = Instant::now();
+        let mut keep = None;
+        let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.dispatch_keep(model, t, state, advice_for, ctx, &mut keep)
+        }));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let old = match got {
+            Ok(old) => old,
+            Err(_) => {
+                // As `advise` does after a panic: the run's track is not trusted.
+                t.restart(t.key.clone());
+                return Outcome::Failed("engine_panic".into());
+            }
+        };
+        let reason = |e: &InstinctError| match e {
+            InstinctError::Unavailable(m) => m.clone(),
+            InstinctError::Failed(kind, m) => format!("{kind}: {m}"),
+        };
+        let Some(read) = keep else {
+            return Outcome::Failed(match &old {
+                Ok(_) => "the old path answers this screen without a read".into(),
+                Err(e) => reason(e),
+            });
+        };
+        let (path, path_note, path_why) = match &old {
+            Ok(a) => {
+                let path = a.get("path").filter(|p| p.as_array().is_some_and(|p| !p.is_empty())).cloned();
+                let note = path
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map(|p| sts2_advisor::route::route_note(p));
+                (path, note, None)
+            }
+            Err(e) => (None, None, Some(reason(e))),
+        };
+        Outcome::Read(Box::new(Rebuild {
+            frame: frame_of_copy(&read.frame),
+            value: read.out.value,
+            next: read.next_value.map(|v| {
+                v.into_iter().map(|o| o.map(|(x, kind)| (x, decision_type(&kind)))).collect()
+            }),
+            path,
+            path_note,
+            path_why,
+            ms,
+        }))
+    }
+
+    /// The old screen path's read of a request's decision on the rebuild,
+    /// without the frame lane (diagnostics and the annotation's L0: the
+    /// rebuild's frame of a recorded screen).
+    ///
+    /// # Errors
+    ///
+    /// No model, or the old path read nothing (with its reason).
+    pub fn screen_read(&self, state: &Value, advice_for: &str) -> Result<Read, String> {
+        let model = self.model(&mut Vec::new())?;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let names = sts2_advisor::display_names::Names::default();
+        let mut guard = lock(&self.run);
+        let t = Self::track_for(&mut guard, state);
+        t.note_request(state, advice_for);
+        let ctx = Context { names: &names, cfg: None, mirror: None, session: None, sims: None };
+        let mut keep = None;
+        let got = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.dispatch_keep(&model, t, state, advice_for, ctx, &mut keep)
+        }));
+        t.last_screen = Some(advice_for.to_string());
+        match (keep, got) {
+            (Some(r), _) => Ok(r),
+            (None, Ok(Err(e))) => Err(format!("{e:?}")),
+            (None, Ok(Ok(_))) => Err("no read".into()),
+            (None, Err(_)) => Err("engine_panic".into()),
+        }
+    }
+}
+
+/// Whether the annotation lane runs (`STS2_LIVE_ANNOTATE`, default on).
+fn annotate_on() -> bool {
+    !matches!(
+        std::env::var("STS2_LIVE_ANNOTATE").as_deref().map(str::trim),
+        Ok("off" | "0" | "false" | "no")
+    )
+}
+
+/// A frame from its copied arrays (the rebuild's read, [`FrameCopy`]).
+#[must_use]
+pub fn frame_of_copy(c: &FrameCopy) -> fool_alphadefect_adapter::obs::Frame {
+    use fool_alphadefect_adapter::obs::{Frame, HEADER_INTS, TOK_INTS, TOK_PRIV};
+    let mut f = Frame::default();
+    for (h, x) in f.header.iter_mut().zip(c.header.iter().take(HEADER_INTS)) {
+        *h = *x;
+    }
+    f.ti.clone_from(&c.ti);
+    f.tf.clone_from(&c.tf);
+    f.tp = vec![0.0; c.ti.len() / TOK_INTS * TOK_PRIV];
+    f.ci.clone_from(&c.ci);
+    f.cf.clone_from(&c.cf);
+    f
 }
 
 /// The rebuild's candidates at `host` as keys on the board's UIDs: each as

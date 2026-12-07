@@ -19,7 +19,7 @@ use sts2_alphadefect::live::instinct::Infer;
 use sts2_alphadefect::live::sync::EntityMap;
 use sts2_alphadefect::live::tactics::{Line, Root, Runner, TrackB};
 use sts2_alphadefect::live::wire::{FrameReq, Manifest};
-use sts2_alphadefect::live::{gate, Lane};
+use sts2_alphadefect::live::{annotate, gate, reply, Lane};
 use sts2_alphadefect::model::Output;
 
 // -- helpers ---------------------------------------------------------------
@@ -786,4 +786,158 @@ fn w2_c_in_reads_the_widths_off_the_frames_format_and_notes_the_surface() {
     assert!(contract::surface_note("combat_action", 2).is_some());
     assert!(contract::surface_note("map_select", 6).unwrap().why.contains("event"));
     assert!(contract::surface_note("something_new", 6).is_none());
+}
+
+// -- the annotation lane ---------------------------------------------------------
+
+/// An event frame and its checked answer (track A: option 1).
+fn event_answer() -> (FrameReq, Frame, contract::Checked) {
+    let toks = [(Tok::Global, 3, Zone::None, -1), (Tok::Option, 70, Zone::None, -1), (Tok::Option, 71, Zone::None, -1),
+        (Tok::Potion, 60, Zone::Ally, -1)];
+    let cands = [(12, 1, -1), (12, 2, -1), (3, 3, -1)];
+    let (req, _) = frame_req(6, &toks, &cands, kinds(&cands));
+    let lane = lane();
+    let adm = lane.admit(&req).unwrap();
+    let kit = frame_codec::copy(&adm.frame);
+    let checked = lane.answer_checked(&Fixed(Some(vec![0.0, 2.0, 0.5])), &json!({}), &req, adm, None, "t").unwrap();
+    (req, kit, checked)
+}
+
+fn rebuild(frame: Frame) -> annotate::Rebuild {
+    annotate::Rebuild {
+        frame,
+        value: 3.0,
+        next: Some(vec![Some((3.5, "MAP".into())), Some((2.0, "CARD_SELECT".into())), None]),
+        path: Some(json!([{"col": 5, "row": 11, "index": 0, "label": "Monster"}])),
+        path_note: Some(" · route M → R".into()),
+        ..annotate::Rebuild::default()
+    }
+}
+
+/// The values ahead and the route reach the answer only through the gate,
+/// and never change what the contract checked.
+#[test]
+fn w2_annotate_adds_values_ahead_only_through_its_gate() {
+    let (_, kit, checked) = event_answer();
+    let plain = reply::send(checked.clone());
+    let ann = annotate::annotate(annotate::Outcome::Read(Box::new(rebuild(frame_codec::copy(&kit)))), &kit);
+    let a = reply::send(annotate::attach(checked.clone(), &ann));
+    assert_eq!(a["annotate"]["status"], json!("ok"), "{}", a["annotate"]);
+    assert_eq!(a["annotate"]["options"], json!(2));
+    for k in ["best", "plan", "estimate", "contract", "track_b"] {
+        assert_eq!(a[k], plain[k], "{k}");
+    }
+    let row = |a: &Value, c: u64| a["options"].as_array().unwrap().iter().find(|o| o["cand"] == json!(c)).unwrap().clone();
+    assert_eq!(row(&a, 0)["dv"], json!(0.5));
+    assert_eq!(row(&a, 0)["ev_at"], json!("MAP"));
+    assert_eq!(row(&a, 1)["dv"], json!(-1.0));
+    assert!(row(&a, 2).get("dv").is_none(), "no value ahead for the potion");
+    assert_eq!(row(&a, 1)["prob"], row(&plain, 1)["prob"]);
+    assert_eq!(a["path"], json!([{"col": 5, "row": 11, "label": "Monster"}]));
+    assert!(a["note"].as_str().unwrap().ends_with(" · route M → R"));
+    // The rebuild's frame differs (a candidate's features): nothing shows.
+    let mut other = frame_codec::copy(&kit);
+    other.cf[0] += 1.0;
+    let ann = annotate::annotate(annotate::Outcome::Read(Box::new(rebuild(other))), &kit);
+    let a = reply::send(annotate::attach(checked, &ann));
+    assert_eq!(a["annotate"]["status"], json!("skipped"));
+    assert!(a["annotate"]["why"].as_str().unwrap().starts_with("G-A"));
+    assert!(a["options"].as_array().unwrap().iter().all(|o| o.get("dv").is_none()));
+    assert!(a.get("path").is_none());
+    assert_eq!(a["note"], plain["note"]);
+    assert_eq!(a["best"], plain["best"]);
+}
+
+/// The old path failing, panicking or switched off empties the annotation
+/// and nothing else.
+#[test]
+fn w2_annotate_failure_never_touches_the_answer() {
+    let (_, kit, checked) = event_answer();
+    let plain = reply::send(checked.clone());
+    for (outcome, status) in [
+        (annotate::Outcome::Failed("unexpected map move use_potion_ooc".into()), "failed"),
+        (annotate::Outcome::Failed("engine_panic".into()), "failed"),
+        (annotate::Outcome::Off("in a fight".into()), "off"),
+    ] {
+        let ann = annotate::annotate(outcome, &kit);
+        let mut a = reply::send(annotate::attach(checked.clone(), &ann));
+        assert_eq!(a["annotate"]["status"], json!(status));
+        a.as_object_mut().unwrap().remove("annotate");
+        assert_eq!(a, plain);
+    }
+}
+
+/// A gate-passing rebuild whose values name candidates the answer does not
+/// have (or would overwrite track A's own row fields) changes nothing it
+/// should not.
+#[test]
+fn w2_annotate_cannot_reach_the_checked_fields() {
+    let (_, kit, checked) = event_answer();
+    let plain = reply::send(checked.clone());
+    let mut ann = annotate::annotate(annotate::Outcome::Read(Box::new(rebuild(frame_codec::copy(&kit)))), &kit);
+    let mut bad = serde_json::Map::new();
+    bad.insert("prob".into(), json!(0.99));
+    ann.options.push((7, bad.clone()));
+    ann.options[0].1.insert("prob".into(), json!(0.99));
+    let a = reply::send(annotate::attach(checked, &ann));
+    assert_eq!(a["annotate"]["status"], json!("failed"), "{}", a["annotate"]);
+    assert_eq!(a["options"], plain["options"]);
+    assert_eq!(a["best"], plain["best"]);
+}
+
+// -- the live G1 map screen through the brain (model-backed) ------------------------
+
+/// `tests/fixtures/live_g1_map_potion.json`: the G1 game's map request
+/// `a107` (2026-12-07), Entropic Brew usable on the map. The old path
+/// refused it ("unexpected map move use_potion_ooc"); with its frame (the
+/// rebuild's own frame of it, encoded as the kit sends one) the lane answers
+/// in candidate numbers and the annotation shows the values ahead. Needs
+/// `STS2_AD_LIVE_MODEL` (the `.onnx` with its manifest beside it).
+#[test]
+fn w2_g1_map_with_a_potion_through_the_brain() {
+    use sts2_advisor::display_names::Names;
+    use sts2_advisor::instinct_advisor::{Context, ExternalBrain};
+    let Ok(model) = std::env::var("STS2_AD_LIVE_MODEL") else {
+        eprintln!("STS2_AD_LIVE_MODEL unset: skipped");
+        return;
+    };
+    let state: Value = serde_json::from_str(include_str!("fixtures/live_g1_map_potion.json")).unwrap();
+    let names = Names::default();
+    let ctx = || Context { names: &names, cfg: None, mirror: None, session: None, sims: None };
+    let old = AlphaDefect::new(model.clone().into()).advise(&state, "map_select", ctx(), &mut Vec::new());
+    eprintln!("old path: {old:?}");
+    let read = AlphaDefect::new(model.clone().into()).screen_read(&state, "map_select").expect("the rebuild reads the map");
+    let f = sts2_alphadefect::backend::frame_of_copy(&read.frame);
+    let acts: Vec<i32> = f.ci.chunks(5).map(|r| r[0]).collect();
+    assert!(acts.contains(&3), "the rebuild offers the potion: {acts:?}");
+    let with_frame = |f: &Frame| {
+        let bytes = frame_codec::encode(f);
+        let mut s = state.clone();
+        s["frame"] = json!({"v": 1, "kind": f.header[H_KIND], "obs_format": f.header[H_FORMAT],
+            "n_tok": f.num_tokens(), "n_cand": f.num_cands(), "b64": frame_codec::b64_encode(&bytes),
+            "crc32": frame_codec::crc32(&bytes), "expect_route": true,
+            "handles": f.ci.chunks(5).map(|r| json!({"k": r[0]})).collect::<Vec<_>>()});
+        s
+    };
+    let mut log = Vec::new();
+    let a = AlphaDefect::new(model.clone().into())
+        .advise(&with_frame(&f), "map_select", ctx(), &mut log)
+        .unwrap_or_else(|e| panic!("{e:?} {log:?}"));
+    eprintln!("v6: best {} annotate {} note {}", a["best"], a["annotate"], a["note"]);
+    assert_eq!(a["v"], json!(6), "{a}");
+    assert!(a["best"]["cand"].as_u64().unwrap() < acts.len() as u64);
+    assert_eq!(a["options"].as_array().unwrap().len(), acts.len());
+    assert_eq!(a["track_b"]["status"], json!("skipped"));
+    assert_eq!(a["contract"]["ok"], json!(true), "{}", a["contract"]);
+    assert_eq!(a["annotate"]["status"], json!("ok"), "{}", a["annotate"]);
+    // A frame the rebuild does not match: the same answer, no values ahead.
+    let mut g = frame_codec::copy(&f);
+    let at = g.cf.len() - 1;
+    g.cf[at] += 1.0;
+    let b = AlphaDefect::new(model.into())
+        .advise(&with_frame(&g), "map_select", ctx(), &mut Vec::new())
+        .unwrap();
+    assert_eq!(b["v"], json!(6));
+    assert_eq!(b["annotate"]["status"], json!("skipped"), "{}", b["annotate"]);
+    assert!(b["options"].as_array().unwrap().iter().all(|o| o.get("dv").is_none()));
 }
