@@ -580,6 +580,9 @@ impl Advisor {
         let mut caps = advisor_capabilities_base();
         let mut log = Vec::new();
         caps.insert("instinct".into(), self.instinct.capabilities(&mut log));
+        if let Some(frame) = self.instinct.frame_lane() {
+            caps.insert("frame".into(), frame);
+        }
         self.emit(log, "realgame_instinct");
         Value::Object(caps)
     }

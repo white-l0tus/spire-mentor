@@ -73,6 +73,12 @@ pub trait ExternalBrain: Send + Sync + std::fmt::Debug {
 
     /// Follow a move the player made.
     fn on_human_action(&self, _msg: &Value) {}
+
+    /// `capabilities.frame`: the frame lane version it answers (protocol v6,
+    /// a request's `frame`), or `None` when it reads no frames.
+    fn frame_lane(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// Whether the board's character is the Fool (whose net is
@@ -445,6 +451,12 @@ impl InstinctAdvisor {
             }
         }
         Value::Array(out)
+    }
+
+    /// `capabilities.frame`: the external brain's frame lane, if it has one.
+    #[must_use]
+    pub fn frame_lane(&self) -> Option<Value> {
+        self.external.as_ref().and_then(|x| x.frame_lane())
     }
 
     /// Forget the per-run state (run over, rewind, new build); the log line
