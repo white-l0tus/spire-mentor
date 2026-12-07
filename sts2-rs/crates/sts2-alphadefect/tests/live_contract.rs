@@ -240,7 +240,8 @@ fn bug2_a_select_frame_answers_with_no_fight_behind_it() {
     let a = answer(&req, &json!({}), &Fixed(Some(vec![0.1, 2.0, 0.3])), Some(&mut never));
     assert_eq!(a["v"], json!(6));
     assert_eq!(a["best"]["cand"], json!(1));
-    assert_eq!(a["track_b"]["status"], json!("off"));
+    assert_eq!(a["track_b"]["status"], json!("skipped"));
+    assert!(a["track_b"]["why"].as_str().unwrap().starts_with("track A only: a card_select"), "{}", a["track_b"]);
     assert_eq!(a["contract"]["ok"], json!(true), "{}", a["contract"]);
     assert!(a["estimate"]["p_fight"].is_null());
     assert_eq!(never.calls.get(), 0);
@@ -602,9 +603,75 @@ fn answer_a_only(req: &FrameReq, logits: Vec<f32>) -> Value {
     a
 }
 
+/// A clean track A answer of `n` candidates, `best` first, track B skipped
+/// for a `kind` decision.
+fn assert_track_a(a: &Value, best: usize, n: usize, kind: &str) {
+    assert_eq!(a["v"], json!(6));
+    assert_eq!(a["best"]["cand"], json!(best), "{a}");
+    assert_eq!(a["plan"], json!([{"cand": best}]));
+    assert_eq!(a["options"].as_array().unwrap().len(), n);
+    assert_eq!(a["options"][0]["cand"], json!(best));
+    assert_eq!(a["track_b"]["status"], json!("skipped"));
+    assert!(a["track_b"]["why"].as_str().unwrap().contains(kind), "{}", a["track_b"]);
+    assert_eq!(a["contract"]["ok"], json!(true), "{}", a["contract"]);
+    assert!(a["estimate"]["v_pub"].as_f64().is_some());
+    assert!(a["estimate"]["p_fight"].is_null());
+    assert!(!a["note"].as_str().unwrap().contains("track B"), "{}", a["note"]);
+    for key in contract::POSITION_KEYS {
+        assert!(!a.to_string().contains(&format!("\"{key}\"")), "{key}");
+    }
+}
+
 /// The handles of `cands`: their kinds (a screen's handles carry no UIDs).
 fn kinds(cands: &[(i32, i32, i32)]) -> Value {
     Value::Array(cands.iter().map(|c| json!({"k": c.0})).collect())
+}
+
+/// A card select in a fight (bugs 2 and 3's kind): track A answers it; the
+/// mod's count of a reachable map node asks no route summary of it (the
+/// encoder writes none in a fight).
+#[test]
+fn w2_a_card_select_in_a_fight_answers_on_track_a() {
+    let toks = [(Tok::Global, 3, Zone::None, -1), (Tok::Creature, 10, Zone::Ally, -1), (Tok::Creature, 11, Zone::Enemy, -1),
+        (Tok::SelectPrompt, 7, Zone::None, -1), (Tok::Card, 30, Zone::Hand, -1), (Tok::Card, 31, Zone::Hand, -1),
+        (Tok::Card, 32, Zone::Hand, -1)];
+    let cands = [(5, 4, -1), (5, 5, -1), (5, 6, -1), (6, -1, -1)];
+    let (_, mut v) = frame_req_in(2, true, &toks, &cands, kinds(&cands));
+    v["expect_route"] = json!(true);
+    v["combat"] = json!({"combat_uid": 4, "round": 2, "turn": 2});
+    let req = FrameReq::of(&v, None).unwrap();
+    let a = answer_a_only(&req, vec![0.1, 0.2, 2.5, 0.3]);
+    assert_track_a(&a, 2, 4, "card_select decision in a fight");
+    assert!(a["estimate"]["ev"].as_f64().is_some(), "in a fight the value reads on the fight's scale");
+    // The same select out of a fight (a removal): the value is on its own scale.
+    let (req, _) = frame_req_in(2, false, &toks, &cands, kinds(&cands));
+    let a = answer_a_only(&req, vec![0.1, 0.2, 2.5, 0.3]);
+    assert_track_a(&a, 2, 4, "card_select decision out of a fight");
+    assert!(a["estimate"]["ev"].is_null());
+}
+
+/// The live G1 map screen: a usable potion beside the moves
+/// (`use_potion_ooc`, which the old path refused as "unexpected map move").
+/// On the frame lane it is one more candidate number, whichever wins.
+#[test]
+fn w2_a_map_with_a_potion_answers_by_candidate_number() {
+    let toks = [(Tok::Global, 3, Zone::None, -1), (Tok::MapNode, 40, Zone::None, -1), (Tok::MapNode, 40, Zone::None, -1),
+        (Tok::RouteSummary, 40, Zone::None, -1), (Tok::RouteSummary, 40, Zone::None, -1), (Tok::Potion, 60, Zone::Ally, -1)];
+    let cands = [(15, 1, 3), (15, 2, 4), (3, 5, -1)];
+    let (_, mut v) = frame_req(11, &toks, &cands, json!([{"k": 15}, {"k": 15}, {"k": 3, "slot": 0}]));
+    v["expect_route"] = json!(true);
+    v["labels"] = json!(["Monster (5, 11)", "Monster (6, 11)", "Entropic Brew"]);
+    let req = FrameReq::of(&v, None).unwrap();
+    let a = answer_a_only(&req, vec![0.1, 0.2, 3.0]);
+    assert_track_a(&a, 2, 3, "map decision out of a fight");
+    assert_eq!(a["best"]["label"], json!("Entropic Brew"));
+    let a = answer_a_only(&req, vec![0.1, 2.0, 0.5]);
+    assert_track_a(&a, 1, 3, "map");
+    // The mod could not drink it (a re-ask): the next legal move.
+    let req = FrameReq::of(&v, Some(&json!([2]))).unwrap();
+    let a = answer_a_only(&req, vec![0.1, 0.2, 3.0]);
+    assert_eq!(a["best"]["cand"], json!(1));
+    assert_eq!(a["options"].as_array().unwrap().len(), 2);
 }
 
 /// A map frame with moves needs its route summary whatever the mod
@@ -625,6 +692,44 @@ fn w2_a_map_frame_needs_its_route_summary_whatever_the_mod_counted() {
         (Tok::RouteSummary, 40, Zone::None, -1)], &[(12, 1, -1)], json!([{"k": 12}]));
     let adm = lane().admit(&FrameReq::of(&v, None).unwrap()).unwrap();
     assert_eq!(ids(&adm.notes), ["C-IN-1", "C-IN-4"]);
+}
+
+/// Every out-of-fight screen kind answers on track A, in its candidate numbers.
+#[test]
+fn w2_every_screen_kind_answers_on_track_a() {
+    let g = (Tok::Global, 3, Zone::None, -1);
+    let route = (Tok::RouteSummary, 40, Zone::None, -1);
+    type Case = (i64, &'static str, Vec<(Tok, i32, Zone, i32)>, Vec<(i32, i32, i32)>);
+    let cases: Vec<Case> = vec![
+        (3, "card_reward", vec![g, (Tok::Card, 30, Zone::Offer, -1), (Tok::Card, 31, Zone::Offer, -1), (Tok::Card, 32, Zone::Offer, -1), route],
+            vec![(7, 1, -1), (7, 2, -1), (7, 3, -1), (8, -1, -1)]),
+        (6, "event", vec![g, (Tok::Option, 70, Zone::None, -1), (Tok::Option, 71, Zone::None, -1), (Tok::Potion, 60, Zone::Ally, -1), route],
+            vec![(12, 1, -1), (12, 2, -1), (3, 3, -1)]),
+        (8, "shop", vec![g, (Tok::Card, 30, Zone::Offer, -1), (Tok::Relic, 80, Zone::Offer, -1), (Tok::Potion, 60, Zone::Ally, -1), route],
+            vec![(14, 1, -1), (14, 2, -1), (11, -1, -1), (3, 3, -1), (4, 3, -1)]),
+        (7, "rest", vec![g, (Tok::Option, 72, Zone::None, -1), (Tok::Option, 73, Zone::None, -1), route],
+            vec![(13, 1, -1), (13, 2, -1)]),
+        (9, "treasure", vec![g, (Tok::Relic, 80, Zone::Offer, -1), (Tok::Relic, 81, Zone::Offer, -1), route],
+            vec![(16, 1, -1), (16, 2, -1), (17, -1, -1)]),
+        (5, "rewards", vec![g, (Tok::Option, 74, Zone::Offer, -1), (Tok::Potion, 61, Zone::Offer, -1), route],
+            vec![(10, 1, -1), (10, 2, -1), (11, -1, -1)]),
+        (4, "bundle", vec![g, (Tok::Card, 30, Zone::Offer, -1), (Tok::Card, 33, Zone::Offer, -1), route],
+            vec![(9, 1, -1), (9, 2, -1)]),
+        (10, "crystal_sphere", vec![g, (Tok::SphereCell, 90, Zone::None, -1), (Tok::SphereCell, 90, Zone::None, -1), route],
+            vec![(18, -1, 1), (18, -1, 2)]),
+    ];
+    for (kind, name, toks, cands) in cases {
+        let (_, mut v) = frame_req(kind, &toks, &cands, kinds(&cands));
+        v["expect_route"] = json!(true);
+        let req = FrameReq::of(&v, None).unwrap();
+        let n = cands.len();
+        // The last candidate wins, then the first.
+        let mut logits = vec![0.0; n];
+        logits[n - 1] = 2.0;
+        assert_track_a(&answer_a_only(&req, logits.clone()), n - 1, n, name);
+        logits[0] = 4.0;
+        assert_track_a(&answer_a_only(&req, logits), 0, n, name);
+    }
 }
 
 /// C-IN-3 holds each decision kind to its own moves and objects, and header

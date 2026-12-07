@@ -11,7 +11,7 @@ use std::time::Instant;
 use fool_alphadefect_adapter::obs::Frame;
 use serde_json::{json, Map, Value};
 
-use super::contract::KIND_COMBAT;
+use super::contract::{KIND_CARD_SELECT, KIND_COMBAT};
 use crate::model::{Model, Output};
 
 /// Something that reads a frame the way the model does: the model itself,
@@ -95,13 +95,23 @@ fn r4(x: f64) -> Value {
 }
 
 /// The estimate block from track A's read. `board` (the request's own
-/// fields, when it sent them) only adds the HP the fraction is of.
+/// fields, when it sent them) only adds the HP the fraction is of. `fight`:
+/// the frame stands in a fight (header 11).
+///
+/// The value head reads an out-of-fight deck select on its own scale (the
+/// reference host's frames there read -2 to -14 between screens at +2 to
+/// +3), so there `ev` is left empty rather than misleading, as the old
+/// screen path does; `v_pub` keeps the raw read.
 #[must_use]
-pub fn estimate(out: &Output, kind: i64, board: Option<&Value>) -> Value {
+pub fn estimate(out: &Output, kind: i64, fight: bool, board: Option<&Value>) -> Value {
     let mut e = Map::new();
     let v = f64::from(out.value);
     e.insert("v_pub".into(), r4(v));
-    e.insert("ev".into(), r4(v));
+    if kind == KIND_CARD_SELECT && !fight {
+        e.insert("ev".into(), Value::Null);
+    } else {
+        e.insert("ev".into(), r4(v));
+    }
     match out.survival() {
         Some(s) => {
             e.insert("p_run".into(), r4(s.milestones[3]));
@@ -188,12 +198,17 @@ mod tests {
     #[test]
     fn the_estimate_has_the_fight_only_in_a_fight() {
         let board = json!({"run_state": {"hp": 40, "max_hp": "80"}});
-        let e = estimate(&out(&[0.0]), KIND_COMBAT, Some(&board));
+        let e = estimate(&out(&[0.0]), KIND_COMBAT, true, Some(&board));
         assert_eq!(e["hp_now"], json!(40));
         assert_eq!(e["hp_loss_mean"], json!(8.0));
         assert!(e["p_fight"].as_f64().unwrap() > 0.8);
         assert!(e["p_run"].is_null());
-        let e = estimate(&out(&[0.0]), 11, None);
+        let e = estimate(&out(&[0.0]), 11, false, None);
         assert!(e["p_fight"].is_null() && e.get("hp_now").is_none());
+        assert_eq!(e["ev"], json!(2.5));
+        let e = estimate(&out(&[0.0]), KIND_CARD_SELECT, false, None);
+        assert!(e["ev"].is_null() && e["v_pub"] == json!(2.5));
+        let e = estimate(&out(&[0.0]), KIND_CARD_SELECT, true, None);
+        assert_eq!(e["ev"], json!(2.5));
     }
 }

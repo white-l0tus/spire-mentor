@@ -3300,19 +3300,23 @@ impl AlphaDefect {
             .map_err(String::as_str)
     }
 
-    /// A `combat_action` request that carries the kit's frame (protocol v6):
-    /// answered from the frame ([`crate::live`]); the old way, with the
-    /// reason on `advice.contract`, when the lane is off or refuses it.
-    fn combat_v6(
+    /// A request that carries the kit's frame (protocol v6), of any
+    /// decision kind: answered from the frame ([`crate::live`]), track B on
+    /// a fight turn; the old way, with the reason on `advice.contract`,
+    /// when the lane is off or refuses it.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn frame_v6(
         &self,
         model: &Model,
         t: &mut RunTrack,
         state: &Value,
+        advice_for: &str,
         frame: Result<crate::live::wire::FrameReq, crate::live::wire::WireError>,
         ctx: Context<'_>,
         log: &mut Vec<(&'static str, String)>,
     ) -> Result<Value, InstinctError> {
-        use crate::live::contract::Violation;
+        use crate::live::contract::{self, Violation, KIND_COMBAT};
+        use crate::live::reply;
         let refused = |advice: Result<Value, InstinctError>, contract: Value| {
             advice.map(|mut a| {
                 a["contract"] = contract;
@@ -3324,7 +3328,7 @@ impl AlphaDefect {
             Err(why) => {
                 log.push(("warning", format!("alphadefect: frame lane off: {why}")));
                 let why = json!({"ok": false, "lane": "off", "why": why});
-                return refused(self.combat(model, t, state, ctx), why);
+                return refused(self.dispatch(model, t, state, advice_for, ctx), why);
             }
         };
         let req = match frame {
@@ -3332,29 +3336,36 @@ impl AlphaDefect {
             Err(e) => {
                 let vs = [Violation::new("C-IN-2", e.to_string())];
                 log.push(("warning", format!("alphadefect: frame refused: {e}")));
-                return refused(self.combat(model, t, state, ctx), crate::live::refused(&vs));
+                return refused(self.dispatch(model, t, state, advice_for, ctx), crate::live::refused(&vs));
             }
         };
-        let adm = match lane.admit(&req) {
+        let mut adm = match lane.admit(&req) {
             Ok(adm) => adm,
             Err(vs) => {
                 let why: Vec<String> = vs.iter().map(|v| format!("{} {}", v.id, v.why)).collect();
                 log.push(("warning", format!("alphadefect: frame refused: {}", why.join("; "))));
-                return refused(self.combat(model, t, state, ctx), crate::live::refused(&vs));
+                return refused(self.dispatch(model, t, state, advice_for, ctx), crate::live::refused(&vs));
             }
         };
+        if let Some(v) = contract::surface_note(advice_for, req.kind) {
+            log.push(("warning", format!("alphadefect: {}", v.why)));
+            adm.notes.push(v);
+        }
+        let fight_turn = req.kind == KIND_COMBAT;
         let Context { names, cfg, mirror, session, sims } = ctx;
-        let answered = {
+        let answered = if fight_turn {
             let mut runner = LaneTrackB { brain: self, model, t: &mut *t, names, cfg };
-            lane.answer(model, state, &req, adm, Some(&mut runner), LANE_NOTE_TAG)
+            lane.answer_checked(model, state, &req, adm, Some(&mut runner), LANE_NOTE_TAG)
+        } else {
+            lane.answer_checked(model, state, &req, adm, None, LANE_NOTE_TAG)
         };
         match answered {
-            Ok(advice) => Ok(advice),
+            Ok(checked) => Ok(reply::send(checked)),
             Err(e) => {
                 log.push(("warning", format!("alphadefect: frame lane failed: {e}")));
                 let ctx = Context { names, cfg, mirror, session, sims };
                 refused(
-                    self.combat(model, t, state, ctx),
+                    self.dispatch(model, t, state, advice_for, ctx),
                     json!({"ok": false, "lane": "failed", "why": e}),
                 )
             }
@@ -3600,10 +3611,10 @@ impl ExternalBrain for AlphaDefect {
         t.note_request(state, advice_for);
         let mut lane_log = Vec::new();
         let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if advice_for == "combat_action" {
-                if let Some(frame) = crate::live::wire::frame_of(state) {
-                    return self.combat_v6(&model, t, state, frame, ctx, &mut lane_log);
-                }
+            // Any decision the mod sends its kit's frame for (protocol v6):
+            // a fight turn, a card select in a fight, every screen out of one.
+            if let Some(frame) = crate::live::wire::frame_of(state) {
+                return self.frame_v6(&model, t, state, advice_for, frame, ctx, &mut lane_log);
             }
             self.dispatch(&model, t, state, advice_for, ctx)
         }));

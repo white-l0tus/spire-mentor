@@ -12,10 +12,14 @@
 //!                               └─ contract (C-OUT) ─▶ reply (v6 advice)
 //! ```
 //!
-//! Track A answers every frame. Track B may only improve a fight turn's
-//! move; any failure of it (an unknown id, a board without UIDs, candidates
-//! that do not pair) skips it and track A's move goes out as it was. A
-//! request without `frame` never reaches this module.
+//! Track A answers every frame: a fight turn, a card select in a fight, and
+//! every screen out of one (map, card reward, rest, event, shop, treasure,
+//! rewards, bundle, the Crystal Sphere), in the frame's candidate numbers.
+//! Track B may only improve a fight turn's move; on any other decision it is
+//! skipped with the kind as the reason, and any failure of it (an unknown
+//! id, a board without UIDs, candidates that do not pair) skips it and track
+//! A's move goes out as it was. A request without `frame` never reaches
+//! this module.
 
 pub mod contract;
 pub mod frame_codec;
@@ -32,7 +36,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use self::contract::{Admitted, Encoder, OutCtx, Startup, Violation, KIND_COMBAT};
+use self::contract::{Admitted, Checked, Encoder, OutCtx, Startup, Violation, KIND_COMBAT};
 use self::instinct::{Infer, TrackA};
 use self::reply::BPart;
 use self::sync::{ActionKey, EntityMap};
@@ -124,15 +128,38 @@ impl Lane {
         runner: Option<&mut dyn Runner>,
         note_tag: &str,
     ) -> Result<Value, String> {
+        self.answer_checked(infer, board, req, adm, runner, note_tag).map(reply::send)
+    }
+
+    /// [`Self::answer`] before it leaves: the checked answer, for
+    /// [`reply::send`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::answer`].
+    pub fn answer_checked(
+        &self,
+        infer: &dyn Infer,
+        board: &Value,
+        req: &FrameReq,
+        adm: Admitted,
+        runner: Option<&mut dyn Runner>,
+        note_tag: &str,
+    ) -> Result<Checked, String> {
         let t0 = Instant::now();
         let a = instinct::read(infer, &adm.frame, &req.exclude)?;
-        let map = EntityMap::of_board(board);
+        // Only a fight turn names its objects by UIDs (track B, the plan).
+        let map = if req.kind == KIND_COMBAT {
+            EntityMap::of_board(board)
+        } else {
+            Err(sync::SyncError::NotAFight)
+        };
         let keys: Vec<ActionKey> = match &map {
             Ok(m) => req.handles.iter().map(|h| m.key_of_handle(h)).collect(),
             Err(_) => Vec::new(),
         };
         let b = self.track_b_part(&adm, &a, &map, &keys, req, board, runner);
-        let estimate = instinct::estimate(&a.out, req.kind, Some(board));
+        let estimate = instinct::estimate(&a.out, req.kind, contract::in_fight(&adm.frame), Some(board));
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let draft = reply::draft(&self.manifest().model, note_tag, req, &a, estimate, &b, ms);
         let mut ctx = OutCtx {
@@ -151,7 +178,7 @@ impl Lane {
         let mut carried = adm.no_track_b.clone();
         carried.extend(adm.notes.iter().filter(|v| v.id == "C-IN-6").cloned());
         let notes: Vec<Violation> = adm.notes.iter().filter(|v| v.id != "C-IN-6").cloned().collect();
-        Ok(reply::send(contract::check_out(draft, &ctx, carried, &notes)))
+        Ok(contract::check_out(draft, &ctx, carried, &notes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -168,7 +195,13 @@ impl Lane {
         let off = |why: String| BPart { status: "off", why: Some(why), ..BPart::default() };
         let skipped = |why: String, gate: Value| BPart { status: "skipped", why: Some(why), gate, ..BPart::default() };
         if req.kind != KIND_COMBAT {
-            return off("not a fight turn".into());
+            // Track B runs on fight turns only (design §4.4.1): a choice in a
+            // fight and every screen out of one are track A's alone.
+            let place = if contract::in_fight(&adm.frame) { "in a fight" } else { "out of a fight" };
+            return skipped(
+                format!("track A only: a {} decision {place}", contract::kind_name(req.kind)),
+                Value::Null,
+            );
         }
         if let Err(vs) = self.track_b() {
             return off(vs.first().map_or_else(String::new, |v| v.why.clone()));

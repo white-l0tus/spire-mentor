@@ -42,6 +42,8 @@ pub enum SyncError {
     Missing(String),
     /// Two board objects with one UID.
     Duplicate(String),
+    /// The decision is not a fight turn: its handles name no UIDs.
+    NotAFight,
 }
 
 impl std::fmt::Display for SyncError {
@@ -49,6 +51,7 @@ impl std::fmt::Display for SyncError {
         match self {
             Self::Missing(w) => write!(f, "uid_missing: {w}"),
             Self::Duplicate(w) => write!(f, "uid_duplicate: {w}"),
+            Self::NotAFight => write!(f, "not_a_fight_turn"),
         }
     }
 }

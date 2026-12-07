@@ -86,8 +86,11 @@ pub fn draft(
     }
     let p = a.probs.get(best).copied().unwrap_or(0.0);
     let mut note = format!("{note_tag} · direct frame · {:.0}% · {:.0} ms", p * 100.0, a.ms);
+    // Only a fight turn has a track B to speak of; elsewhere its skip is the
+    // design (advice.track_b says so), not news for the note.
     match b.status {
         "ok" if b.best.is_some_and(|c| c != a.best) => note.push_str(" · track B changed the move"),
+        _ if req.kind != KIND_COMBAT => {}
         "ok" => {}
         s => note.push_str(&format!(" · track B {s}: {}", b.why.as_deref().unwrap_or("?"))),
     }
