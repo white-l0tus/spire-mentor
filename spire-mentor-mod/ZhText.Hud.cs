@@ -19,6 +19,7 @@ internal static partial class ZhText
         ("Opened workbench: {0}", "已打开工作台：{0}"),
         ("Could not open the browser. Workbench URL: {0}", "无法打开浏览器。工作台 URL：{0}"),
         ("Partner go", "队友行动"),
+        ("End turn", "结束回合"),
         ("Your AI partner waits for you (your first play, your end turn, or a setup play of yours it wants first): let it play the rest of its turn now (Shift+F6)", "你的 AI 队友在等你（等你先出牌、结束回合，或先打出它需要的铺垫牌）：让它现在打完本回合（Shift+F6）"),
         ("AI is playing — Stop (F7)", "AI 正在游玩 — 停止（F7）"),
         ("The AI is playing: stop it and take the controls back (F7 stops F7 and autobattle, Shift+F7 autobattle; F8 takes over from Autopilot)", "AI 正在游玩：停止它并收回控制权（F7 可停止 F7 模式和自动战斗，Shift+F7 停止自动战斗；F8 从自动驾驶接管）"),

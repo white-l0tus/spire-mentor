@@ -1,4 +1,4 @@
-# Spire Mentor wire protocol (v5.4 / language; v5.3 / HUD numbers; v5.2 / brain; v5.1 / coach 2; v5 / coach; v3 = advisor mode; v2 = phase 1b)
+# Spire Mentor wire protocol (v6 / frame lane; v5.4 / language; v5.3 / HUD numbers; v5.2 / brain; v5.1 / coach 2; v5 / coach; v3 = advisor mode; v2 = phase 1b)
 
 Newline-delimited JSON over a single-client TCP socket on `127.0.0.1:<port>`
 (default `9002`, see `SpireMentor.conf`). One JSON object per line.
@@ -115,6 +115,7 @@ identical everywhere.
 | `is_upgradable` | bool | Whether another upgrade is available. |
 | `is_removable` | bool | `CardModel.IsRemovable` (`!Keywords.Contains(Eternal)`) -- the game's own verdict on whether the card can appear on a removal screen, which is the ONLY filter `CardSelectCmd.FromDeckForRemoval` applies. Clients building a per-deck-card removal action set must use this rather than reconstructing it from the id plus `enchantment`: the keyword set it reads is not otherwise on the wire (GH #592). |
 | `upgraded` | bool | **Only present (as `true`) if upgraded** -- legacy field, kept for backward compatibility; prefer `upgrade_level`. |
+| `uid` | int | **Only present for combat cards** (hand and the combat piles). The card's per-combat id in the game's `NetCombatCardDb` (numbered from 0 at `StartCombat`; a card that enters a pile later gets the next number), stable for the card's life in that combat and unique within it. Absent for deck / reward / shop cards and on game builds without the lookup. Direct Frame Bridge W0-3: lets a client name a combat card without its hand position. |
 | `exhaust` / `innate` / `retain` / `ethereal` | bool | Keyword flags (from `CardModel.Keywords`, which already folds in hook-granted keywords like Hex-applied Ethereal). |
 | `will_exhaust` | bool | `ExhaustOnNextPlay` -- a one-off exhaust flag independent of the `exhaust` keyword. |
 | `will_retain` | bool | `ShouldRetainThisTurn` -- single-turn retain, independent of the `retain` keyword. |
@@ -1265,6 +1266,137 @@ choice like a card reward, not a loot click, so the player makes it.
 Not reported as a `human_action` in v5.2 (no grade); the coach's capture
 ignores this `decision_type`. Without the capability nothing changes: the
 blocked potion is not claimable, so the mod-side loot answer proceeds past it.
+
+### Direct frame lane (v6) -- additive
+
+Direct Frame Bridge, Wave 1 (design:
+`sts2-research/research_notes/fable_simadvisor_direct_frame_design_20261207.md`,
+4.2, 4.3.1, 4.8 and appendix A). **Combat turns only** in this wave; every
+other `advice_for` is unchanged. The mod encodes the settled combat turn **in
+the game process** with the same C# observation encoder training and
+evaluation use (the kit, `Sts2LiveFrame.dll`), sends the frame bytes and one
+**handle** per candidate, and the advisor answers with a **candidate number**.
+The mod executes that candidate's handle by object reference, so no hand
+position or enemy index crosses the process boundary in either direction.
+
+**Negotiation.** Both sides advertise `capabilities.frame: 1`, and the lane is
+used only when both do:
+
+- **Mod -> advisor:** `advice_request.capabilities.frame = 1` only while
+  `SpireMentor.conf` has `frame_lane = "on"` and the kit loaded and passed its
+  self-check (game build, `GameCompat`, purity). Absent otherwise (including
+  `frame_lane = "off"`, the default, and `"shadow"`, which captures and logs
+  frames in `logs/frames/` but never sends them).
+- **Advisor -> mod:** `capabilities.frame` at the top level of every `advice`
+  message (also accepted in `advice.capabilities`), next to `coach`,
+  `instinct`, ... `1` = it reads `frame` and can answer v6. Absent / `0` on
+  older advisors: the mod never sends `frame` and plays today's path.
+
+The advisor answers in v6 **only a request that carries `frame`**: the mod's
+capability rides on all its requests (screens, side requests, a combat turn
+the kit could not capture), and those are answered exactly as today.
+
+**Request.** A v6 `advice_request` (`advice_for: "combat_action"`) is today's
+request **unchanged** -- every board field is still sent (the advisor's
+search lane and the fallback read it) -- plus:
+
+```json
+{"type": "advice_request", "advice_for": "combat_action", "request_id": "a77", "state_id": 412,
+ "capabilities": {"coach": 2, "frame": 1},
+ "frame": {
+   "v": 1,
+   "kit": {"game": "v0.114.0", "encoder_rev": "9a84953", "obs_format": 27, "vocab_n": 2559,
+           "vocab_sha": "…", "route_summary": true, "privileged": false, "drawtop": "full"},
+   "kind": 1, "n_tok": 71, "n_cand": 7,
+   "b64": "<Observation.Serialize() bytes, base64>", "crc32": 305419896,
+   "expect_route": false,
+   "handles": [{"k": 2, "card": 17, "tgt": 3}, {"k": 2, "card": 17, "tgt": 5},
+               {"k": 3, "slot": 1, "tgt": 3}, {"k": 1}],
+   "labels": ["Strike -> Louse", "…"],
+   "combat": {"combat_uid": 12, "round": 3, "turn": 3}
+ },
+ "exclude": [4]}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `frame.v` | int | The lane's own version: `1`. |
+| `frame.kit` | object | What the kit encodes with, for the advisor to check against its model manifest (C-IN-1): `game` (the build the kit is compiled for), `encoder_rev` (encoder source revision, may be empty), `obs_format` (this frame's format, = header 0), `vocab_n` and `vocab_sha` (the kit's `vocab.txt`: entry count, SHA-256 lower-case hex), `route_summary` (always `true`), `privileged` (always `false`), `drawtop` (`"full"`, `"partial"` when the kit was loaded mid-fight, `"none"` outside a fight). The mod loads the kit at the run's first room, so every fight is `"full"` unless a run is resumed mid-fight. |
+| `frame.kind` | int | `DecisionKind` (`1` = combat turn). |
+| `frame.n_tok`, `frame.n_cand` | int | Token and candidate counts (= header 2 and header 3). `n_cand` = `handles.length`. |
+| `frame.b64`, `frame.crc32` | string, uint | `Observation.Serialize()` bytes, label length 0, as base64; their CRC-32 (IEEE, zlib's value). Byte length = `4 × (34 + 29 × n_tok + 19 × n_cand + 1)`. |
+| `frame.expect_route` | bool | The mod's own, encoder-independent "a map node is reachable" (C-IN-4). `false` on combat frames. |
+| `frame.handles[i]` | object | Candidate `i`, in frame candidate order: `k` (`ActionKind`: `1` end turn, `2` play card, `3` use potion) and, when present, `card` (the hand card's `NetCombatCardDb` id, the board's card `uid`), `tgt` (the target creature's `combat_id`, also the player's own for a self-targeted move) and `slot` (potion belt slot, the board's `potions[].slot`). The live objects stay in the mod. |
+| `frame.labels[i]` | string | Display text for candidate `i`, built from the game's own names. The advisor does not interpret it. |
+| `frame.combat` | object | `combat_uid` (the game's combat id, `null` if unknown), `round`, `turn` (the player's turn number). |
+| `exclude` | int array | Top level, only on a re-ask: candidates of THIS frame whose move (the same card / potion and target objects) the game refused twice this turn (design 4.8). The advisor answers with its best candidate outside the list. |
+
+**Reply.** `advice.v = 6` marks a reply that speaks in candidate numbers. The
+mod reads `advice.v` first; any other reply (no `v`) is today's shape and is
+used as is, also for a request that carried a frame (an advisor that refused
+the frame answers on its current path).
+
+```json
+{"action": "advice", "request_id": "a77", "state_id": 412,
+ "capabilities": {"coach": 2, "frame": 1, "instinct": [...]},
+ "advice": {
+   "v": 6, "stage": "final", "brain": "instinct", "model": "alphadefect-fool-v4_v5000",
+   "best": {"cand": 3},
+   "options": [{"cand": 3, "prob": 0.71, "dv": 0.03, "ev": 4.9, "d_hp": -1.25, "is_best": true}],
+   "plan": [{"cand": 3}, {"k": 2, "card": 21, "tgt": 3}, {"k": 2, "card_id": "CARD.JOY"}, {"k": 1}],
+   "estimate": {"p_run": 0.30, "p_fight": 0.93, "...": "..."},
+   "track_b": {"status": "ok", "why": null, "gate": {"cand": "bijection", "tok_diff": 0}},
+   "search": {"ran": true, "changed": false, "sims": 32},
+   "contract": {"ok": true, "violations": []}
+ }}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `advice.v`, `advice.stage` | int, string | `6`; `"instinct"` (policy only) or `"final"` (after search). Wave 1 sends one reply per request. |
+| `advice.best.cand` | int | The recommended candidate, in `[0, n_cand)`. |
+| `advice.options[]` | array | `cand`, `prob` (policy), `dv`, `ev`, `d_hp` (fight head), `ev_at`, `is_best`. |
+| `advice.plan[]` | array | The turn's moves: step 1 is `{"cand": best}`; later steps are `k` with `card` / `tgt` / `slot` (UIDs and belt slot, as in `handles`), or `k` with `card_id` for a card the plan generates (name only, no UID yet). |
+| `advice.track_b` | object | `status` (`ok` / `skipped` / `off`), `why`, `gate` (candidate bijection, token-diff count). |
+| `advice.contract` | object | `ok`, `violations[]` (C-IN / C-OUT ids). |
+| `advice.estimate`, `search`, `dominance`, `rules`, `timing_ms` | object | Same meaning as today. `note`, `hand_back`, `brain`, `model`, `instinct_unavailable` are read as today. |
+
+A v6 reply has **no position fields** (C-OUT-6): no `card_index`,
+`target_index`, `ally_index`, `index`, `stable_idx` anywhere, and no `slot` on
+`best` / `options[]`. The mod ignores any it finds and logs them once.
+
+**What the mod does with it** (`AdviceV6`, `HandleExec`):
+
+- The HUD still draws `SimAdvice`: on the main thread, each option's
+  `card_index` / `target_index` / `slot` is computed from its handle's live
+  objects (hand position of that card **now**, the target's index in
+  `enemies[]` **now**, the potion's belt slot **now**). A target is found by
+  its object (or `combat_id`), so when enemy 0 dies the advice for enemy 1 still
+  marks enemy 1 whether or not the game keeps the dead enemy in its list.
+  Later plan steps are found by UID; the plan stops before a step whose card or
+  target the board no longer has (C-OUT-4: a plan whose step 1 is not `best`
+  is cut to `best`).
+- F6 / F7 execute `best.cand`'s handle (C-EXE): same request, same fight
+  object, same round and turn; the card still in the hand (by reference) and
+  `CanPlay` / `CanPlayTargeting(target)` true; the potion still in its slot (by
+  reference); the target alive. Then the card play / potion use is enqueued with
+  those very objects, or the turn ended.
+- A handle whose object is gone renders without an executable `best` and the
+  position is asked again. A refused handle is asked again; its move refused
+  twice in the same turn goes into `exclude`. The end-turn escape hatch fires
+  only after more refusals in one turn than twice the frame's candidates.
+- A v6 reply the mod cannot use (no `best.cand`, one outside the frame, a v6
+  reply to a request without a frame) is asked again **on today's path**; after
+  3 such replies in a row the session stops sending frames (shadow).
+- `frame_lane = "off"` / `"shadow"`, a kit that does not load, or an advisor
+  without `capabilities.frame` leave every request and reply exactly as
+  before.
+
+**Action records.** A combat `human_action` (`card_play`, `ai_play`, a potion,
+`end_turn`) graded against v6 advice also carries `cand`: the move's candidate
+number in that advice's frame, matched by object reference. Absent when the
+advice had no frame or the frame did not list the move (a replay cannot
+re-enact it from the frame).
 
 ### `human_action` -- outbound, new
 

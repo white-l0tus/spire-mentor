@@ -1521,6 +1521,8 @@ Check("screen: run snapshot", BugReportDump.ScreenOf(new Dictionary<string, obje
 
 L10nTests.Run(Check);
 CoachL10nTests.Run(Check);
+FrameLaneRulesTests.Run(Check);
+FrameV6Tests.Run(Check);
 
 if (OperatingSystem.IsWindows())
 {

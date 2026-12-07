@@ -276,6 +276,26 @@ public sealed class SimConfig
     /// </summary>
     public string? AdvisorBrain { get; set; } = null;
 
+    /// <summary>
+    /// Direct Frame Bridge lane (FrameLane.cs, design
+    /// research_notes/fable_simadvisor_direct_frame_design_20261207.md 7):
+    /// <c>"off"</c> (default) / <c>"shadow"</c> / <c>"on"</c>. Off never
+    /// loads the in-process encoder kit, so today's behaviour is untouched.
+    /// Shadow (Wave 0) encodes each settled combat turn with the kit and
+    /// logs the frame next to the advisor logs; advice is unchanged. On
+    /// (Wave 1) also sends the combat frame to an advisor that advertises
+    /// <c>capabilities.frame</c> (wire v6) and executes its candidate by
+    /// handle; shadow without that advisor, today's path if the kit fails.
+    /// Parsed by FrameLaneRules.Parse; an unknown value is off.
+    /// </summary>
+    public string FrameLane { get; init; } = "off";
+
+    /// <summary>
+    /// Where Sts2LiveFrame.dll and its vocab.txt live; null = the package's
+    /// SimAdvisor/data/alphadefect/kit (FrameLaneRules.KitDir).
+    /// </summary>
+    public string? FrameKitDir { get; init; } = null;
+
     public static readonly SimConfig Instance = ApplyCommandLine(Load());
 
     /// <summary>
@@ -407,6 +427,8 @@ public sealed class SimConfig
                 StallTimeoutSeconds = ReadInt(
                     root, "stall_timeout_seconds", defaults.StallTimeoutSeconds),
                 ThinkFps = ReadInt(root, "think_fps", defaults.ThinkFps),
+                FrameLane = ReadString(root, "frame_lane", defaults.FrameLane),
+                FrameKitDir = ReadNullableString(root, "frame_kit_dir", defaults.FrameKitDir),
                 RunTimeoutMinutes = ReadInt(
                     root, "run_timeout_minutes", defaults.RunTimeoutMinutes),
                 AdvisorBrain = ReadAdvisorBrain(root),
