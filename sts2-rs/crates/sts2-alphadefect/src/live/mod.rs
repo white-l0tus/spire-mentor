@@ -17,5 +17,8 @@
 //! that do not pair) skips it and track A's move goes out as it was. A
 //! request without `frame` never reaches this module.
 
+pub mod contract;
 pub mod frame_codec;
+pub mod instinct;
+pub mod reply;
 pub mod wire;
