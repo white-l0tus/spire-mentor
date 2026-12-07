@@ -33,6 +33,18 @@
 //! Still as the original (B7, B8): the rollout policy is the plain argmax,
 //! and the `cvar` tail is `(n + 2) / 3` worlds.
 //!
+//! Two savings, both off by default:
+//!
+//! - [`Cfg::halving`] plays every candidate in the first [`Cfg::stage1`]
+//!   worlds only. When the best score then beats the second, and the best's
+//!   Q beats the second's in every one of those worlds or by
+//!   [`Cfg::early_z`] standard errors, that is the answer; else the two best
+//!   (under [`Cfg::min_z`] the model's move is one of them) play the other
+//!   worlds, with the seeds the full search gives them, and the pick is
+//!   among those two.
+//! - [`Cfg::dedup_cands`] makes identical cards of a `CardSelect` screen one
+//!   candidate with their summed probability ([`priors`]).
+//!
 //! **Hidden information.** [`Reseed::Public`] redraws everything the player
 //! cannot see, with two exceptions. With an event open the redraw waits for
 //! the event's end, so the event's own outcomes stay true
@@ -43,11 +55,12 @@
 //! The root run and host are only read. Each world owns a copy of both, the
 //! encoder's latches included.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::Frame;
+use fool_alphadefect_adapter::obs::{Frame, CAND_FEATS, CAND_INTS, TOK_FEATS, TOK_INTS, TOK_PRIV};
 use fool_alphadefect_adapter::Host;
 use serde_json::{json, Value};
 use sts2_core::run_manager::{Phase, RunManager};
@@ -126,7 +139,30 @@ pub struct Cfg {
     /// Do not search while an event is open (module docs), Crystal Sphere
     /// boards included.
     pub no_event: bool,
+    /// Two stages, the second for the two best candidates (module docs).
+    /// Without effect under `one_step`.
+    pub halving: bool,
+    /// Worlds of the first stage (0: half of `worlds`, at least 2).
+    pub stage1_worlds: usize,
+    /// The first stage's paired difference, in standard errors, that ends
+    /// the search (with two first-stage worlds only a difference of one sign
+    /// in both can reach 1, so this matters from three on).
+    pub early_z: f64,
+    /// One candidate for identical cards of a `CardSelect` ([`priors`]).
+    pub dedup_cands: bool,
     pub rewards: Rewards,
+}
+
+impl Cfg {
+    /// The first stage's worlds under [`Self::halving`].
+    #[must_use]
+    pub fn stage1(&self) -> usize {
+        let all = self.worlds.max(1);
+        match self.stage1_worlds {
+            0 => (all / 2).max(2).min(all),
+            n => n.min(all),
+        }
+    }
 }
 
 impl Default for Cfg {
@@ -145,6 +181,10 @@ impl Default for Cfg {
             reseed: Reseed::Public,
             compat: false,
             no_event: false,
+            halving: false,
+            stage1_worlds: 0,
+            early_z: 1.5,
+            dedup_cands: false,
             rewards: Rewards::default(),
         }
     }
@@ -175,7 +215,8 @@ pub struct CandQ {
     pub q_eff: f64,
     /// Standard error of `q_mean` (0 with one world).
     pub se: f64,
-    /// (world index, return).
+    /// (world index, return). Under [`Cfg::halving`] a candidate left out of
+    /// the second stage has the first stage's worlds only.
     pub returns: Vec<(usize, f64)>,
     /// The fewest floors past the root at which the value head was read;
     /// `None` when every scored rollout ended the run first.
@@ -197,6 +238,8 @@ pub struct Stats {
     pub errors: usize,
     /// Rollouts cut at [`Cfg::max_steps`].
     pub truncated: usize,
+    /// Searches [`Cfg::halving`] ended after the first stage.
+    pub early_stops: usize,
 }
 
 /// A finished search.
@@ -235,6 +278,81 @@ pub struct Abort {
     pub stats: Stats,
 }
 
+/// What the model sees of the card candidate `i`: its integers and features
+/// and the records it points at, with their sub-records, but not their
+/// positions in the frame. `None` for a candidate that points at nothing.
+fn card_key(frame: &Frame, i: usize) -> Option<Vec<u32>> {
+    let c = frame.cand_base + i;
+    let ci = &frame.ci[c * CAND_INTS..(c + 1) * CAND_INTS];
+    let (a, b) = (ci[1], ci[2]);
+    if a < 0 {
+        return None;
+    }
+    let mut key: Vec<u32> = [ci[0], ci[3], ci[4]].map(|x| x as u32).to_vec();
+    let cf = &frame.cf[c * CAND_FEATS..(c + 1) * CAND_FEATS];
+    key.extend(cf.iter().map(|x| x.to_bits()));
+    let owner = |t: usize| frame.ti[(frame.tok_base + t) * TOK_INTS + 3];
+    // Everything of record `t` but its owner.
+    let record = |key: &mut Vec<u32>, t: usize| {
+        let t = frame.tok_base + t;
+        let ti = &frame.ti[t * TOK_INTS..(t + 1) * TOK_INTS];
+        key.extend([ti[0], ti[1], ti[2], ti[4]].map(|x| x as u32));
+        let tf = &frame.tf[t * TOK_FEATS..(t + 1) * TOK_FEATS];
+        let tp = &frame.tp[t * TOK_PRIV..(t + 1) * TOK_PRIV];
+        key.extend(tf.iter().chain(tp).map(|x| x.to_bits()));
+    };
+    for object in [a, b] {
+        let Ok(object) = usize::try_from(object) else {
+            key.push(0);
+            continue;
+        };
+        let subs: Vec<usize> = (0..frame.num_tokens())
+            .filter(|&t| usize::try_from(owner(t)) == Ok(object))
+            .collect();
+        key.push(1 + subs.len() as u32);
+        record(&mut key, object);
+        for t in subs {
+            record(&mut key, t);
+        }
+    }
+    Some(key)
+}
+
+/// The probabilities the candidates are chosen, gated and scored by: the
+/// model's `probs`, or under [`Cfg::dedup_cands`] at a `CardSelect` screen
+/// each set of identical cards summed on one of them (the model's move if it
+/// is one, else the likeliest), the others at −∞, which [`candidates`] never
+/// takes.
+#[must_use]
+pub fn priors<'a>(root: &HostFrame, probs: &'a [f64], greedy: usize, cfg: &Cfg) -> Cow<'a, [f64]> {
+    if !cfg.dedup_cands || root.kind != "CardSelect" || probs.len() != root.frame.num_cands() {
+        return Cow::Borrowed(probs);
+    }
+    let mut groups: BTreeMap<Vec<u32>, Vec<usize>> = BTreeMap::new();
+    for i in 0..probs.len() {
+        if let Some(key) = card_key(&root.frame, i) {
+            groups.entry(key).or_default().push(i);
+        }
+    }
+    let mut out = probs.to_vec();
+    for same in groups.values().filter(|g| g.len() > 1) {
+        let rep = if same.contains(&greedy) {
+            greedy
+        } else {
+            // The first of the likeliest.
+            same.iter()
+                .copied()
+                .reduce(|a, b| if probs[b] > probs[a] { b } else { a })
+                .expect("a group")
+        };
+        for &i in same {
+            out[i] = f64::NEG_INFINITY;
+        }
+        out[rep] = same.iter().map(|&i| probs[i]).sum();
+    }
+    Cow::Owned(out)
+}
+
 /// The root candidates: see [`Cfg::k`].
 #[must_use]
 pub fn candidates(probs: &[f64], greedy: usize, cfg: &Cfg) -> Vec<usize> {
@@ -266,6 +384,7 @@ pub fn gated(
     if n <= 1 || probs.len() != n || greedy >= n || root.frame.header[hdr::IN_COMBAT] != 0 {
         return false;
     }
+    let probs = &priors(root, probs, greedy, cfg);
     if probs[greedy] >= cfg.tau
         || !matches!(
             rm.phase(),
@@ -451,111 +570,32 @@ fn paired_z(a: &[(usize, f64)], b: &[(usize, f64)]) -> Option<f64> {
     })
 }
 
-/// Search the decision `root`, which `host` has just observed on `rm`, with
-/// the model's policy `probs` and move `greedy` ([`gated`] says whether to).
-/// World `i` of every candidate is reseeded with `seed + i`.
-///
-/// # Errors
-///
-/// [`Abort`]: the model failed, no world could be played, or there is
-/// nothing to compare.
-#[allow(clippy::too_many_arguments)]
-pub fn search<E: Evaluator>(
+/// Play every active rollout to its end, all in step with one model batch
+/// per round. A failed world's index is marked in `dropped`.
+fn roll_out<E: Evaluator>(
     eval: &E,
-    host: &Host,
-    rm: &RunManager,
-    root: &HostFrame,
-    probs: &[f64],
-    greedy: usize,
-    seed: u32,
+    worlds: &mut [World],
+    dropped: &mut [bool],
+    target: i32,
     cfg: &Cfg,
-) -> Result<Outcome, Abort> {
-    let mut stats = Stats::default();
-    let cands = candidates(probs, greedy, cfg);
-    if cands.len() < 2 {
-        return Err(Abort {
-            why: "fewer than two candidates".into(),
-            stats,
-        });
-    }
-    let h = &root.frame.header;
-    // B1: the original's floor lags the header's by the act number.
-    let from = if cfg.compat {
-        rm.run_state.total_floor
-    } else {
-        h[hdr::FLOOR]
-    };
-    let target = from + cfg.floors.max(1);
-    let n_worlds = if cfg.one_step { 1 } else { cfg.worlds.max(1) };
-    // World indices lost for every candidate (B3).
-    let mut dropped = vec![false; n_worlds];
-    let mut worlds: Vec<World> = Vec::with_capacity(cands.len() * n_worlds);
-    for (cand, &first) in cands.iter().enumerate() {
-        for index in 0..n_worlds {
-            let mut acc = PathAcc::new(&root.frame);
-            if cfg.compat {
-                acc.floor = from;
-                acc.act = (i32::from(rm.run_state.act_index) - 1).max(0);
-                acc.b3 = rm.run_state.at_second_boss_point();
-            }
-            let live = Fights::of(rm);
-            let mut w = World {
-                cand,
-                index,
-                rm: rm.clone(),
-                host: host.clone(),
-                frame: None,
-                acc,
-                fights: Fights {
-                    ctx: FightCtx {
-                        boss3_first: live == Some(true),
-                        floor0: h[hdr::FLOOR],
-                    },
-                    live: live.is_some(),
-                },
-                floor: from,
-                steps: 0,
-                state: State::Active,
-                valued: false,
-                truncated: false,
-            };
-            stats.worlds += 1;
-            cfg.reseed
-                .apply(&mut w.rm, seed.wrapping_add(index as u32));
-            if w.advance(first, cfg).is_err() {
-                w.fail(cfg);
-                stats.errors += 1;
-            } else if w.state == State::Failed {
-                stats.errors += 1;
-            }
-            dropped[index] |= !cfg.compat && w.state == State::Failed;
-            worlds.push(w);
-        }
-    }
-
-    // Every rollout in step, one model batch per round.
+    stats: &mut Stats,
+) -> Result<(), String> {
     loop {
         let active: Vec<usize> = (0..worlds.len())
             .filter(|&i| worlds[i].state == State::Active && !dropped[worlds[i].index])
             .collect();
         if active.is_empty() {
-            break;
+            return Ok(());
         }
         let frames: Vec<&Frame> = active
             .iter()
             .map(|&i| &worlds[i].frame.as_ref().expect("stepped").frame)
             .collect();
         stats.evals += frames.len();
-        let outs = match eval.eval_many(&frames) {
-            Ok(o) if o.len() == frames.len() => o,
-            Ok(_) => {
-                return Err(Abort {
-                    why: "the model answered another number of frames".into(),
-                    stats,
-                })
-            }
-            Err(why) => return Err(Abort { why, stats }),
-        };
+        let outs = eval.eval_many(&frames)?;
+        if outs.len() != frames.len() {
+            return Err("the model answered another number of frames".into());
+        }
         for (&i, out) in active.iter().zip(&outs) {
             let w = &mut worlds[i];
             let f = w.frame.as_ref().expect("stepped");
@@ -579,16 +619,19 @@ pub fn search<E: Evaluator>(
             dropped[w.index] |= !cfg.compat && w.state == State::Failed;
         }
     }
-    stats.steps = worlds.iter().map(|w| w.steps).sum();
-    if dropped.iter().all(|&d| d) {
-        return Err(Abort {
-            why: "every world failed".into(),
-            stats,
-        });
-    }
+}
 
+/// The candidates' Q over their scored worlds, in `cands`' order, those with
+/// none left out.
+fn summarize(
+    worlds: &[World],
+    dropped: &[bool],
+    cands: &[usize],
+    probs: &[f64],
+    root_floor: i32,
+    cfg: &Cfg,
+) -> Vec<CandQ> {
     let cvar = cfg.cvar.clamp(0.0, 1.0);
-    let root_floor = root.frame.header[hdr::FLOOR];
     let mut scored: Vec<CandQ> = Vec::with_capacity(cands.len());
     for (cand, &idx) in cands.iter().enumerate() {
         let mine: Vec<(&World, f64)> = worlds
@@ -627,21 +670,182 @@ pub fn search<E: Evaluator>(
             truncated: mine.iter().filter(|(w, _)| w.truncated).count(),
         });
     }
+    scored
+}
 
+/// What the pick maximizes.
+fn score(c: &CandQ, cfg: &Cfg) -> f64 {
+    c.prior.max(1e-6).ln() + c.q_eff / cfg.lam
+}
+
+/// After the first stage of [`Cfg::halving`]: `None` when it has decided the
+/// search, else the candidates (root indices) that play the other worlds.
+fn halve(scored: &[CandQ], cands: &[usize], greedy: usize, cfg: &Cfg) -> Option<Vec<usize>> {
+    let mut ranked: Vec<&CandQ> = scored.iter().collect();
+    // Stable: ties keep the prior's order, as the pick does.
+    ranked.sort_by(|a, b| score(b, cfg).total_cmp(&score(a, cfg)));
+    let [a, b, ..] = ranked[..] else {
+        // Nothing to rank by: everyone goes on.
+        return Some(cands.to_vec());
+    };
+    if let Some(z) = paired_z(&a.returns, &b.returns) {
+        let every_world = a
+            .returns
+            .iter()
+            .all(|&(w, x)| b.returns.iter().all(|y| y.0 != w || x > y.1));
+        if score(a, cfg) > score(b, cfg) && (every_world || z >= cfg.early_z) {
+            return None;
+        }
+    }
+    let mut keep = vec![a.idx, b.idx];
+    // `min_z` compares with the model's move, so it must play on too.
+    if cfg.min_z > 0.0 && !keep.contains(&greedy) {
+        keep[1] = greedy;
+    }
+    Some(keep)
+}
+
+/// Search the decision `root`, which `host` has just observed on `rm`, with
+/// the model's policy `probs` and move `greedy` ([`gated`] says whether to).
+/// World `i` of every candidate is reseeded with `seed + i`.
+///
+/// # Errors
+///
+/// [`Abort`]: the model failed, no world could be played, or there is
+/// nothing to compare.
+#[allow(clippy::too_many_arguments)]
+pub fn search<E: Evaluator>(
+    eval: &E,
+    host: &Host,
+    rm: &RunManager,
+    root: &HostFrame,
+    probs: &[f64],
+    greedy: usize,
+    seed: u32,
+    cfg: &Cfg,
+) -> Result<Outcome, Abort> {
+    let mut stats = Stats::default();
+    let probs = &priors(root, probs, greedy, cfg);
+    let cands = candidates(probs, greedy, cfg);
+    if cands.len() < 2 {
+        return Err(Abort {
+            why: "fewer than two candidates".into(),
+            stats,
+        });
+    }
+    let h = &root.frame.header;
+    // B1: the original's floor lags the header's by the act number.
+    let from = if cfg.compat {
+        rm.run_state.total_floor
+    } else {
+        h[hdr::FLOOR]
+    };
+    let target = from + cfg.floors.max(1);
+    let n_worlds = if cfg.one_step { 1 } else { cfg.worlds.max(1) };
+    let first_stage = if cfg.halving && !cfg.one_step {
+        cfg.stage1()
+    } else {
+        n_worlds
+    };
+    // World indices lost for every candidate (B3).
+    let mut dropped = vec![false; n_worlds];
+    let mut worlds: Vec<World> = Vec::with_capacity(cands.len() * n_worlds);
+    // World `index` of candidate number `cand`, one step in.
+    let start = |cand: usize, index: usize, dropped: &mut [bool], stats: &mut Stats| {
+        let mut acc = PathAcc::new(&root.frame);
+        if cfg.compat {
+            acc.floor = from;
+            acc.act = (i32::from(rm.run_state.act_index) - 1).max(0);
+            acc.b3 = rm.run_state.at_second_boss_point();
+        }
+        let live = Fights::of(rm);
+        let mut w = World {
+            cand,
+            index,
+            rm: rm.clone(),
+            host: host.clone(),
+            frame: None,
+            acc,
+            fights: Fights {
+                ctx: FightCtx {
+                    boss3_first: live == Some(true),
+                    floor0: h[hdr::FLOOR],
+                },
+                live: live.is_some(),
+            },
+            floor: from,
+            steps: 0,
+            state: State::Active,
+            valued: false,
+            truncated: false,
+        };
+        stats.worlds += 1;
+        cfg.reseed.apply(&mut w.rm, seed.wrapping_add(index as u32));
+        if w.advance(cands[cand], cfg).is_err() {
+            w.fail(cfg);
+            stats.errors += 1;
+        } else if w.state == State::Failed {
+            stats.errors += 1;
+        }
+        dropped[index] |= !cfg.compat && w.state == State::Failed;
+        w
+    };
+
+    for cand in 0..cands.len() {
+        for index in 0..first_stage {
+            worlds.push(start(cand, index, &mut dropped, &mut stats));
+        }
+    }
+    if let Err(why) = roll_out(eval, &mut worlds, &mut dropped, target, cfg, &mut stats) {
+        return Err(Abort { why, stats });
+    }
+    let root_floor = h[hdr::FLOOR];
+    // The candidates the pick is made among.
+    let mut finalists = cands.clone();
+    if first_stage < n_worlds {
+        let scored = summarize(&worlds, &dropped, &cands, probs, root_floor, cfg);
+        match halve(&scored, &cands, greedy, cfg) {
+            None => stats.early_stops = 1,
+            Some(keep) => {
+                finalists = keep;
+                for (cand, idx) in cands.iter().enumerate() {
+                    if !finalists.contains(idx) {
+                        continue;
+                    }
+                    for index in first_stage..n_worlds {
+                        worlds.push(start(cand, index, &mut dropped, &mut stats));
+                    }
+                }
+                if let Err(why) = roll_out(eval, &mut worlds, &mut dropped, target, cfg, &mut stats)
+                {
+                    return Err(Abort { why, stats });
+                }
+            }
+        }
+    }
+    stats.steps = worlds.iter().map(|w| w.steps).sum();
+    if dropped.iter().all(|&d| d) {
+        return Err(Abort {
+            why: "every world failed".into(),
+            stats,
+        });
+    }
+
+    let scored = summarize(&worlds, &dropped, &cands, probs, root_floor, cfg);
     let own = scored
         .iter()
         .find(|c| c.idx == greedy)
         .map_or(&[][..], |c| &c.returns);
     let mut pick = greedy;
     let mut best = f64::NEG_INFINITY;
-    for c in &scored {
+    for c in scored.iter().filter(|c| finalists.contains(&c.idx)) {
         if c.idx != greedy
             && cfg.min_z > 0.0
             && paired_z(&c.returns, own).is_none_or(|z| z < cfg.min_z)
         {
             continue;
         }
-        let score = c.prior.max(1e-6).ln() + c.q_eff / cfg.lam;
+        let score = score(c, cfg);
         if score > best {
             best = score;
             pick = c.idx;
@@ -667,6 +871,7 @@ struct Count {
     truncated: usize,
     aborts: usize,
     evals: usize,
+    early_stops: usize,
     /// Sum of [`Outcome::dq`] over the changed decisions.
     dq: f64,
     ms: f64,
@@ -680,6 +885,7 @@ impl Count {
         self.truncated += o.truncated;
         self.aborts += o.aborts;
         self.evals += o.evals;
+        self.early_stops += o.early_stops;
         self.dq += o.dq;
         self.ms += o.ms;
     }
@@ -687,6 +893,7 @@ impl Count {
     fn to_value(self) -> Value {
         json!({"searches": self.searches, "changed": self.changed, "errors": self.errors,
                "truncated": self.truncated, "aborts": self.aborts, "evals": self.evals,
+               "early_stops": self.early_stops,
                "dq": (self.dq * 1e4).round() / 1e4, "ms": self.ms.round()})
     }
 }
@@ -713,6 +920,7 @@ impl Tally {
         c.errors += stats.errors;
         c.truncated += stats.truncated;
         c.evals += stats.evals;
+        c.early_stops += stats.early_stops;
     }
 
     /// The totals, `by_kind`, and the settings they were made with.
@@ -734,6 +942,8 @@ impl Tally {
             "floors": cfg.floors, "lam": cfg.lam, "cvar": cfg.cvar, "min_z": cfg.min_z,
             "one_step": cfg.one_step, "max_steps": cfg.max_steps,
             "reseed": cfg.reseed.name(), "compat": cfg.compat, "no_event": cfg.no_event,
+            "halving": cfg.halving, "stage1_worlds": cfg.stage1(), "early_z": cfg.early_z,
+            "dedup_cands": cfg.dedup_cands,
         });
         v
     }

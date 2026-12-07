@@ -464,3 +464,265 @@ fn t5_no_event_filter() {
         },
     );
 }
+
+/// The rules of the first stage's end, on made-up returns.
+#[test]
+fn t6_halving_rules() {
+    let c = |idx: usize, prior: f64, returns: &[f64]| {
+        let (q, se) = mean_se(returns);
+        CandQ {
+            idx,
+            prior,
+            q_mean: q,
+            q_eff: q,
+            se,
+            returns: returns.iter().copied().enumerate().collect(),
+            floors: None,
+            truncated: 0,
+        }
+    };
+    let cfg = Cfg::default();
+    let all = [0, 1, 2];
+    let go = |scored: &[CandQ], cfg: &Cfg| halve(scored, &all, 0, cfg);
+    // Ahead in every world.
+    let clear = [c(0, 0.4, &[0.5, 0.6]), c(1, 0.4, &[0.1, 0.2])];
+    assert_eq!(go(&clear, &cfg), None);
+    // Not in every world, but z = 1.625.
+    let mixed = [c(0, 0.4, &[0.9, 0.1, 0.9]), c(1, 0.4, &[0.2, 0.2, 0.2])];
+    assert_eq!(go(&mixed, &cfg), None);
+    let strict = Cfg {
+        early_z: 2.0,
+        ..Cfg::default()
+    };
+    assert_eq!(go(&mixed, &strict), Some(vec![0, 1]));
+    // Ahead by the prior alone, behind in every world.
+    let prior = [c(0, 0.6, &[0.50, 0.50]), c(1, 0.2, &[0.51, 0.52])];
+    assert_eq!(go(&prior, &cfg), Some(vec![0, 1]));
+    // One world compares nothing.
+    let one = [c(0, 0.4, &[0.9]), c(1, 0.4, &[0.1])];
+    assert_eq!(go(&one, &cfg), Some(vec![0, 1]));
+    // The two best by score go on, in that order.
+    let three = [
+        c(0, 0.4, &[0.10, 0.10]),
+        c(1, 0.3, &[0.80, 0.20]),
+        c(2, 0.2, &[0.30, 0.60]),
+    ];
+    assert_eq!(go(&three, &cfg), Some(vec![1, 2]));
+    // Under `min_z` the model's move goes on with the leader.
+    let min_z = Cfg {
+        min_z: 1.0,
+        ..Cfg::default()
+    };
+    assert_eq!(go(&three, &min_z), Some(vec![1, 0]));
+    // Nothing to rank: everyone goes on.
+    assert_eq!(go(&three[..1], &cfg), Some(all.to_vec()));
+}
+
+/// `halving`: the same outcome twice; the first stage ends some searches;
+/// the others play the two best only, in the full search's worlds, for fewer
+/// evaluations.
+#[test]
+fn t6_halving_plays_the_two_best() {
+    let halving = Cfg {
+        halving: true,
+        ..Cfg::default()
+    };
+    assert_eq!(halving.stage1(), 2);
+    let (mut early, mut went, mut roots) = (0, 0, 0);
+    let mut tally = Tally::default();
+    for seed in &SEEDS[..2] {
+        let mut mine = 0;
+        walk(seed, 1500, |host, rm, f| {
+            let p = policy(f.choices.len());
+            if mine >= 12 || !gated(host, rm, f, &p, 0, &halving) || f.choices.len() < 3 {
+                return true;
+            }
+            mine += 1;
+            let full = run(&FakeEval::default(), host, rm, f, &Cfg::default()).expect("full");
+            let a = run(&FakeEval::default(), host, rm, f, &halving).expect("halving");
+            let b = run(&FakeEval::default(), host, rm, f, &halving).expect("again");
+            assert_eq!(a, b, "{}", f.kind);
+            assert_eq!(full.stats.early_stops, 0);
+            if full.stats.errors != 0 {
+                return true;
+            }
+            roots += 1;
+            tally.note(&f.kind, &Ok(a.clone()), 1.0);
+            // A first stage as long as the search is the search.
+            let whole = Cfg {
+                stage1_worlds: 4,
+                ..halving.clone()
+            };
+            let w = run(&FakeEval::default(), host, rm, f, &whole).expect("whole");
+            assert_eq!(w, full);
+
+            let n = full.cands.len();
+            assert_eq!(n, 3);
+            for (c, d) in a.cands.iter().zip(&full.cands) {
+                assert_eq!(c.idx, d.idx);
+                assert_eq!(c.returns, d.returns[..c.returns.len()], "{}", f.kind);
+            }
+            let long: Vec<usize> = a
+                .cands
+                .iter()
+                .filter(|c| c.returns.len() == 4)
+                .map(|c| c.idx)
+                .collect();
+            assert!(
+                a.stats.evals < full.stats.evals,
+                "{:?} {:?}",
+                a.stats,
+                full.stats
+            );
+            if a.stats.early_stops == 1 {
+                early += 1;
+                assert_eq!(a.stats.worlds, n * 2);
+                assert!(long.is_empty());
+            } else {
+                went += 1;
+                assert_eq!(a.stats.worlds, n * 2 + 2 * 2);
+                assert_eq!(long.len(), 2);
+                assert!(long.contains(&a.pick), "{} {long:?}", a.pick);
+            }
+            true
+        });
+    }
+    eprintln!("halving: {roots} roots, {early} early stops, {went} second stages");
+    assert!(early > 0 && went > 0);
+    let v = tally.to_value(&halving);
+    assert_eq!(v["early_stops"], json!(early));
+    assert_eq!(
+        (&v["cfg"]["halving"], &v["cfg"]["stage1_worlds"]),
+        (&json!(true), &json!(2))
+    );
+}
+
+/// The candidates of a frame that are the same card, in sets.
+fn same_cards(f: &HostFrame) -> Vec<Vec<usize>> {
+    let mut by = BTreeMap::<Vec<u32>, Vec<usize>>::new();
+    for i in 0..f.choices.len() {
+        if let Some(key) = card_key(&f.frame, i) {
+            by.entry(key).or_default().push(i);
+        }
+    }
+    by.into_values().collect()
+}
+
+/// What `card_key` calls the same card changes the deck the same way.
+#[test]
+fn t6_identical_candidates_change_the_deck_alike() {
+    let deck = |rm: &RunManager| {
+        let mut d: Vec<String> = rm
+            .run_state
+            .master_deck
+            .iter()
+            .map(|c| format!("{:?} {} {:?}", c.card_id, c.upgrade_level(), c.enchantments))
+            .collect();
+        d.sort();
+        d
+    };
+    let (mut sets, mut changed) = (0, 0);
+    for seed in SEEDS {
+        walk(seed, 3000, |host, rm, f| {
+            if f.kind != "CardSelect" || f.frame.header[hdr::IN_COMBAT] != 0 {
+                return true;
+            }
+            for same in same_cards(f).iter().filter(|g| g.len() > 1) {
+                let after: Vec<_> = same
+                    .iter()
+                    .map(|&i| {
+                        let (mut host, mut rm) = (host.clone(), rm.clone());
+                        host.step(&mut rm, i).expect("step");
+                        deck(&rm)
+                    })
+                    .collect();
+                assert!(after.windows(2).all(|w| w[0] == w[1]), "{seed} {same:?}");
+                sets += 1;
+                changed += usize::from(after[0] != deck(rm));
+            }
+            true
+        });
+    }
+    eprintln!("card selects: {sets} sets of identical cards, {changed} changed the deck");
+    assert!(changed > 0);
+}
+
+/// `dedup_cands` sums identical cards' probability on one of them: the sum
+/// can end the search at the gate, and only that one is rolled out.
+#[test]
+fn t6_dedup_sums_identical_cards() {
+    let dedup = Cfg {
+        dedup_cands: true,
+        ..Cfg::default()
+    };
+    let plain = Cfg::default();
+    let mut found = false;
+    for seed in SEEDS {
+        walk(seed, 3000, |host, rm, f| {
+            let n = f.choices.len();
+            if f.kind != "CardSelect" || f.frame.header[hdr::IN_COMBAT] != 0 {
+                return true;
+            }
+            let sets = same_cards(f);
+            let Some(set) = sets.iter().find(|g| g.len() >= 3) else {
+                return true;
+            };
+            let Some(other) = (0..n).find(|i| !set.contains(i)) else {
+                return true;
+            };
+            let with = |copy: f64, rest: f64| {
+                let mut p = vec![0.0; n];
+                for &i in &set[..3] {
+                    p[i] = copy;
+                }
+                p[other] = rest;
+                p
+            };
+
+            // Three copies at 30%: 90% together.
+            let split = with(0.3, 0.1);
+            let greedy = set[1];
+            let merged = priors(f, &split, greedy, &dedup);
+            assert!((merged[greedy] - 0.9).abs() < 1e-9, "{merged:?}");
+            assert!(set
+                .iter()
+                .all(|&i| i == greedy || merged[i] == f64::NEG_INFINITY));
+            assert_eq!(merged[other], 0.1);
+            assert_eq!(*priors(f, &split, greedy, &plain), *split);
+            if !gated(host, rm, f, &split, greedy, &plain) {
+                return true;
+            }
+            assert!(!gated(host, rm, f, &split, greedy, &dedup));
+
+            // Three copies at 20% against 30%: one rollout set for the three.
+            let open = with(0.2, 0.3);
+            assert!(gated(host, rm, f, &open, other, &dedup));
+            let go = |cfg: &Cfg| {
+                search(&FakeEval::default(), host, rm, f, &open, other, 7, cfg).expect("search")
+            };
+            let (a, b) = (go(&plain), go(&dedup));
+            assert_eq!(b, go(&dedup));
+            let ids = |o: &Outcome| o.cands.iter().map(|c| c.idx).collect::<Vec<_>>();
+            assert_eq!(ids(&a), [other, set[0], set[1]]);
+            assert_eq!(ids(&b), [set[0], other]);
+            assert!((b.cands[0].prior - 0.6).abs() < 1e-9);
+            assert_eq!((a.stats.worlds, b.stats.worlds), (12, 8));
+            assert!(b.stats.evals < a.stats.evals);
+            // The one kept is rolled out as before.
+            assert_eq!(b.cands[0].returns, a.cands[1].returns);
+            found = true;
+            false
+        });
+        if found {
+            break;
+        }
+    }
+    assert!(found, "no card select with three identical cards");
+
+    // Other screens are left alone.
+    at_root(&SEEDS, &plain, card_reward, |host, rm, root| {
+        let a = run(&FakeEval::default(), host, rm, root, &plain).expect("plain");
+        let b = run(&FakeEval::default(), host, rm, root, &dedup).expect("dedup");
+        assert_eq!(a, b);
+    });
+}

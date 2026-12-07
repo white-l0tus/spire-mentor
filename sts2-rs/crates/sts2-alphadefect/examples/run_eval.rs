@@ -35,8 +35,12 @@
 //! `--ooc-cvar 0`, `--ooc-min-z 0`, `--ooc-one-step`,
 //! `--ooc-reseed public|legacy` (public), `--ooc-compat` (the original's
 //! bugs, for the reproduction arm), `--ooc-no-event` (no search with an
-//! event open). The record's `ooc_search` counts the searches by decision
-//! kind. The A/B arms: `--ooc-reseed legacy --ooc-compat` (D),
+//! event open). Two savings, off by default: `--ooc-halving` (a first stage
+//! of `--ooc-stage1-worlds` worlds, 0 for half of them; then it stops if the
+//! leader is ahead by `--ooc-early-z 1.5` standard errors or in every world,
+//! else the two best play the rest) and `--ooc-dedup-cands` (identical cards
+//! of a card select are one candidate). The record's `ooc_search` counts the
+//! searches by decision kind. The A/B arms: `--ooc-reseed legacy --ooc-compat` (D),
 //! `--ooc-reseed legacy` (L), `--ooc-reseed public` (P), plus
 //! `--ooc-no-event` (P').
 //!
@@ -198,7 +202,8 @@ fn usage() -> ! {
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
-         [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event]"
+         [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
+         [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
     );
     std::process::exit(2)
 }
@@ -415,18 +420,29 @@ fn parse_from(v: Vec<String>) -> Args {
                 i += 1;
                 continue;
             }
-            flag @ ("--ooc-one-step" | "--ooc-compat" | "--ooc-no-event") => {
+            flag @ ("--ooc-one-step" | "--ooc-compat" | "--ooc-no-event" | "--ooc-halving"
+            | "--ooc-dedup-cands") => {
                 ooc_options = true;
                 match flag {
                     "--ooc-one-step" => ooc.one_step = true,
                     "--ooc-compat" => ooc.compat = true,
-                    _ => ooc.no_event = true,
+                    "--ooc-no-event" => ooc.no_event = true,
+                    "--ooc-halving" => ooc.halving = true,
+                    _ => ooc.dedup_cands = true,
                 }
                 i += 1;
                 continue;
             }
-            flag @ ("--ooc-tau" | "--ooc-k" | "--ooc-worlds" | "--ooc-floors" | "--ooc-lam"
-            | "--ooc-cvar" | "--ooc-min-z" | "--ooc-reseed") => {
+            flag @ ("--ooc-tau"
+            | "--ooc-k"
+            | "--ooc-worlds"
+            | "--ooc-floors"
+            | "--ooc-lam"
+            | "--ooc-cvar"
+            | "--ooc-min-z"
+            | "--ooc-reseed"
+            | "--ooc-stage1-worlds"
+            | "--ooc-early-z") => {
                 ooc_options = true;
                 let value = next();
                 let num = || value.parse::<f64>().unwrap_or_else(|_| usage());
@@ -439,6 +455,8 @@ fn parse_from(v: Vec<String>) -> Args {
                     "--ooc-lam" => ooc.lam = num(),
                     "--ooc-cvar" => ooc.cvar = num(),
                     "--ooc-min-z" => ooc.min_z = num(),
+                    "--ooc-stage1-worlds" => ooc.stage1_worlds = int(),
+                    "--ooc-early-z" => ooc.early_z = num(),
                     _ => {
                         ooc.reseed =
                             ooc_search::Reseed::parse(&value).unwrap_or_else(|| usage())
@@ -471,6 +489,7 @@ fn parse_from(v: Vec<String>) -> Args {
         || !(ooc.lam.is_finite() && ooc.lam > 0.0)
         || !(0.0..=1.0).contains(&ooc.cvar)
         || !(ooc.min_z.is_finite() && ooc.min_z >= 0.0)
+        || !(ooc.early_z.is_finite() && ooc.early_z >= 0.0)
     {
         usage();
     }
@@ -1767,6 +1786,8 @@ mod tests {
         let p = parse("--ooc-search").ooc.expect("on");
         assert_eq!(p.reseed, ooc_search::Reseed::Public);
         assert!(!p.compat && !p.no_event && !p.one_step);
+        assert!(!p.halving && !p.dedup_cands);
+        assert_eq!((p.stage1_worlds, p.early_z, p.stage1()), (0, 1.5, 2));
         assert_eq!((p.tau, p.k, p.worlds, p.floors), (0.82, 3, 4, 3));
         assert_eq!((p.lam, p.cvar, p.min_z), (0.06, 0.0, 0.0));
         let d = parse("--ooc-compat --ooc-search --ooc-reseed legacy").ooc.expect("on");
@@ -1780,6 +1801,14 @@ mod tests {
         assert_eq!((c.tau, c.k, c.worlds, c.floors), (0.5, 4, 8, 2));
         assert_eq!((c.lam, c.cvar, c.min_z), (0.1, 0.5, 2.0));
         assert!(c.one_step && c.no_event);
+        let saving = parse(
+            "--ooc-halving --ooc-search --ooc-worlds 8 --ooc-stage1-worlds 3 --ooc-early-z 2 \
+             --ooc-dedup-cands -v",
+        );
+        assert!(saving.verbose);
+        let c = saving.ooc.expect("on");
+        assert!(c.halving && c.dedup_cands);
+        assert_eq!((c.stage1_worlds, c.early_z, c.stage1()), (3, 2.0, 3));
     }
 
     #[test]
