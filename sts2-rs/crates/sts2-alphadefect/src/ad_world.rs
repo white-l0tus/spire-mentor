@@ -136,7 +136,9 @@ pub fn reseed(rm: &mut RunManager, seed: u32) {
 /// intents included), the unseen rooms, the relic bags' order and the
 /// streams of an event in progress
 /// ([`RunManager::redeal_hidden_future`]). In a fight, the fight's own
-/// hidden state too ([`sts2_core::blindfold::blindfold_root`]). A finished
+/// hidden state too, the unknown draw pile redrawn from the cards in it and
+/// not from their order or uids
+/// ([`sts2_core::blindfold::blindfold_root_by_state`]). A finished
 /// fight (kept in `rm.combat` after the run moves on) is left alone: the
 /// encoder tells one won fight from the next by its streams.
 ///
@@ -145,7 +147,7 @@ pub fn reseed(rm: &mut RunManager, seed: u32) {
 pub fn reseed_ooc(rm: &mut RunManager, seed: u32) {
     let s = splitmix64(u64::from(seed) ^ 0x00C5_EED0_0000_0000);
     if let Some(c) = rm.combat.as_mut().filter(|c| !c.is_over) {
-        sts2_core::blindfold::blindfold_root(c, s);
+        sts2_core::blindfold::blindfold_root_by_state(c, s);
     }
     rm.redeal_hidden_future(s);
 }
