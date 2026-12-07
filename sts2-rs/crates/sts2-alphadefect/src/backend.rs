@@ -45,6 +45,10 @@ macro_rules! model_version {
 }
 /// The model's version label (`v36500`).
 pub const MODEL_VERSION: &str = model_version!();
+/// The model reads the route summary on its frames (the map's routes from
+/// each reachable node, `Tok::RouteSummary`): `run10_v4a`, behind
+/// `v4_v5000`, was trained with `route_summary: true`. Follows the model.
+pub const MODEL_ROUTE_SUMMARY: bool = true;
 /// The model, relative to the data root.
 pub const MODEL_RELPATH: &str = concat!("data/alphadefect/fool_", model_version!(), ".onnx");
 /// The model's name on the wire (`advice.model`).
@@ -63,7 +67,6 @@ struct Slot {
 }
 
 /// The run being advised: its host and the screens' bookkeeping.
-#[derive(Default)]
 struct RunTrack {
     /// `(seed, character)` of the run.
     key: Option<(Value, String)>,
@@ -87,6 +90,36 @@ struct RunTrack {
     /// The picks the brain planned for the open in-fight select, for the
     /// mod's asks after a pick (`selected_count`).
     select_plan: Option<SelectPlan>,
+}
+
+impl Default for RunTrack {
+    fn default() -> Self {
+        Self {
+            key: None,
+            host: advisor_host(fool_alphadefect_adapter::obs::ObsState::default()),
+            observed: false,
+            last_room: None,
+            last_screen: None,
+            shop_removal: None,
+            event_track: None,
+            rooms: std::collections::BTreeMap::new(),
+            map: None,
+            removal_screen: None,
+            fight: None,
+            select_plan: None,
+        }
+    }
+}
+
+/// The advised run's host: no history, its encoder latches continuing from
+/// `carry` (reset for a new run, [`Host::fresh_after`]) and encoding as the
+/// model was trained ([`MODEL_ROUTE_SUMMARY`]). Every host the advisor
+/// reads with (the lookahead's, a search's, a replayed select's) is a copy
+/// of this one.
+fn advisor_host(carry: fool_alphadefect_adapter::obs::ObsState) -> Host {
+    let mut host = Host::fresh_after(carry);
+    host.obs_state_mut().set_route_summary(MODEL_ROUTE_SUMMARY);
+    host
 }
 
 /// The fight a `combat_action` read: the grafted run as the host observed
@@ -364,7 +397,7 @@ impl RunTrack {
         let carry = std::mem::take(&mut self.host).into_obs_state();
         *self = Self {
             key,
-            host: Host::fresh_after(carry),
+            host: advisor_host(carry),
             ..Self::default()
         };
     }
@@ -3184,6 +3217,63 @@ mod tests {
         );
         assert_eq!(MODEL_NAME, format!("alphadefect-fool-{MODEL_VERSION}"));
         assert!(NOTE_TAG.starts_with(&format!("AlphaDefect {MODEL_VERSION} ")));
+    }
+
+    /// The `RouteSummary` records of `f`.
+    fn route_records(f: &fool_alphadefect_adapter::obs::Frame) -> usize {
+        use fool_alphadefect_adapter::obs::{Tok, TOK_INTS};
+        f.ti.chunks(TOK_INTS)
+            .filter(|r| r[0] == Tok::RouteSummary as i32)
+            .count()
+    }
+
+    /// The advisor's host encodes as the model was trained (`route_summary`
+    /// on): an out-of-fight frame of the advised run carries the route
+    /// summary, from the first request and after a restart, where a host
+    /// with the switch off encodes none.
+    #[test]
+    fn the_advisors_host_encodes_the_route_summary() {
+        use fool_alphadefect_adapter::RunConfig;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let (mut driver, mut rm) = Host::new_run(&RunConfig {
+            seed: "ROUTES".into(),
+            ascension: 10,
+            ..RunConfig::default()
+        })
+        .expect("a run");
+        let fresh = RunTrack::default();
+        let mut restarted = RunTrack::default();
+        restarted.restart(None);
+        let mut f = driver.observe(&mut rm, false).expect("a frame");
+        let mut seen = 0;
+        for _ in 0..400 {
+            if f.kind != "Combat" && f.kind != "CardSelect" {
+                let read = |h: &Host| {
+                    let mut sim = rm.clone();
+                    h.clone().observe(&mut sim, false).expect("a frame")
+                };
+                let off = read(&Host::fresh());
+                let ours = read(&fresh.host);
+                let again = read(&restarted.host);
+                assert_eq!(ours.kind, f.kind);
+                assert_eq!(route_records(&off.frame), 0, "{}: switch off", f.kind);
+                if route_records(&ours.frame) > 0 {
+                    assert_eq!(
+                        route_records(&again.frame),
+                        route_records(&ours.frame),
+                        "{}: after a restart",
+                        f.kind
+                    );
+                    seen += 1;
+                    if seen >= 3 {
+                        break;
+                    }
+                }
+            }
+            driver.step(&mut rm, 0).expect("a step");
+            f = driver.observe(&mut rm, true).expect("a frame");
+        }
+        assert!(seen >= 3, "no out-of-fight frame showed the routes");
     }
 
     /// A run effect's choose-a-card screen (Brain Leech, Lead Paperweight,
