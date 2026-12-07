@@ -1699,9 +1699,16 @@ internal static class SimScreenAdvice
             OptionNodes = new List<Control?> { null }.Concat(slots.Select(s => (Control?)s)).ToList(),
             Choose = index => ChooseShopOption(room, slots, index),
             // The kit reads the stock off MerchantSynchronizer; what failed
-            // this visit (ScreenProgress) is the mod's to say.
+            // this visit (ScreenProgress) is the mod's to say, and so is a
+            // potion a hook would refuse (Sozu): the kit only sees the belt,
+            // and buying it fails as the learning host's failed buys do.
             FrameScreen = "Shop",
-            FrameInputs = { ["ShopFailed"] = ScreenProgress.ShopFailed() },
+            FrameInputs =
+            {
+                ["ShopFailed"] = ScreenProgress.ShopFailed().Concat(room.Inventory.GetAllSlots()
+                    .Where(slot => me != null && slot.Entry is MerchantPotionEntry p && p.IsStocked && !SimPotionRules.CanProcure(me, p.Model))
+                    .Select(slot => (object)slot.Entry)).ToList(),
+            },
             OptionRefs = new List<object?> { null }.Concat(slots.Select(s => (object?)s.Entry)).ToList(),
             Leave = () => ChooseShopOption(room, slots, 0),
         };
@@ -2332,17 +2339,21 @@ internal static class SimScreenAdvice
         // answer it (PotionSwapAdvice). Otherwise, as before, proceed past it.
         if (buttons.Count == 0)
         {
-            // The frame lane's Rewards decision covers the full belt itself
-            // (discard, drink, or leave it), ahead of the potion_swap surface.
+            // A full belt with a potion left: today's potion_swap question
+            // when the advisor answers it, as the kit's Rewards decision
+            // (discard, drink, or leave it) when the frame lane takes it.
+            SimScreenDecision? swap = DescribePotionSwap(screen);
+            if (swap != null)
+            {
+                AttachRewardsFrame(swap, screen);
+                return swap;
+            }
+            // No potion_swap advisor: the frame lane still asks (today's
+            // answer, proceed, if the frame cannot be sent after all).
             SimScreenDecision? blockedLoot = DescribeBlockedLoot(screen);
             if (blockedLoot != null)
             {
                 return blockedLoot;
-            }
-            SimScreenDecision? swap = DescribePotionSwap(screen);
-            if (swap != null)
-            {
-                return swap;
             }
         }
         NProceedButton? proceed = UiHelper.FindFirst<NProceedButton>(screen);
@@ -2404,7 +2415,15 @@ internal static class SimScreenAdvice
         }
         d.FrameScreen = "Rewards";
         d.FrameInputs["RewardSet"] = set;
-        d.FrameInputs["RewardAttempted"] = AttemptedRewards(set);
+        // What the mod already opened, skipped or declined, and a potion a
+        // hook refuses outright (Sozu; a full belt is the kit's own
+        // discard-then-take): the kit only sees the belt.
+        Player? me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+        d.FrameInputs["RewardAttempted"] = AttemptedRewards(set)
+            .Concat(set.Rewards.Where(r => me != null && r is PotionReward { Potion: { } p } && !r.SuccessfullySelected &&
+                                          !SimPotionRules.CanProcure(me, p) && !SimPotionRules.BlockedOnlyByFullBelt(me, p)))
+            .Distinct()
+            .ToList();
         d.ChooseRef = reward => ClickRewardOf(screen, reward);
         d.Leave = () => ClickProceed(UiHelper.FindFirst<NProceedButton>(screen));
         if (d.State.Count == 0)

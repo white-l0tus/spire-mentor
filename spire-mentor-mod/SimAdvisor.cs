@@ -2686,13 +2686,15 @@ internal sealed class SimAdvisor
             if (_autoPlay && current.AdviceFor == NonCombatBridgeProtocol.EventState &&
                 current.OptionCount > 1)
             {
-                int alternative = index == 0 ? 1 : 0;
+                // By handle, the looping option is its object's place on the screen.
+                int looping = byHandle ? current.IndexOfRef(best.Frame!.At(best.Cand)?.A) : index;
+                int alternative = looping == 0 ? 1 : 0;
                 Logger.Log(
-                    $"[SimAdvisor] Takeover: event option {index} on {current.ScreenName} chosen " +
+                    $"[SimAdvisor] Takeover: event option {looping} on {current.ScreenName} chosen " +
                     $"{seen}x in the last {ChoiceWindow}; forcing option {alternative} to finish " +
                     "the loop (GH #316 semantics).");
                 SimActionLog.Note(
-                    L10n.F("looping event — forced option {0} instead of option {1}", alternative, index));
+                    L10n.F("looping event — forced option {0} instead of option {1}", alternative, looping));
                 _recentScreenChoices.Clear();
                 _lastChoiceKey = "";
                 SimChoiceCapture.MarkAiChoice(current.Screen, current.SignatureOrDefault);
