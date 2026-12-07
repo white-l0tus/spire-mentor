@@ -12,7 +12,7 @@
 //! | `C-IN-2` | [`check_in`] | the frame is refused (the request goes the old way) |
 //! | `C-IN-3` | [`check_in`] | the frame is refused |
 //! | `C-IN-4` | [`check_in`] | the frame is refused, with an alarm (bug 1's kind) |
-//! | `C-IN-5` | [`check_in`] | track B is forbidden; track A goes on |
+//! | `C-IN-5` | [`check_in`] | track B is forbidden (a fight turn) or recorded (any other decision); track A goes on |
 //! | `C-IN-6` | [`check_in`] | goes on, with an alarm |
 //! | `C-OUT-1..6` | [`check_out`] | repaired as the table in §4.7 says, and recorded |
 
@@ -52,41 +52,182 @@ pub fn values(vs: &[Violation]) -> Value {
 
 // -- the decision and action kinds (C# `DecisionKind`, `ActionKind`) -----
 
-/// `DecisionKind.Combat`.
+/// `DecisionKind.Combat`: a fight turn.
 pub const KIND_COMBAT: i64 = 1;
-/// `DecisionKind.CardSelect`.
+/// `DecisionKind.CardSelect` (in a fight or out of one).
 pub const KIND_CARD_SELECT: i64 = 2;
+/// `DecisionKind.CardReward`.
+pub const KIND_CARD_REWARD: i64 = 3;
+/// `DecisionKind.Bundle`.
+pub const KIND_BUNDLE: i64 = 4;
+/// `DecisionKind.Rewards`.
+pub const KIND_REWARDS: i64 = 5;
+/// `DecisionKind.Event`.
+pub const KIND_EVENT: i64 = 6;
+/// `DecisionKind.RestSite`.
+pub const KIND_REST: i64 = 7;
+/// `DecisionKind.Shop`.
+pub const KIND_SHOP: i64 = 8;
+/// `DecisionKind.Treasure`.
+pub const KIND_TREASURE: i64 = 9;
+/// `DecisionKind.Minigame` (the Crystal Sphere).
+pub const KIND_MINIGAME: i64 = 10;
+/// `DecisionKind.Map`.
+pub const KIND_MAP: i64 = 11;
 /// The last `DecisionKind` (`GameOver`).
 const KIND_MAX: i64 = 12;
+
 /// `ActionKind.EndTurn`.
 pub const ACT_END_TURN: i32 = 1;
 /// `ActionKind.PlayCard`.
 pub const ACT_PLAY_CARD: i32 = 2;
-/// `ActionKind.UsePotion`.
+/// `ActionKind.UsePotion` (out of a fight too: `use_potion_ooc`).
 pub const ACT_USE_POTION: i32 = 3;
 /// `ActionKind.DiscardPotion`.
 pub const ACT_DISCARD_POTION: i32 = 4;
+/// `ActionKind.SelectCard`.
+pub const ACT_SELECT_CARD: i32 = 5;
+/// `ActionKind.ConfirmSelection`.
+pub const ACT_CONFIRM: i32 = 6;
+/// `ActionKind.PickCardReward`.
+pub const ACT_PICK_CARD_REWARD: i32 = 7;
+/// `ActionKind.CardRewardAlt` (skip, reroll ...).
+pub const ACT_CARD_REWARD_ALT: i32 = 8;
+/// `ActionKind.PickBundle`.
+pub const ACT_PICK_BUNDLE: i32 = 9;
+/// `ActionKind.TakeReward`.
+pub const ACT_TAKE_REWARD: i32 = 10;
+/// `ActionKind.Leave`.
+pub const ACT_LEAVE: i32 = 11;
+/// `ActionKind.EventOption`.
+pub const ACT_EVENT_OPTION: i32 = 12;
+/// `ActionKind.RestOption`.
+pub const ACT_REST_OPTION: i32 = 13;
+/// `ActionKind.Buy`.
+pub const ACT_BUY: i32 = 14;
+/// `ActionKind.MapMove`.
+pub const ACT_MAP_MOVE: i32 = 15;
+/// `ActionKind.PickRelic`.
+pub const ACT_PICK_RELIC: i32 = 16;
+/// `ActionKind.SkipRelic`.
+pub const ACT_SKIP_RELIC: i32 = 17;
+/// `ActionKind.MinigameCell` (the last `ActionKind`).
+pub const ACT_MINIGAME_CELL: i32 = 18;
 /// The last `ActionKind` (`MinigameCell`).
-const ACT_MAX: i32 = 18;
+const ACT_MAX: i32 = ACT_MINIGAME_CELL;
 /// The last token kind (`Tok::FutureContent`).
 const TOK_MAX: i32 = 17;
 /// The last zone (`Zone::DrawTop3`).
 const ZONE_MAX: i32 = 18;
 
+/// A decision kind's name (`advice.track_b.why`, `advice.annotate`).
+#[must_use]
+pub fn kind_name(kind: i64) -> &'static str {
+    match kind {
+        KIND_COMBAT => "combat",
+        KIND_CARD_SELECT => "card_select",
+        KIND_CARD_REWARD => "card_reward",
+        KIND_BUNDLE => "bundle",
+        KIND_REWARDS => "rewards",
+        KIND_EVENT => "event",
+        KIND_REST => "rest",
+        KIND_SHOP => "shop",
+        KIND_TREASURE => "treasure",
+        KIND_MINIGAME => "crystal_sphere",
+        KIND_MAP => "map",
+        KIND_MAX => "game_over",
+        _ => "stuck",
+    }
+}
+
+/// The action kinds a decision of kind `kind` offers, as the headless
+/// session enumerates them (`RunSession.cs`, shared with the live kit
+/// through `DecisionRules`). Out of a fight, usable potions ride on the
+/// rewards, event, rest, shop, treasure and map decisions (`AddPotionActions`,
+/// the live `use_potion_ooc`); discards only on the rewards and the shop
+/// (`AddPotionDiscards`, a full belt). The full-screen choices (a card
+/// select, a card reward, a bundle, the sphere) take no potion.
+#[must_use]
+pub fn acts_of(kind: i64) -> &'static [i32] {
+    match kind {
+        KIND_COMBAT => &[ACT_END_TURN, ACT_PLAY_CARD, ACT_USE_POTION, ACT_DISCARD_POTION],
+        KIND_CARD_SELECT => &[ACT_SELECT_CARD, ACT_CONFIRM, ACT_LEAVE],
+        KIND_CARD_REWARD => &[ACT_PICK_CARD_REWARD, ACT_CARD_REWARD_ALT],
+        KIND_BUNDLE => &[ACT_PICK_BUNDLE],
+        KIND_REWARDS => &[ACT_TAKE_REWARD, ACT_LEAVE, ACT_USE_POTION, ACT_DISCARD_POTION],
+        KIND_EVENT => &[ACT_EVENT_OPTION, ACT_USE_POTION],
+        KIND_REST => &[ACT_REST_OPTION, ACT_LEAVE, ACT_USE_POTION],
+        KIND_SHOP => &[ACT_BUY, ACT_LEAVE, ACT_USE_POTION, ACT_DISCARD_POTION],
+        KIND_TREASURE => &[ACT_PICK_RELIC, ACT_SKIP_RELIC, ACT_USE_POTION],
+        KIND_MINIGAME => &[ACT_MINIGAME_CELL],
+        KIND_MAP => &[ACT_MAP_MOVE, ACT_USE_POTION],
+        _ => &[],
+    }
+}
+
 /// Whether a candidate of action kind `act` can stand in a decision of
-/// kind `kind`. A fight turn's candidates are exactly the turn's moves; the
-/// other decisions only exclude the fight's moves (their own tables come
-/// with Wave 2's slices).
+/// kind `kind` ([`acts_of`]).
 #[must_use]
 pub fn act_fits(kind: i64, act: i32) -> bool {
-    if !(1..=ACT_MAX).contains(&act) {
-        return false;
+    (1..=ACT_MAX).contains(&act) && acts_of(kind).contains(&act)
+}
+
+/// The token kind candidate object A of action `act` must be, where the
+/// encoder fixes it (`Observation.Ref`): a card for a play, a select, a
+/// card reward and a bundle (its first card); a potion for a use or a
+/// discard; a map node for a move; a relic for a chest pick. `None`: A is
+/// not fixed to one kind (a reward, a ware, an event or rest option, a
+/// sphere cell) or there is none.
+#[must_use]
+pub fn object_a_of(act: i32) -> Option<i32> {
+    match act {
+        ACT_PLAY_CARD | ACT_SELECT_CARD | ACT_PICK_CARD_REWARD | ACT_PICK_BUNDLE => Some(Tok::Card as i32),
+        ACT_USE_POTION | ACT_DISCARD_POTION => Some(Tok::Potion as i32),
+        ACT_MAP_MOVE => Some(Tok::MapNode as i32),
+        ACT_PICK_RELIC => Some(Tok::Relic as i32),
+        _ => None,
     }
-    if kind == KIND_COMBAT {
-        matches!(act, ACT_END_TURN | ACT_PLAY_CARD | ACT_USE_POTION | ACT_DISCARD_POTION)
-    } else {
-        !matches!(act, ACT_END_TURN | ACT_PLAY_CARD)
-    }
+}
+
+/// The decision kinds a request's `advice_for` surface may carry a frame
+/// of (`None`: a surface this table does not pair). A card reward may be a
+/// card generated into a fight (its select); a shop or an event opens a
+/// deck select of its own surface.
+#[must_use]
+pub fn surface_kinds(advice_for: &str) -> Option<&'static [i64]> {
+    Some(match advice_for {
+        "combat_action" => &[KIND_COMBAT],
+        "card_select" => &[KIND_CARD_SELECT],
+        "card_reward" => &[KIND_CARD_REWARD, KIND_CARD_SELECT],
+        "card_bundle" => &[KIND_BUNDLE],
+        "reward_screen" | "potion_swap" => &[KIND_REWARDS],
+        "event" => &[KIND_EVENT, KIND_CARD_SELECT],
+        "rest_site" => &[KIND_REST, KIND_CARD_SELECT],
+        "shop" => &[KIND_SHOP, KIND_CARD_SELECT],
+        "treasure" | "boss_relic" => &[KIND_TREASURE],
+        "crystal_sphere" => &[KIND_MINIGAME],
+        "map_select" => &[KIND_MAP],
+        _ => return None,
+    })
+}
+
+/// A note (`C-IN-2`, not a refusal: the handles still name the frame's own
+/// candidates) when `advice_for` does not carry frames of `kind`.
+#[must_use]
+pub fn surface_note(advice_for: &str, kind: i64) -> Option<Violation> {
+    let kinds = surface_kinds(advice_for)?;
+    (!kinds.contains(&kind)).then(|| {
+        Violation::new(
+            "C-IN-2",
+            format!("advice_for {advice_for} carries a {} frame", kind_name(kind)),
+        )
+    })
+}
+
+/// Whether frame `f` stands in a fight (header 11).
+#[must_use]
+pub fn in_fight(f: &Frame) -> bool {
+    f.header[frame_codec::H_IN_FIGHT] != 0
 }
 
 // -- startup: the manifest, the codec and the linked encoder (C-IN-1) ----
@@ -189,6 +330,19 @@ pub fn startup(manifest: Manifest, encoder: &Encoder) -> Result<Startup, Vec<Vio
 /// mod sends the frame's format and not the widths.
 #[must_use]
 pub fn check_kit(kit: Option<&KitInfo>, m: &Manifest) -> (Vec<Violation>, Vec<Violation>) {
+    check_kit_at(kit, m, None)
+}
+
+/// [`check_kit`], the widths of a kit that states neither them nor its
+/// `obs_format` read off `frame_format` (the frame's own stated
+/// `frame.obs_format`, which `C-IN-2` holds to header 0): a kit that leaves
+/// its format to the frame is still checked for the widths the model reads.
+#[must_use]
+pub fn check_kit_at(
+    kit: Option<&KitInfo>,
+    m: &Manifest,
+    frame_format: Option<i64>,
+) -> (Vec<Violation>, Vec<Violation>) {
     let mut bad = Vec::new();
     let mut notes = Vec::new();
     let Some(kit) = kit else {
@@ -203,7 +357,7 @@ pub fn check_kit(kit: Option<&KitInfo>, m: &Manifest) -> (Vec<Violation>, Vec<Vi
         Some(_) => {}
         None => notes.push(Violation::new("C-IN-1", format!("the kit does not state {what}"))),
     };
-    let widths = kit.obs_format.and_then(super::wire::feats_of_format);
+    let widths = kit.obs_format.or(frame_format).and_then(super::wire::feats_of_format);
     int("obs_format", kit.obs_format, m.obs_format);
     int("tok_feats", kit.tok_feats.or(widths.map(|w| w.0)), m.tok_feats);
     int("cand_feats", kit.cand_feats.or(widths.map(|w| w.1)), m.cand_feats);
@@ -269,7 +423,7 @@ pub fn check_in(
     m: &Manifest,
     last_missing: Option<i32>,
 ) -> Result<Admitted, Vec<Violation>> {
-    let (mut bad, mut notes) = check_kit(req.kit.as_ref(), m);
+    let (mut bad, mut notes) = check_kit_at(req.kit.as_ref(), m, req.obs_format);
     let refuse = |mut bad: Vec<Violation>, v: Violation| {
         bad.push(v);
         Err(bad)
@@ -370,31 +524,36 @@ pub fn check_in(
         ));
     }
     let kind = i64::from(h[H_KIND]);
+    let fight = in_fight(&f);
+    // Header 11 against the kind: a fight turn is in a fight, a map move is not.
+    if (kind == KIND_COMBAT && !fight) || (kind == KIND_MAP && fight) {
+        bad.push(Violation::new(
+            "C-IN-3",
+            format!("a {} frame with header 11 (in a fight) = {}", kind_name(kind), h[frame_codec::H_IN_FIGHT]),
+        ));
+    }
     for (c, rec) in f.ci.chunks_exact(obs::CAND_INTS).enumerate() {
         let [act, a, b] = [rec[0], rec[1], rec[2]];
         if !act_fits(kind, act) {
-            first_bad(&mut bad, format!("candidate {c}: action kind {act} in a kind-{kind} decision"));
+            first_bad(&mut bad, format!("candidate {c}: action kind {act} in a {} decision", kind_name(kind)));
         }
         for (name, x) in [("A", a), ("B", b)] {
             if x != -1 && usize::try_from(x).map_or(true, |x| x >= n_tok) {
                 first_bad(&mut bad, format!("candidate {c}: {name} = {x} out of range"));
             }
         }
-        // A fight move names its objects by the records the model reads.
-        let want_a = match act {
-            ACT_PLAY_CARD => Some(Tok::Card as i32),
-            ACT_USE_POTION | ACT_DISCARD_POTION => Some(Tok::Potion as i32),
-            _ => None,
-        };
-        if kind == KIND_COMBAT {
-            if let Some(w) = want_a {
-                if tok_kind(&f, a) != Some(w) {
-                    first_bad(&mut bad, format!("candidate {c}: A is not a {w}-kind record"));
-                }
+        // A move names its objects by the records the model reads.
+        if let Some(w) = object_a_of(act) {
+            if tok_kind(&f, a) != Some(w) {
+                first_bad(&mut bad, format!("candidate {c}: A is not a {w}-kind record"));
             }
-            if b != -1 && tok_kind(&f, b) != Some(Tok::Creature as i32) {
-                first_bad(&mut bad, format!("candidate {c}: B is not a creature"));
-            }
+        }
+        if kind == KIND_COMBAT && b != -1 && tok_kind(&f, b) != Some(Tok::Creature as i32) {
+            first_bad(&mut bad, format!("candidate {c}: B is not a creature"));
+        }
+        // A map move's B is its route summary (or none).
+        if act == ACT_MAP_MOVE && b != -1 && tok_kind(&f, b) != Some(Tok::RouteSummary as i32) {
+            first_bad(&mut bad, format!("candidate {c}: a map move's B is not a route summary"));
         }
     }
     // C-IN-4: one global record, first; the route summary a map ahead needs.
@@ -409,25 +568,54 @@ pub fn check_in(
             format!("{globals} global records, the first record is kind {:?}", tok_kind(&f, 0)),
         ));
     }
-    if kind != KIND_COMBAT && req.expect_route {
-        let routes = f
-            .ti
-            .chunks_exact(obs::TOK_INTS)
-            .filter(|r| r[0] == Tok::RouteSummary as i32)
-            .count();
-        if routes == 0 {
-            bad.push(Violation::new(
-                "C-IN-4",
-                "a map node is reachable but the frame has no route summary (route_summary off?)",
-            ));
-        }
+    // The encoder writes the route summary on every decision out of a fight
+    // with a reachable node (`AddRoutesAhead`) and on the map itself
+    // (`AddMap`), never in a fight: the mod's own `expect_route` holds an
+    // out-of-fight frame to it, and a map frame with moves needs it whatever
+    // the mod counted. A card select in a fight has none to expect.
+    let routes = f
+        .ti
+        .chunks_exact(obs::TOK_INTS)
+        .filter(|r| r[0] == Tok::RouteSummary as i32)
+        .count();
+    let map_moves = kind == KIND_MAP
+        && f.ci.chunks_exact(obs::CAND_INTS).any(|r| r[0] == ACT_MAP_MOVE);
+    if routes == 0 && ((!fight && req.expect_route) || map_moves) {
+        bad.push(Violation::new(
+            "C-IN-4",
+            format!(
+                "a map node is reachable but the {} frame has no route summary (route_summary off?)",
+                kind_name(kind)
+            ),
+        ));
+    }
+    if routes > 0 && !fight && !req.expect_route && kind != KIND_MAP {
+        notes.push(Violation::new(
+            "C-IN-4",
+            format!("the frame has {routes} route summaries but the mod expects none (expect_route)"),
+        ));
+    }
+    if routes > 0 && fight {
+        notes.push(Violation::new("C-IN-4", format!("{routes} route summaries in a fight")));
     }
     if !bad.is_empty() {
         return Err(bad);
     }
-    // C-IN-5: the handles track B keys its moves by (a fight turn's; the
-    // other decisions' handles carry their kind only).
+    // C-IN-5: every handle is its candidate's kind (the mod executes the
+    // handle the answer's candidate number names). A fight turn's handles
+    // also carry the UIDs track B keys its moves by; the other decisions'
+    // handles carry their kind only.
     let mut no_b = Vec::new();
+    if kind != KIND_COMBAT {
+        for (c, (hd, rec)) in req.handles.iter().zip(f.ci.chunks_exact(obs::CAND_INTS)).enumerate() {
+            if hd.k != rec[0] {
+                no_b.push(Violation::new(
+                    "C-IN-5",
+                    format!("handle {c} is kind {}, its candidate {}", hd.k, rec[0]),
+                ));
+            }
+        }
+    }
     let mut seen: HashSet<Handle> = HashSet::new();
     let fight_handles = if kind == KIND_COMBAT { req.handles.as_slice() } else { &[] };
     for (c, (hd, rec)) in fight_handles.iter().zip(f.ci.chunks_exact(obs::CAND_INTS)).enumerate() {

@@ -14,7 +14,7 @@ use fool_alphadefect_adapter::{Host, LiveKit};
 use serde_json::{json, Value};
 use sts2_alphadefect::backend::AlphaDefect;
 use sts2_alphadefect::live::contract::{self, check_out, Encoder, OutCtx, Violation};
-use sts2_alphadefect::live::frame_codec::{self, H_CANDS, H_FORMAT, H_KIND, H_TOKENS, H_VOCAB_MISSING};
+use sts2_alphadefect::live::frame_codec::{self, H_CANDS, H_FORMAT, H_IN_FIGHT, H_KIND, H_TOKENS, H_VOCAB_MISSING};
 use sts2_alphadefect::live::instinct::Infer;
 use sts2_alphadefect::live::sync::EntityMap;
 use sts2_alphadefect::live::tactics::{Line, Root, Runner, TrackB};
@@ -57,11 +57,24 @@ impl Infer for Fixed {
     }
 }
 
-/// A frame from records and candidates, as the kit sends it.
+/// A frame from records and candidates, as the kit sends it (a fight turn
+/// in a fight, any other decision out of one).
 fn frame_req(kind: i64, toks: &[(Tok, i32, Zone, i32)], cands: &[(i32, i32, i32)], handles: Value) -> (FrameReq, Value) {
+    frame_req_in(kind, kind == 1, toks, cands, handles)
+}
+
+/// [`frame_req`] with header 11 (in a fight) set as `fight` says.
+fn frame_req_in(
+    kind: i64,
+    fight: bool,
+    toks: &[(Tok, i32, Zone, i32)],
+    cands: &[(i32, i32, i32)],
+    handles: Value,
+) -> (FrameReq, Value) {
     let mut f = Frame::default();
     f.header[H_FORMAT] = 27;
     f.header[H_KIND] = kind as i32;
+    f.header[H_IN_FIGHT] = i32::from(fight);
     for &(t, id, z, owner) in toks {
         f.begin();
         f.emit(t, id, z, owner, 0);
@@ -577,4 +590,95 @@ fn c_out_keeps_a_clean_answer_and_its_uid_plan() {
     assert_eq!(a["options"][0]["is_best"], json!(true));
     let hb = check_out(json!({"best": {"cand": 2}}), &OutCtx { n_cand: 1, logits: vec![f32::NEG_INFINITY], ..OutCtx::default() }, Vec::new(), &[]);
     assert_eq!(hb.value()["hand_back"], json!(true));
+}
+
+// -- Wave 2: every decision kind on track A, the annotation lane (W2-4) --------
+
+/// A frame answer off a fight turn: track B must not run.
+fn answer_a_only(req: &FrameReq, logits: Vec<f32>) -> Value {
+    let mut never = Scripted { f: |_: &Value, _| panic!("track B ran off a fight turn"), calls: Cell::new(0) };
+    let a = answer(req, &json!({"run_state": {"hp": 40, "max_hp": 70}}), &Fixed(Some(logits)), Some(&mut never));
+    assert_eq!(never.calls.get(), 0);
+    a
+}
+
+/// The handles of `cands`: their kinds (a screen's handles carry no UIDs).
+fn kinds(cands: &[(i32, i32, i32)]) -> Value {
+    Value::Array(cands.iter().map(|c| json!({"k": c.0})).collect())
+}
+
+/// A map frame with moves needs its route summary whatever the mod
+/// counted (`expect_route` false here): bug 1 is caught on the frame alone.
+#[test]
+fn w2_a_map_frame_needs_its_route_summary_whatever_the_mod_counted() {
+    let toks = [(Tok::Global, 3, Zone::None, -1), (Tok::MapNode, 40, Zone::None, -1), (Tok::MapNode, 41, Zone::None, -1)];
+    let cands = [(15, 1, -1), (15, 2, -1)];
+    let (req, _) = frame_req(11, &toks, &cands, kinds(&cands));
+    assert!(!req.expect_route);
+    assert_eq!(ids(&lane().admit(&req).unwrap_err()), ["C-IN-4"]);
+    // An event with a reachable node and no route summary: refused too.
+    let (_, mut v) = frame_req(6, &[(Tok::Global, 3, Zone::None, -1), (Tok::Option, 70, Zone::None, -1)], &[(12, 1, -1)], json!([{"k": 12}]));
+    v["expect_route"] = json!(true);
+    assert_eq!(ids(&lane().admit(&FrameReq::of(&v, None).unwrap()).unwrap_err()), ["C-IN-4"]);
+    // Route summaries the mod did not expect: a note, not a refusal.
+    let (_, v) = frame_req(6, &[(Tok::Global, 3, Zone::None, -1), (Tok::Option, 70, Zone::None, -1),
+        (Tok::RouteSummary, 40, Zone::None, -1)], &[(12, 1, -1)], json!([{"k": 12}]));
+    let adm = lane().admit(&FrameReq::of(&v, None).unwrap()).unwrap();
+    assert_eq!(ids(&adm.notes), ["C-IN-1", "C-IN-4"]);
+}
+
+/// C-IN-3 holds each decision kind to its own moves and objects, and header
+/// 11 to the kind.
+#[test]
+fn w2_c_in_3_holds_each_kind_to_its_own_moves() {
+    let g = (Tok::Global, 3, Zone::None, -1);
+    let route = (Tok::RouteSummary, 40, Zone::None, -1);
+    let map = vec![g, (Tok::MapNode, 40, Zone::None, -1), (Tok::Card, 30, Zone::Offer, -1), route];
+    let cases: Vec<(i64, bool, Vec<(Tok, i32, Zone, i32)>, Vec<(i32, i32, i32)>, &str)> = vec![
+        (11, false, map.clone(), vec![(15, 1, 3), (1, -1, -1)], "end turn on the map"),
+        (11, false, map.clone(), vec![(15, 2, 3)], "a move to a card"),
+        (11, false, map.clone(), vec![(15, 1, 2)], "a move whose B is not its route"),
+        (11, true, map.clone(), vec![(15, 1, 3)], "a map in a fight"),
+        (8, false, map.clone(), vec![(5, 2, -1)], "a select in the shop"),
+        (3, false, map.clone(), vec![(7, 1, -1)], "a card reward of a map node"),
+        (4, false, map.clone(), vec![(3, 2, -1)], "a potion on a bundle"),
+        (1, false, vec![g, (Tok::Card, 30, Zone::Hand, -1)], vec![(2, 1, -1)], "a fight turn out of a fight"),
+    ];
+    for (kind, fight, toks, cands, what) in cases {
+        let (req, _) = frame_req_in(kind, fight, &toks, &cands, kinds(&cands));
+        let got = lane().admit(&req).unwrap_err();
+        assert!(ids(&got).contains(&"C-IN-3"), "{what}: {got:?}");
+    }
+}
+
+/// C-IN-5 on a screen: a handle of another kind than its candidate is
+/// recorded (the answer is not ok); track A still answers.
+#[test]
+fn w2_c_in_5_a_screen_handle_of_another_kind_is_recorded() {
+    let toks = [(Tok::Global, 3, Zone::None, -1), (Tok::Option, 70, Zone::None, -1), (Tok::Option, 71, Zone::None, -1)];
+    let (req, _) = frame_req(6, &toks, &[(12, 1, -1), (12, 2, -1)], json!([{"k": 12}, {"k": 3}]));
+    let adm = lane().admit(&req).unwrap();
+    assert_eq!(ids(&adm.no_track_b), ["C-IN-5"]);
+    let a = answer_a_only(&req, vec![0.0, 1.0]);
+    assert_eq!(a["best"]["cand"], json!(1));
+    assert_eq!(a["contract"]["ok"], json!(false));
+    assert_eq!(a["contract"]["violations"][0]["id"], json!("C-IN-5"));
+}
+
+/// A kit that leaves its format to the frame: the widths the model reads are
+/// read off the frame's stated `obs_format`, and the surface table notes a
+/// request whose `advice_for` does not carry the frame's kind.
+#[test]
+fn w2_c_in_reads_the_widths_off_the_frames_format_and_notes_the_surface() {
+    let (_, mut v) = fight();
+    v["kit"] = json!({"game": "v0.114.0", "header_ints": 34, "vocab_n": 2559, "vocab_sha": manifest_json()["vocab_sha"],
+        "route_summary": true, "privileged": false});
+    let adm = lane().admit(&FrameReq::of(&v, None).unwrap()).unwrap();
+    assert_eq!(ids(&adm.notes), ["C-IN-1"], "only obs_format is unstated: {:?}", adm.notes);
+    assert!(adm.notes[0].why.contains("obs_format"));
+    assert!(contract::surface_note("map_select", 11).is_none());
+    assert!(contract::surface_note("card_reward", 2).is_none());
+    assert!(contract::surface_note("combat_action", 2).is_some());
+    assert!(contract::surface_note("map_select", 6).unwrap().why.contains("event"));
+    assert!(contract::surface_note("something_new", 6).is_none());
 }
