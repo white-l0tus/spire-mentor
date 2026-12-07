@@ -93,6 +93,7 @@ use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
 use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
+use sts2_core::GameMode;
 use sts2_core::GameVersion;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,6 +149,9 @@ struct Args {
     ad_defer: bool,
     fight_net: Option<PathBuf>,
     net_cfg: NetCfg,
+    /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
+    /// ascension 10 (as every run here).
+    game_mode: GameMode,
 }
 
 fn usage() -> ! {
@@ -157,7 +161,8 @@ fn usage() -> ! {
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] [--fight-net FILE | --net FILE] \
-         [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] [-v]"
+         [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
+         [--game-mode standard|dread | --dread] [-v]"
     );
     std::process::exit(2)
 }
@@ -205,6 +210,7 @@ fn parse_args() -> Args {
             pot_cost: 0.0,
             ..NetCfg::default()
         },
+        game_mode: GameMode::Standard,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut net_options = false;
@@ -359,6 +365,17 @@ fn parse_args() -> Args {
             }
             "--ad-opt" => {
                 a.ad_opt = true;
+                i += 1;
+                continue;
+            }
+            "--game-mode" => {
+                a.game_mode = match GameMode::parse(&next()) {
+                    Some(m @ (GameMode::Standard | GameMode::Dread)) => m,
+                    _ => usage(),
+                }
+            }
+            "--dread" => {
+                a.game_mode = GameMode::Dread;
                 i += 1;
                 continue;
             }
@@ -659,13 +676,14 @@ fn play_run(
     let hits0 = model.cache_hits();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
     let mut fights: Vec<Fight> = Vec::new();
-    let (mut host, mut rm) = match Host::new_run_after(carry.clone(), &RunConfig {
+    let cfg = RunConfig {
         seed: seed.to_string(),
         ascension: 10,
         stall_turns: 20,
         loop_cut: true,
         route_summary: true,
-    }) {
+    };
+    let (mut host, mut rm) = match Host::new_run_after_mode(carry.clone(), &cfg, args.game_mode) {
         Ok(x) => x,
         Err(e) => return json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1, "err": e}),
     };
@@ -1578,6 +1596,12 @@ fn main() {
                        "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
         });
         rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
+        // A non-default mode is recorded with the vocabulary keys the encoder has missed
+        // so far in this process (header 14 counts them); standard rows are unchanged.
+        if !args.game_mode.is_default() {
+            rec["game_mode"] = json!(args.game_mode.as_str());
+            rec["vocab_missing"] = json!(fool_alphadefect_adapter::obs::vocab::missing_keys());
+        }
         if let Some(path) = &args.fight_net {
             let cfg = &args.net_cfg;
             rec["fight_net"] = json!({
