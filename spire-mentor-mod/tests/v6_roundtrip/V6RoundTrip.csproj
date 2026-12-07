@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The wire v6 round trip on recorded real-game logs (no game, no Godot):
+    the mod's own FrameWire builds the v6 requests, an advisor answers them
+    (SimAdvisor replay), and the mod's own AdviceV6 reads the answers back.
+    run_v6_roundtrip.sh drives all three steps.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RollForward>Major</RollForward>
+    <!-- L10n's game-set fields are never assigned without the game. -->
+    <NoWarn>$(NoWarn);CS0649</NoWarn>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**;.build/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../FrameWire.cs" Link="FrameWire.cs" />
+    <Compile Include="../../FrameHandles.cs" Link="FrameHandles.cs" />
+    <Compile Include="../../AdviceV6.cs" Link="AdviceV6.cs" />
+    <Compile Include="../../SimAdviceModel.cs" Link="SimAdviceModel.cs" />
+    <Compile Include="../../InstinctEstimateText.cs" Link="InstinctEstimateText.cs" />
+    <Compile Include="../../ModelValueText.cs" Link="ModelValueText.cs" />
+    <Compile Include="../../L10n.cs" Link="L10n.cs" />
+    <Compile Include="../../ZhText.*.cs" />
+    <Compile Include="../../AdviceMarks.cs" Link="AdviceMarks.cs" />
+    <Compile Include="../../AdvisorBrainRules.cs" Link="AdvisorBrainRules.cs" />
+    <Compile Include="../../GameVersionFormat.cs" Link="GameVersionFormat.cs" />
+  </ItemGroup>
+</Project>
