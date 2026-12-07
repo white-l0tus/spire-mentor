@@ -3514,17 +3514,44 @@ internal static class SimScreenAdvice
         typeof(NCardGridSelectionScreen).GetMethod("OnCardClicked", BindingFlags.Instance | BindingFlags.NonPublic);
 
     /// <summary>
+    /// Every card the grid was opened over, not only the chunk that has
+    /// holders: the screen's <c>_cards</c>, except on the combat pile screen,
+    /// which keeps that empty and shows <c>_pile</c> through <c>_filter</c>
+    /// (<see cref="CardGridRules.PileOptions"/>). Null when a build has no
+    /// <c>_cards</c>; throws when the pile screen's fields cannot be read.
+    /// </summary>
+    private static List<CardModel>? GridCards(NCardGridSelectionScreen screen)
+    {
+        Type type = screen.GetType();
+        if (type.Name != CardGridRules.CombatPileScreen)
+        {
+            return (GridCardsField?.GetValue(screen) as IEnumerable<CardModel>)?.ToList();
+        }
+        FieldInfo? filterField = type.GetField("_filter", BindingFlags.Instance | BindingFlags.NonPublic);
+        if (type.GetField("_pile", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(screen) is not CardPile pile ||
+            filterField == null)
+        {
+            throw new MissingFieldException(type.Name, "_pile / _filter");
+        }
+        return CardGridRules.PileOptions(
+            pile.Cards, filterField.GetValue(screen) as Func<CardModel, bool>, pile.Type == PileType.Draw, c => c.Rarity);
+    }
+
+    /// <summary>
     /// The kit's inputs for a grid select: every card the screen was opened
-    /// with (its <c>_cards</c>, the grid's whole list, not only the chunk
-    /// that has holders), the picked ones as SelectedIndices, the prefs and
-    /// the source (SimCardSelectContext), the enchantment an enchant grid
-    /// stamps.
+    /// over (<see cref="GridCards"/>), the picked ones as SelectedIndices,
+    /// the prefs and the source (SimCardSelectContext), the enchantment an
+    /// enchant grid stamps. A list that does not hold what the grid offers
+    /// throws: no frame, today's path (FrameInputsOf).
     /// </summary>
     private static Dictionary<string, object?> GridSelectInputs(
         NCardGridSelectionScreen screen, List<NGridCardHolder> holders, int min, int max)
     {
-        List<CardModel> options = (GridCardsField?.GetValue(screen) as IEnumerable<CardModel>)?.ToList()
-            ?? holders.Select(h => h.CardModel!).ToList();
+        List<CardModel> options = GridCards(screen) ?? holders.Select(h => h.CardModel!).ToList();
+        if (CardGridRules.OptionsGap(options, holders.Select(h => h.CardModel!)) is string gap)
+        {
+            throw new InvalidOperationException($"{screen.GetType().Name}: {gap}");
+        }
         HashSet<CardModel>? picked = SelectedCards(screen);
         object? prefs = screen.GetType().GetField("_prefs", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(screen);
         var inputs = CardSelectContextInputs(prefs as CardSelectorPrefs?, min, max);
@@ -3556,12 +3583,12 @@ internal static class SimScreenAdvice
         {
             return ChooseGridCard(screen, index);
         }
-        if (GridCardClicked == null || (GridCardsField?.GetValue(screen) as IEnumerable<CardModel>)?.Contains(model) != true)
-        {
-            return false;
-        }
         try
         {
+            if (GridCardClicked == null || GridCards(screen)?.Contains(model) != true)
+            {
+                return false;
+            }
             GridCardClicked.Invoke(screen, new object[] { model });
             return true;
         }

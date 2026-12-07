@@ -129,6 +129,40 @@ internal static class FrameScreenTests
         MapWithPotion(check);
         ScreenTables(check);
         Verbs(check);
+        PileSelect(check);
+        AutoStepFallback(check);
+    }
+
+    // A combat pile pick (Wah Ki, Headbutt): the options are the pile, not the
+    // screen's always-empty _cards (DFB G2: "submit 0 cards" for ever).
+    private static void PileSelect(Action<string, string?, string?> check)
+    {
+        var pile = new List<string> { "STRIKE_B", "BASH_C", "DEFEND_A", "WOUND_A" };
+        int Rarity(string c) => c[^1] - 'A';
+        string P(Func<string, bool>? filter, bool draw) =>
+            string.Join(",", CardGridRules.PileOptions(pile, filter, draw, Rarity));
+        check("pile: discard keeps pile order", P(null, false), "STRIKE_B,BASH_C,DEFEND_A,WOUND_A");
+        check("pile: draw sorts by rarity then card, hiding its order", P(null, true), "DEFEND_A,WOUND_A,STRIKE_B,BASH_C");
+        check("pile: the screen's filter applies", P(c => c != "WOUND_A", false), "STRIKE_B,BASH_C,DEFEND_A");
+        check("pile: filter then sort", P(c => c != "DEFEND_A", true), "WOUND_A,STRIKE_B,BASH_C");
+
+        var none = Array.Empty<string>();
+        check("grid options: the empty _cards is refused", CardGridRules.OptionsGap(none, pile), "the screen's card list is empty");
+        check("grid options: empty with no holders is refused too", CardGridRules.OptionsGap(none, none), "the screen's card list is empty");
+        check("grid options: a shown card missing is refused",
+            CardGridRules.OptionsGap(new List<string> { "STRIKE_B" }, pile), "a card on the grid is not in the screen's card list");
+        check("grid options: whole list, part shown", CardGridRules.OptionsGap(pile, new[] { "BASH_C" }), null);
+    }
+
+    private static void AutoStepFallback(Action<string, string?, string?> check)
+    {
+        var failed = new FailedAutoSteps();
+        check("auto fallback: nothing failed", failed.Blocks(7, 2).ToString(), "False");
+        failed.Note(7, 2);
+        check("auto fallback: that screen, that round", failed.Blocks(7, 2).ToString(), "True");
+        check("auto fallback: asked again, still today's path", failed.Blocks(7, 2).ToString(), "True");
+        check("auto fallback: another screen", failed.Blocks(8, 2).ToString(), "False");
+        check("auto fallback: the hand next round", failed.Blocks(7, 3).ToString(), "False");
     }
 
     private static void Kinds(Action<string, string?, string?> check)

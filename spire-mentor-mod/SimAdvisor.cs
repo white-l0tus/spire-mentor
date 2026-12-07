@@ -1549,6 +1549,12 @@ internal sealed class SimAdvisor
             frameRoute = _frameSkipOnce ? FrameRoute.Shadow : FrameLane.Route(screen.FrameScreen, AdvisorFrameCapability);
             _frameSkipOnce = false;
         }
+        // A screen that would not take the kit's automatic step: today's path
+        // (FailedAutoSteps), or the same step comes round for ever.
+        if (frameRoute != FrameRoute.Legacy && FailedAuto.Blocks(ScreenIdOf(screen), CombatRoundNow()))
+        {
+            frameRoute = FrameRoute.Legacy;
+        }
         bool asks = !screen.Local || frameRoute == FrameRoute.V6;
         if (asks && _inflightRequestId != null &&
             _inflightScreen != null && ReferenceEquals(_inflightScreen, screen.Screen))
@@ -1745,6 +1751,7 @@ internal sealed class SimAdvisor
         Func<bool> press = act;
         string screenName = d.FrameScreen ?? "?";
         string kind = auto.Kind;
+        ulong screenId = ScreenIdOf(d);
         var best = new SimBestAction
         {
             Action = "choose",
@@ -1752,8 +1759,20 @@ internal sealed class SimAdvisor
             Label = what,
             Act = () =>
             {
-                bool ok = press();
+                bool ok = false;
+                try
+                {
+                    ok = press();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[SimAdvisor] Automatic step {kind} on {screenName} failed: {ex.GetBaseException().Message}");
+                }
                 FrameLane.LogAutoDone(stateId, screenName, kind, ok);
+                if (!ok)
+                {
+                    FailedAuto.Note(screenId, CombatRoundNow());
+                }
                 return ok;
             },
         };
@@ -1779,6 +1798,13 @@ internal sealed class SimAdvisor
             FrameScreen = d.FrameScreen,
         };
     }
+
+    private static readonly FailedAutoSteps FailedAuto = new();
+
+    private static ulong ScreenIdOf(SimScreenDecision d) =>
+        d.Screen != null && GodotObject.IsInstanceValid(d.Screen) ? d.Screen.GetInstanceId() : 0;
+
+    private static int CombatRoundNow() => CombatManager.Instance.DebugOnlyGetState()?.RoundNumber ?? 0;
 
     /// <summary>
     /// One press of the kit's SubmitSelection (nothing to choose: the first
@@ -2737,7 +2763,17 @@ internal sealed class SimAdvisor
                 return;
             }
         }
-        else if (byAct ? !best.Act!() : !current.Choose(index))
+        else if (byAct && !best.Act!())
+        {
+            // The act noted the failure, so this re-ask takes today's path.
+            // At once, for F6 too: no game event will ask again.
+            Logger.Log($"[SimAdvisor] Takeover: automatic step on {current.ScreenName} was not taken; " +
+                       "asking on today's path.");
+            _lastScreen = null;
+            ScheduleAdvice();
+            return;
+        }
+        else if (!byAct && !current.Choose(index))
         {
             // The screen is still up and unchanged, so no game event will ask
             // again: without a re-ask, a press the game dropped wedges the run

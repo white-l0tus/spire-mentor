@@ -50,6 +50,21 @@ internal enum FrameRoute
     V6,
 }
 
+/// <summary>
+/// The screens whose automatic step (LiveFrame.Auto) the game would not take.
+/// The kit names the same step again on the next capture, so such a screen
+/// goes today's path for the rest of that combat round (round 0 outside a
+/// fight). Keyed by round too because the hand is one node for a whole fight.
+/// </summary>
+internal sealed class FailedAutoSteps
+{
+    private readonly HashSet<(ulong Screen, int Round)> _failed = new();
+
+    public void Note(ulong screen, int round) => _failed.Add((screen, round));
+
+    public bool Blocks(ulong screen, int round) => _failed.Contains((screen, round));
+}
+
 internal static class FrameLaneRules
 {
     /// <summary>The game build the kit (Sts2LiveFrame.dll) is compiled for.</summary>
