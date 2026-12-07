@@ -22,8 +22,9 @@
 //! The table names what the hand-written resume did up to slice 6; the order,
 //! the merge rules, the tails dropped behind an opened select and the
 //! hand-over at a re-suspension are unchanged, bit for bit. Two of its
-//! properties are C#-unconfirmed and left for the fixture track (phase 3
-//! progress §11.4, §12.2, §13):
+//! properties differ from C#, where every awaited tail runs exactly once,
+//! innermost first (phase 3 progress §11.4, §12.2, §13; cs_repro track
+//! 2026-12-07):
 //!
 //! - a [`Stop::DropRest`] stage that opens a select drops every later stage
 //!   (they are neither run nor carried);
@@ -32,7 +33,17 @@
 //!   Mittens' Strength) is carried to the new suspension even though it ran,
 //!   so it runs again once that suspension resolves.
 //!
-//! Neither has been reached by a soak or census (co-occurring tails: 0).
+//! Neither state is reachable with v0.114.0 content: a later tail joins a
+//! drop-rest or carried-again tail only through a nested play inside the
+//! resumed draw, and no Strike-tagged card (Hellraiser) or Sly card owns
+//! one. A random real-card exploration (200,000 plays, every drop-rest and
+//! carried-again trip instrumented) and 19,000 C#-compared scenarios reached
+//! neither, so the rows stay as they are.
+//!
+//! The resume restores the card the awaiting draw returns after the walk of
+//! its drawn card ([`DrawTail::AfterCardDrawnWalk`]) and the rest of an
+//! outer draw ([`DrawTail::OuterDraw`]): Escape Plan and Pillage test that
+//! card, not the listener's last (cs_repro track F1, F3).
 
 use crate::exec::BodySeg;
 use crate::{
@@ -629,9 +640,21 @@ impl CombatState {
             // The listener's draw is done: the rest of the drawn card's
             // `AfterCardDrawn` walk runs before the outer draw goes on. Its
             // own later draw may suspend again; the rest waits behind it.
+            //
+            // The suspended draw was that listener's; the draw that awaits it
+            // (the one whose card is walked) returns its own card, not the
+            // listener's last (C# `CardPileCmd.Draw` returns `result`, the
+            // cards IT took). The unsuspended path restores the report the
+            // same way after the riders (`draw_suspending_collecting`).
+            // Escape Plan's Skill test and Pillage's Attack test read it
+            // (cs_repro track F1/F3: a Dazed drawn by Escape Plan or Pillage
+            // whose Iteration draw reshuffled into a Stratagem pick granted
+            // block or kept drawing on the listener's card).
             DrawTail::AfterCardDrawnWalk => match pdr.then_after_drawn {
                 Some(uid) => {
                     self.resume_after_card_drawn_walk(uid);
+                    self.last_drawn_card = Some(uid);
+                    *returned = Some(uid);
                     TailRun::Tripped
                 }
                 None => TailRun::NotOwed,
@@ -642,11 +665,19 @@ impl CombatState {
                     return TailRun::NotOwed;
                 }
                 let mut own = crate::cards::OwnDraw::default();
+                let before = self.last_drawn_card;
                 let _ = self.draw_suspending_collecting(
                     pdr.outer_draw.remaining(),
                     pdr.outer_draw.from_hand_draw(),
                     Some(&mut own),
                 );
+                // The outer draw returns its last card; one that took no
+                // more still returns the card walked above.
+                if own.cards.is_empty() {
+                    self.last_drawn_card = before;
+                } else {
+                    *returned = self.last_drawn_card;
+                }
                 let mut scrape = pdr.then_scrape_discard;
                 scrape.take_from(&own.cards);
                 self.defer_scrape_behind_resuspension(&mut scrape, &own);
@@ -1608,7 +1639,7 @@ mod tests {
             let _ = self.draw_suspending_collecting(remaining, pdr.from_hand_draw, Some(&mut own));
             // The card the resumed draw returned, for an Escape Plan waiting on it
             // (a later outer draw or tail may draw more before its test runs).
-            let returned = self.last_drawn_card;
+            let mut returned = self.last_drawn_card;
             // The cards the waiting Scrape's draw returned: this draw's own cards,
             // not a nested draw's (Iteration on a drawn Status, Defect v0.107.1
             // 5679), nor the Stratagem pick.
@@ -1624,8 +1655,12 @@ mod tests {
             // The listener's draw is done: the rest of the drawn card's
             // `AfterCardDrawn` walk runs before the outer draw goes on. Its own
             // later draw may suspend again; the rest waits behind that one.
+            // The awaiting draw returns the walked card (cs_repro track F1/F3,
+            // applied to this reference as to the table).
             let pdr = if let Some(uid) = pdr.then_after_drawn {
                 self.resume_after_card_drawn_walk(uid);
+                self.last_drawn_card = Some(uid);
+                returned = Some(uid);
                 let rest = PendingDrawResume {
                     then_after_drawn: None,
                     ..pdr
@@ -1640,11 +1675,17 @@ mod tests {
             // The rider's draw is done: the outer draw it interrupted goes on.
             let pdr = if pdr.outer_draw.remaining() > 0 {
                 let mut own = crate::cards::OwnDraw::default();
+                let before = self.last_drawn_card;
                 let _ = self.draw_suspending_collecting(
                     pdr.outer_draw.remaining(),
                     pdr.outer_draw.from_hand_draw(),
                     Some(&mut own),
                 );
+                if own.cards.is_empty() {
+                    self.last_drawn_card = before;
+                } else {
+                    returned = self.last_drawn_card;
+                }
                 let mut scrape = pdr.then_scrape_discard;
                 scrape.take_from(&own.cards);
                 self.defer_scrape_behind_resuspension(&mut scrape, &own);

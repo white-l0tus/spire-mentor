@@ -13112,8 +13112,18 @@ fn resolve_choice_atomic(
     // Catastrophe loop moves on. Resume it — and its deferred tail — before
     // the auto-play finish below (Regent full seed 2902, v0.111.0: the
     // Catastrophe pick and the Decisions exhaust ran ahead of Anointed).
+    // When the parked play holds its own suspended draw (`inner_draw`), the
+    // draw in the slot is not the auto-played card's but the one BEHIND it:
+    // a Thinking Ahead whose draw took a Pommel Strike that Hellraiser
+    // auto-played, the Pommel Strike's draw reshuffling into the pick. C#
+    // finishes the Pommel Strike (its draw, its move to discard) before
+    // Thinking Ahead's draw returns into its put-back (cs_repro track F2);
+    // the auto-play arm below resumes that outer draw after the play.
     if state.pending_choice.is_none()
-        && state.pending_autoplay_resume.is_some()
+        && state
+            .pending_autoplay_resume
+            .as_ref()
+            .is_some_and(|r| r.inner_draw.is_none())
         && state.pending_draw_resume.is_some_and(|p| {
             p.then_auto_play_skill_from_hand || p.then_put_back_from_hand.is_some()
         })
