@@ -134,6 +134,16 @@ internal sealed class SimAdvisor
     private string? _inflightRequestId;
     private long _inflightStateId = -1;
 
+    // Direct Frame Bridge v6 (FrameLane / AdviceV6 / HandleExec). The handle
+    // table of the request in flight (null unless it carried a frame); the
+    // table of the last v6 advice accepted (the action record's `cand`);
+    // refused candidates per frame (`exclude` on the re-ask); and a one-shot
+    // "ask on today's path" after a v6 reply could not be used.
+    private HandleTable? _inflightHandles;
+    private HandleTable? _lastHandles;
+    private readonly ExcludeTracker _excludes = new();
+    private bool _frameSkipOnce;
+
     // v5 coach correlation (PROTOCOL.md section 5, `human_action` v5): every
     // human action names the advice rendered for EXACTLY the position it was
     // taken in, or null. Three slots, all main-thread:
@@ -192,6 +202,15 @@ internal sealed class SimAdvisor
     /// </summary>
     private static int _advisorPotionSwapCapability;
     public static int AdvisorPotionSwapCapability => Volatile.Read(ref _advisorPotionSwapCapability);
+
+    /// <summary>
+    /// The advisor's <c>capabilities.frame</c> from its latest reply (wire
+    /// v6, PROTOCOL.md section 5 "Direct frame lane"); 0 until one arrives and
+    /// whenever no advisor is connected. With <c>frame_lane = on</c> and
+    /// &gt;= 1, combat turns are asked with the kit's frame (FrameLane.Route).
+    /// </summary>
+    private static int _advisorFrameCapability;
+    public static int AdvisorFrameCapability => Volatile.Read(ref _advisorFrameCapability);
 
     /// <summary>
     /// The advisor's <c>capabilities.crystal_sphere</c> from its latest reply;
@@ -510,6 +529,7 @@ internal sealed class SimAdvisor
                 Volatile.Write(ref _advisorInstinct, Array.Empty<InstinctTarget>());
                 Volatile.Write(ref _advisorPotionSwapCapability, 0);
                 Volatile.Write(ref _advisorCrystalSphereCapability, 0);
+                Volatile.Write(ref _advisorFrameCapability, 0);
                 SimChoiceCapture.Reset();
                 ForgetShownAdvice();
                 HumanEndTurnPending = false;
@@ -542,9 +562,29 @@ internal sealed class SimAdvisor
         };
         cm.History.Changed += OnHistoryChanged;
         ActiveScreenContext.Instance.Updated += OnScreenUpdated;
+        // Direct Frame Bridge: load the kit at the run's first room (Neow),
+        // before any fight, so its draw-pile tracking is full from the first
+        // combat on (FrameLane.Warm). Not even subscribed with frame_lane = off.
+        if (FrameLane.Enabled)
+        {
+            RunManager.Instance.RoomEntered += () => RunOnMainThread(WarmFrameLane);
+        }
         StartScreenPoll();
         _subscribed = true;
         Logger.Log("[SimAdvisor] Observation hooks installed.");
+    }
+
+    /// <summary>
+    /// Load the frame kit while a run is on screen and no fight is running
+    /// (FrameLane.Warm): the kit's patches then see every fight from its
+    /// first draw. Advisor mode only; once per session. Main thread.
+    /// </summary>
+    private static void WarmFrameLane()
+    {
+        if (FrameLane.Enabled && SimRuntime.Mode == SimMode.Advisor && !CombatManager.Instance.IsInProgress)
+        {
+            FrameLane.Warm();
+        }
     }
 
     /// <summary>
@@ -1267,6 +1307,7 @@ internal sealed class SimAdvisor
                 Volatile.Write(ref _advisorInstinct, Array.Empty<InstinctTarget>());
                 Volatile.Write(ref _advisorPotionSwapCapability, 0);
                 Volatile.Write(ref _advisorCrystalSphereCapability, 0);
+                Volatile.Write(ref _advisorFrameCapability, 0);
                 return;
             }
 
@@ -1397,11 +1438,18 @@ internal sealed class SimAdvisor
             _unsettledRetries = 0;
 
             long stateId = state.TryGetValue("state_id", out object? sidObj) && sidObj is long sid ? sid : -1;
-            // Direct Frame Bridge W0 shadow lane: with frame_lane = shadow the
-            // in-process kit encodes this same settled turn and logs the frame;
-            // the request below is unchanged. frame_lane = off (default) returns
-            // on the lane's first line.
-            FrameLane.ShadowCombat(stateId, turnNumber);
+            // Direct Frame Bridge lane (FrameLane.cs): with frame_lane =
+            // shadow the in-process kit encodes this same settled turn and
+            // logs the frame; with frame_lane = on and an advisor that speaks
+            // wire v6, the frame and its handles also ride on the request and
+            // the reply names a candidate (OnAdviceReply). frame_lane = off
+            // (default) never touches the kit, and every way the lane cannot
+            // run (kit refused, no capability, a capture it cannot make)
+            // leaves the request below exactly today's.
+            FrameRoute route = _frameSkipOnce ? FrameRoute.Shadow : FrameLane.Route(AdvisorFrameCapability);
+            _frameSkipOnce = false;
+            FrameCapture? frame = route == FrameRoute.Legacy ? null : FrameLane.CaptureCombat(stateId, turnNumber);
+            HandleTable? handles = null;
             state["type"] = "advice_request";
             state["advice_for"] = "combat_action";
             // The game's own combat log since the last decision -- the rows the
@@ -1419,6 +1467,11 @@ internal sealed class SimAdvisor
                 AddLanguage(state);
                 string brain = RequestedBrain;
                 state["brain"] = brain;
+                if (route == FrameRoute.V6 && frame != null)
+                {
+                    handles = HandleExec.TableFor(stateId, frame, player);
+                    FrameWire.Attach(state, frame, _excludes.For(handles));
+                }
 
                 DropInflight();
 
@@ -1447,6 +1500,11 @@ internal sealed class SimAdvisor
                 _inflightEpoch = _positionEpoch;
                 _inflightSignature = "";
                 _inflightBrain = brain;
+                if (handles != null)
+                {
+                    handles.RequestId = requestId;
+                }
+                _inflightHandles = handles;
                 ClearActedFrom();
                 UpdateThinkFps();
                 SimHud.Instance.SetAdvisorStatus(SimAdvisorStatus.Thinking);
@@ -1470,6 +1528,7 @@ internal sealed class SimAdvisor
     private void RequestScreenAdvice(SimScreenDecision screen)
     {
         _lastScreen = screen;
+        WarmFrameLane();
 
         // A screen decision does not change while its screen is open, but
         // combat animations keep firing History.Changed underneath it -- and
@@ -1526,6 +1585,7 @@ internal sealed class SimAdvisor
             Volatile.Write(ref _advisorInstinct, Array.Empty<InstinctTarget>());
             Volatile.Write(ref _advisorPotionSwapCapability, 0);
             Volatile.Write(ref _advisorCrystalSphereCapability, 0);
+            Volatile.Write(ref _advisorFrameCapability, 0);
             return;
         }
 
@@ -1641,6 +1701,7 @@ internal sealed class SimAdvisor
         string? previous = _inflightRequestId;
         _inflightRequestId = null;
         _inflightStateId = -1;
+        _inflightHandles = null;
         _inflightScreen = null;
         _inflightEpoch = -1;
         _inflightSignature = "";
@@ -1692,15 +1753,19 @@ internal sealed class SimAdvisor
                 ? s
                 : -1;
 
-            SimAdvice advice = root.TryGetProperty("advice", out JsonElement adviceEl)
-                ? SimAdvice.Parse(adviceEl)
-                : new SimAdvice();
+            bool hasAdvice = root.TryGetProperty("advice", out JsonElement adviceEl);
+            // Wire v6 (`advice.v` 6): candidate numbers, read here and turned
+            // into HUD positions on the main thread against the request's
+            // handles (AdviceV6.ToSimAdvice). Every other reply as before.
+            AdviceV6Reply? v6 = hasAdvice && AdviceV6.IsV6(adviceEl) ? AdviceV6.Parse(adviceEl) : null;
+            SimAdvice advice = hasAdvice && v6 == null ? SimAdvice.Parse(adviceEl) : new SimAdvice();
             // Every reply speaks for the advisor build that sent it, accepted
             // or not: absent = an advisor without coach support.
             Volatile.Write(ref _advisorCoachCapability, CoachCapabilityOf(root));
             Volatile.Write(ref _advisorInstinct, AdvisorBrainRules.ParseCapability(root));
             Volatile.Write(ref _advisorPotionSwapCapability, PotionSwapAdvice.CapabilityOf(root));
             Volatile.Write(ref _advisorCrystalSphereCapability, CrystalSphereWire.Capability(root));
+            Volatile.Write(ref _advisorFrameCapability, FrameWire.Capability(root));
 
             RunOnMainThread(() =>
             {
@@ -1735,12 +1800,55 @@ internal sealed class SimAdvisor
                 bool samePosition = isCombat
                     ? _inflightEpoch == _positionEpoch
                     : ReferenceEquals(forScreen, _polledScreen) && forSignature == _polledSignature;
+                HandleTable? forHandles = _inflightHandles;
                 _inflightRequestId = null;
                 _inflightStateId = -1;
+                _inflightHandles = null;
                 _inflightScreen = null;
                 _inflightEpoch = -1;
                 _inflightSignature = "";
                 UpdateThinkFps();
+
+                // Wire v6: positions from the handles' live objects. A reply
+                // that cannot be used (no handles for it, a candidate outside
+                // the frame) is asked again on today's path; repeated, the
+                // lane drops to shadow for the session (FrameLane).
+                if (v6 != null)
+                {
+                    Player? me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+                    string? why = !isCombat ? "a v6 reply to a screen request"
+                        : forHandles == null ? "a v6 reply to a request without a frame"
+                        : me == null ? "no local player"
+                        : null;
+                    string? stale = null;
+                    SimAdvice? converted = why == null
+                        ? AdviceV6.ToSimAdvice(v6, forHandles!, new LiveCombatIndexView(me!), out why, out stale)
+                        : null;
+                    if (converted == null)
+                    {
+                        FrameLane.NoteV6Failure(why ?? "unusable");
+                        _frameSkipOnce = true;
+                        ScheduleAdvice();
+                        return;
+                    }
+                    FrameLane.NoteV6Ok();
+                    FrameLane.LogV6Reply(requestId, forStateId, v6, stale);
+                    if (stale != null)
+                    {
+                        Logger.Log($"[SimAdvisor] v6 advice {requestId}: {stale}; shown, not played.");
+                    }
+                    advice = converted;
+                    if (samePosition)
+                    {
+                        _lastHandles = forHandles;
+                    }
+                }
+                else if (forHandles != null)
+                {
+                    // The advisor answered a frame request in today's shape
+                    // (it refused the frame, C-IN): today's path, as is.
+                    Logger.Log($"[SimAdvisor] Advice {requestId} came back without v6; using it as today's advice.");
+                }
 
                 // Only advice for the position still on screen may grade the
                 // next action; a reply that raced a board change renders as
@@ -1931,6 +2039,13 @@ internal sealed class SimAdvisor
             _lastBest = null; // consume: never double-fire the same advice
             string label = string.IsNullOrEmpty(best.Label) ? best.Action : best.Label;
 
+            // Wire v6: the candidate's handle, executed by reference.
+            if (best.Frame != null)
+            {
+                ExecuteHandle(best, player, cm, runState, label);
+                return;
+            }
+
             switch (best.Action)
             {
                 case "play":
@@ -2029,6 +2144,53 @@ internal sealed class SimAdvisor
         {
             Logger.Log($"[SimAdvisor] ExecuteBestOnce: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// F6 / autoplay for a v6 recommendation (HandleExec, design 4.8): the
+    /// handle's own card / target / potion objects, checked against the board
+    /// now (C-EXE) and enqueued; never a hand position. A stale handle (its
+    /// object gone, another turn) re-asks. A refusal re-asks too, and a
+    /// move refused twice in the same turn goes into the next request's
+    /// <c>exclude</c>, so the advisor answers with its next legal move; the
+    /// end-turn escape hatch only fires after more refusals in one turn than
+    /// twice the frame's candidates.
+    /// </summary>
+    private void ExecuteHandle(SimBestAction best, Player player, CombatManager cm, RunState? runState, string label)
+    {
+        HandleTable table = best.Frame!;
+        HandleExec.Outcome outcome = HandleExec.Execute(
+            best, _shownRequestId, player, cm, () => _aiActionsPending++, out string why);
+        switch (outcome)
+        {
+            case HandleExec.Outcome.Stale:
+                Logger.Log($"[SimAdvisor] Takeover: {label} (cand {best.Cand}) no longer stands: {why}; asking again.");
+                FrameLane.LogRefusal(table.StateId, best.Cand, "stale: " + why);
+                ScheduleAdvice();
+                return;
+            case HandleExec.Outcome.Refused:
+                Logger.Log($"[SimAdvisor] Takeover: {label} (cand {best.Cand}) refused: {why}.");
+                FrameLane.LogRefusal(table.StateId, best.Cand, why);
+                _excludes.Refused(table, best.Cand);
+                if (_excludes.Total > 2 * Math.Max(1, table.Count))
+                {
+                    _excludes.Reset();
+                    OnActionRefused(player);
+                    return;
+                }
+                ScheduleAdvice();
+                return;
+        }
+        SimActionLog.Record(new SimActionLogEntry
+        {
+            Actor = "AI",
+            Act = (runState?.CurrentActIndex ?? -1) + 1,
+            Floor = runState?.TotalFloor ?? 0,
+            DecisionType = "takeover",
+            Action = label,
+        });
+        Logger.Log($"[SimAdvisor] Takeover executed: {label} (cand {best.Cand}){NoteSuffix()}");
+        WatchForRefusedAction(cm, label);
     }
 
     /// <summary>
@@ -3068,8 +3230,20 @@ internal sealed class SimAdvisor
         int? ally = drink == null ? AllyIndexOf(play) : PotionAllyIndexOf(drink);
         if (ally != null)
             msg["ally_index"] = ally;
+        // Wire v6 (appendix A): the move's candidate number in the frame of
+        // the advice it is graded against; absent when that advice carried
+        // no frame or the frame did not enumerate this move.
+        int? cand = drink != null
+            ? CandOf(adviceId, FrameActionKind.UsePotion, drink.Potion, drink.Target)
+            : play?.Card != null ? CandOf(adviceId, FrameActionKind.PlayCard, play.Card, play.Target) : null;
+        if (cand != null)
+            msg["cand"] = cand;
         SendHumanActionMessage(msg);
     }
+
+    /// <summary>The candidate a move is in the v6 frame of advice <paramref name="adviceId"/>, or null.</summary>
+    private int? CandOf(string? adviceId, int kind, object? a, object? b) =>
+        adviceId != null && _lastHandles?.RequestId == adviceId ? _lastHandles.FindCand(kind, a, b) : null;
 
     private static void SendHumanActionMessage(Dictionary<string, object?> msg)
     {
@@ -3090,7 +3264,17 @@ internal sealed class SimAdvisor
     /// <summary>`capabilities` this mod build advertises on every
     /// advice_request (PROTOCOL.md section 5): coach 2 = chips plus the v5.1
     /// recap / autopsy records.</summary>
-    private static Dictionary<string, object> ModCapabilities() => new() { ["coach"] = 2 };
+    private static Dictionary<string, object> ModCapabilities()
+    {
+        var caps = new Dictionary<string, object> { ["coach"] = 2 };
+        // Wire v6: only while frame_lane = on and the kit is loaded, so an
+        // advisor never expects frames this mod cannot send.
+        if (FrameLane.AdvertiseFrame)
+        {
+            caps[FrameWire.CapabilityKey] = FrameWire.ModCapability;
+        }
+        return caps;
+    }
 
     /// <summary>`language` on the player's advice_request (PROTOCOL.md
     /// v5.4): "zh" while the mod shows Chinese (<see cref="L10n.IsZh"/>), so
@@ -3413,7 +3597,7 @@ internal sealed class SimAdvisor
             return;
         }
         (string? adviceId, long positionId, bool peeked) = TakeCombatCorrelation();
-        SendHumanActionMessage(new Dictionary<string, object?>
+        var msg = new Dictionary<string, object?>
         {
             ["type"] = "human_action",
             ["state_id"] = null,
@@ -3426,7 +3610,10 @@ internal sealed class SimAdvisor
             ["card"] = null,
             ["potion"] = null,
             ["target_index"] = null,
-        });
+        };
+        if (CandOf(adviceId, FrameActionKind.EndTurn, null, null) is int cand)
+            msg["cand"] = cand;
+        SendHumanActionMessage(msg);
     }
 
     /// <summary>
