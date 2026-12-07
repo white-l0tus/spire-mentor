@@ -36,6 +36,7 @@ pub mod draw_first;
 pub mod front;
 pub mod fight_nnue;
 pub mod model;
+pub mod ooc_search;
 pub mod overrides;
 pub mod policy;
 pub mod potion_order;
