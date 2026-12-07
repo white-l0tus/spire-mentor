@@ -13145,19 +13145,18 @@ pub fn player_should_play_blocked(state: &CombatState, card: &crate::cards::Card
     // play (Cascade/Havoc gathering its auto-plays) counts.
     // No Sloth anywhere in the arena (`present_kinds` superset): the walk
     // below finds none.
+    // The player's Sloth is on the player creature (a `PowerCmd.Apply`, as
+    // the Dread `KnowledgeDemonDominion` pick does) or on the legacy
+    // `player.powers` list (the KnowledgeDemon curse); `player_power_amount`
+    // reads both (GH #1346).
     if !hooks::power_kind_live(state, crate::powers::PowerKind::Sloth) {
-        debug_assert!(!state.player.powers.iter().any(|puid| state
-            .powers
-            .get_by_id(puid.0)
-            .is_some_and(|p| p.kind == crate::powers::PowerKind::Sloth)));
-    } else if let Some(sloth_amount) = state.player.powers.iter().find_map(|puid| {
-        state
-            .powers
-            .get_by_id(puid.0)
-            .filter(|p| p.kind == crate::powers::PowerKind::Sloth)
-            .map(|p| p.amount)
-    }) {
-        if state.player.card_plays_started_this_turn >= sloth_amount.max(0) as u32 {
+        debug_assert_eq!(
+            state.player_power_amount(crate::powers::PowerKind::Sloth),
+            0
+        );
+    } else {
+        let sloth_amount = state.player_power_amount(crate::powers::PowerKind::Sloth);
+        if sloth_amount > 0 && state.player.card_plays_started_this_turn >= sloth_amount as u32 {
             return true;
         }
     }

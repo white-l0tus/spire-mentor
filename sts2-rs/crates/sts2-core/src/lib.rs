@@ -17214,21 +17214,14 @@ pub(crate) fn push_card_play_actions_with(
     // almost never live.
     // (Single-kind gates use `contains` — one word test — rather than an
     // 8-word `intersects` against a one-kind mask; same absence proof.)
-    let sloth_cap_reached = state.powers.present_kinds().contains(PowerKind::Sloth)
-        && state
-            .player
-            .powers
-            .iter()
-            .find_map(|puid| {
-                state
-                    .powers
-                    .get_by_id(puid.0)
-                    .filter(|p| p.kind == crate::PowerKind::Sloth)
-                    .map(|p| p.amount)
-            })
-            .is_some_and(|amt| {
-                state.count_player_cards_played_this_turn(None) >= amt.max(0) as u32
-            });
+    // The player's Sloth sits on the player creature when a `PowerCmd.Apply`
+    // put it there (the Dread `KnowledgeDemonDominion` pick goes through
+    // `apply_power_to_creature`), or on the legacy `player.powers` list (the
+    // KnowledgeDemon curse): `player_power_amount` reads both (GH #1346).
+    let sloth_cap_reached = state.powers.present_kinds().contains(PowerKind::Sloth) && {
+        let amt = state.player_power_amount(PowerKind::Sloth);
+        amt > 0 && state.count_player_cards_played_this_turn(None) >= amt as u32
+    };
 
     // Bead `sts2-rs-ybtmu`: mirror the `play_card` ChainsOfBindingPower
     // gate (C# `ChainsOfBindingPower.ShouldPlay`,

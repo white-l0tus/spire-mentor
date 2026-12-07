@@ -832,6 +832,45 @@ fn knowledge_demon_sloth_stays_for_the_combat() {
     assert_eq!(player_powers(&state), [(PowerKind::Sloth, 3)]);
 }
 
+/// `SlothPower.ShouldPlay` (`SlothPower.cs`): once `Amount` (3) cards were
+/// played this turn, no card is playable, and the cap resets next turn. The
+/// dominion's pick puts SlothPower on the player creature, where the play
+/// gates did not look (a 4th play went through; C# lockstep PL00012).
+#[test]
+fn knowledge_demon_sloth_caps_the_turn_at_three_plays() {
+    let mut state = at_knowledge_choice();
+    let _ = apply(
+        &mut state,
+        Action::ResolveChoice {
+            selection: smallvec![0],
+        },
+    );
+    assert_eq!(player_powers(&state), [(PowerKind::Sloth, 3)]);
+    state.player.energy = 10;
+    let plays = |state: &CombatState| {
+        sts2_core::legal_actions(state)
+            .into_iter()
+            .filter(|a| matches!(a, Action::PlayCard { .. }))
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        let play = plays(&state)[0].clone();
+        assert_eq!(apply(&mut state, play), StepResult::Advanced);
+    }
+    assert_eq!(state.player.hand.len(), 2);
+    assert!(plays(&state).is_empty(), "the fourth play is not legal");
+    let _ = apply(
+        &mut state,
+        Action::PlayCard {
+            hand_index: 0,
+            target: Some(0),
+        },
+    );
+    assert_eq!(state.player.hand.len(), 2, "nor does it resolve");
+    let _ = apply(&mut state, Action::EndTurn);
+    assert!(!plays(&state).is_empty(), "a new turn plays again");
+}
+
 /// `Amnesia.OnChosen` is a `PowerCmd.Apply` of a Debuff (`AmnesiaPower.cs:
 /// 16`), so Artifact eats it: full hand, full energy.
 #[test]
