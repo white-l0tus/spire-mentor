@@ -55,6 +55,9 @@ fn brain(board: &Value) -> Option<AlphaDefect> {
     // The rules on the model's own line: no AD search after them.
     std::env::set_var("STS2_AD_SEARCH", "off");
     sts2_core::event_log::arm_new_combats(true);
+    // Every rule, as the live advisor ran them before reorder + swap became
+    // its default (`backend::live_rules_cfg`).
+    std::env::set_var("STS2_RULES", "all");
     std::env::set_var("STS2_RULES_BUDGET_MS", "60000");
     std::env::set_var("STS2_RULES35_BUDGET_MS", "60000");
     std::env::set_var("STS2_NOOP_SELECT_BUDGET_MS", "60000");

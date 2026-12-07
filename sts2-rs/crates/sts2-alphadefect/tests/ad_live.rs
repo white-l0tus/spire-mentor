@@ -137,7 +137,9 @@ fn every_room_searches_an_unsure_decision() {
 #[test]
 fn a_rule_that_settled_the_move_stands() {
     // The next-turn lethal rule takes this decision: no search after it.
+    // It is opt-in on the live advisor (`backend::live_rules_cfg`).
     let _env = TestEnv::new(&[
+        ("STS2_RULES", "all"),
         ("STS2_AD_SEARCH_ROOMS", "all"),
         ("STS2_RULES_BUDGET_MS", "60000"),
         ("STS2_RULES35_BUDGET_MS", "60000"),

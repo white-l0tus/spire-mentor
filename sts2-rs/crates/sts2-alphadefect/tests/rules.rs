@@ -32,6 +32,9 @@ fn cases() -> Vec<Value> {
 
 /// The brain's advice on `request`, the rules' budget `budget_ms`.
 fn advise(path: &std::path::Path, request: &Value, budget_ms: f64) -> Value {
+    // Every rule, as the live advisor ran them before reorder + swap became
+    // its default (`backend::live_rules_cfg`).
+    std::env::set_var("STS2_RULES", "all");
     std::env::set_var("STS2_RULES_BUDGET_MS", budget_ms.to_string());
     let _scope = sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0);
     sts2_advisor::serve::install_engine();

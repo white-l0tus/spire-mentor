@@ -51,35 +51,55 @@ impl Default for Cfg {
 }
 
 impl Cfg {
-    /// The live advisor's: both on; `STS2_RULES=off` (every rule) or
-    /// `STS2_RULES35=off` turns them off, `STS2_RULES35=veto` /
-    /// `overblock` keeps one. `STS2_RULES35_BUDGET_MS` sets both rules'
-    /// budgets (400 ms and 500 ms by default). `STS2_VETO_EQUAL=off` turns
-    /// the veto's fewest-actions tie-break off (dominated moves only).
+    /// The live (real-game) advisor's: both off. `STS2_RULES=all` (every
+    /// rule, [`crate::backend::live_rules_cfg`]) or `STS2_RULES35=on` turns
+    /// both on, `STS2_RULES35=veto` / `overblock` one of them;
+    /// `STS2_RULES=off` (every rule) or `STS2_RULES35=off` keeps both off.
+    /// `STS2_RULES35_BUDGET_MS` sets both rules' budgets (400 ms and 500 ms
+    /// by default). `STS2_VETO_EQUAL=off` turns the veto's fewest-actions
+    /// tie-break off (dominated moves only).
     #[must_use]
     pub fn live() -> Self {
-        let mut c = Self::default();
-        if let Some(ms) = std::env::var("STS2_RULES35_BUDGET_MS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-        {
+        Self::live_from(&crate::backend::process_env)
+    }
+
+    /// [`Self::live`] under the environment `env`.
+    #[must_use]
+    pub fn live_from(env: crate::backend::Env<'_>) -> Self {
+        let all = env("STS2_RULES").as_deref() == Some("all");
+        let mut c = Self {
+            veto: all,
+            overblock: all,
+            ..Self::default()
+        };
+        if let Some(ms) = env("STS2_RULES35_BUDGET_MS").and_then(|v| v.parse::<f64>().ok()) {
             c.veto_cfg.budget_ms = ms;
             c.overblock_cfg.budget_ms = ms;
         }
-        if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
-            c.veto = false;
-            c.overblock = false;
-        }
-        match std::env::var("STS2_RULES35").as_deref() {
-            Ok("off") => {
+        match env("STS2_RULES35").as_deref() {
+            Some("on" | "all") => {
+                c.veto = true;
+                c.overblock = true;
+            }
+            Some("off") => {
                 c.veto = false;
                 c.overblock = false;
             }
-            Ok("veto") => c.overblock = false,
-            Ok("overblock") => c.veto = false,
+            Some("veto") => {
+                c.veto = true;
+                c.overblock = false;
+            }
+            Some("overblock") => {
+                c.veto = false;
+                c.overblock = true;
+            }
             _ => {}
         }
-        if std::env::var("STS2_VETO_EQUAL").is_ok_and(|v| v == "off") {
+        if env("STS2_RULES").as_deref() == Some("off") {
+            c.veto = false;
+            c.overblock = false;
+        }
+        if env("STS2_VETO_EQUAL").as_deref() == Some("off") {
             c.veto_cfg.equal = false;
         }
         c

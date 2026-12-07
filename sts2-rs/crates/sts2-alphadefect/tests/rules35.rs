@@ -75,6 +75,9 @@ fn note_history(brain: &AlphaDefect, board: &Value) {
 fn advise(board: &Value) -> Option<Value> {
     let path = model_path()?;
     engine();
+    // Every rule, as the live advisor ran them before reorder + swap became
+    // its default (`backend::live_rules_cfg`).
+    std::env::set_var("STS2_RULES", "all");
     std::env::set_var("STS2_RULES_BUDGET_MS", "60000");
     std::env::set_var("STS2_RULES35_BUDGET_MS", "60000");
     let brain = AlphaDefect::new(path);

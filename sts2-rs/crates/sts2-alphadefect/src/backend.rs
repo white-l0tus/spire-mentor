@@ -1635,28 +1635,74 @@ fn board_view(st: &sts2_core::CombatState) -> Value {
 /// A select's picks at most (a hand of 10, and its confirm).
 const MAX_CHOICE_PICKS: usize = 12;
 
-/// The rules' knobs in the live advisor: every rule on, the 300 ms budget
-/// (`STS2_RULES_BUDGET_MS` overrides it; `STS2_RULES=off` turns them off,
-/// `STS2_RULES_SWAP=off` rule 2's card swaps, `STS2_RULES_NEXT_LETHAL=off`
-/// the next-turn lethal rule).
+/// An environment lookup: [`process_env`] live, a table in tests.
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The process environment ([`std::env::var`]).
+#[must_use]
+pub fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// A rule's switch: `on` is `Some(true)`, `off` `Some(false)`,
+/// anything else (unset too) `None`.
+#[must_use]
+pub fn switch(env: Env<'_>, key: &str) -> Option<bool> {
+    match env(key).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// The rules' knobs in the live (real-game) advisor: rule 2 alone, the
+/// reorder with its card swaps, and the 300 ms budget.
+///
+/// Every other rule is opt-in: `STS2_RULES=all` turns every rule on, as
+/// `run_eval --rules all` runs them (rules 1, 2 with swaps, next-turn
+/// lethal and draw-first here, and veto, overblock and the fewest-actions
+/// pass in [`crate::rules35::Cfg::live`] and
+/// [`crate::rule_noop_select::Cfg::live`]). `STS2_RULES_LETHAL`,
+/// `STS2_RULES_DRAW_FIRST` and `STS2_RULES_NEXT_LETHAL` set to `on` or `off`
+/// turn one rule on or off, `STS2_RULES_SWAP=off` rule 2's card swaps.
+/// `STS2_RULES=off` turns every rule off, whatever else is set.
+/// `STS2_RULES_BUDGET_MS` sets the budget.
 #[must_use]
 pub fn live_rules_cfg() -> crate::rules::Cfg {
-    let mut cfg = crate::rules::Cfg::default();
-    if let Some(ms) = std::env::var("STS2_RULES_BUDGET_MS")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-    {
+    live_rules_cfg_from(&process_env)
+}
+
+/// [`live_rules_cfg`] under the environment `env`.
+#[must_use]
+pub fn live_rules_cfg_from(env: Env<'_>) -> crate::rules::Cfg {
+    let all = env("STS2_RULES").as_deref() == Some("all");
+    let mut cfg = crate::rules::Cfg {
+        lethal: all,
+        draw_first: all,
+        reorder: true,
+        swap: true,
+        next_lethal: all,
+        ..crate::rules::Cfg::default()
+    };
+    if let Some(ms) = env("STS2_RULES_BUDGET_MS").and_then(|v| v.parse::<f64>().ok()) {
         cfg.budget_ms = ms;
     }
-    if std::env::var("STS2_RULES").is_ok_and(|v| v == "off") {
+    if let Some(on) = switch(env, "STS2_RULES_LETHAL") {
+        cfg.lethal = on;
+    }
+    if let Some(on) = switch(env, "STS2_RULES_DRAW_FIRST") {
+        cfg.draw_first = on;
+    }
+    if let Some(on) = switch(env, "STS2_RULES_NEXT_LETHAL") {
+        cfg.next_lethal = on;
+    }
+    if let Some(on) = switch(env, "STS2_RULES_SWAP") {
+        cfg.swap = on;
+    }
+    if env("STS2_RULES").as_deref() == Some("off") {
         cfg.lethal = false;
+        cfg.draw_first = false;
         cfg.reorder = false;
-        cfg.next_lethal = false;
-    }
-    if std::env::var("STS2_RULES_SWAP").is_ok_and(|v| v == "off") {
-        cfg.swap = false;
-    }
-    if std::env::var("STS2_RULES_NEXT_LETHAL").is_ok_and(|v| v == "off") {
         cfg.next_lethal = false;
     }
     cfg
@@ -3303,5 +3349,125 @@ mod tests {
         // Nothing taken, or picks already given: as sent.
         let plain = json!({"cards": [{"id": "B"}]});
         assert_eq!(with_selected_cards(&plain), plain);
+    }
+
+    // ─────────────── the live advisor's default rules ───────────────
+
+    /// An environment of `pairs` only.
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    /// The rules the live advisor runs under `env`, by name.
+    fn live_rules(env: Env<'_>) -> Vec<&'static str> {
+        let r = live_rules_cfg_from(env);
+        let r35 = crate::rules35::Cfg::live_from(env);
+        let noop = crate::rule_noop_select::Cfg::live_from(env).is_some();
+        [
+            ("lethal", r.lethal),
+            ("draw_first", r.draw_first),
+            ("reorder", r.reorder),
+            ("swap", r.reorder && r.swap),
+            ("next_lethal", r.next_lethal),
+            ("veto", r35.veto),
+            ("overblock", r35.overblock),
+            // One switch holds both passes of `rule_noop_select`.
+            ("noop_select", noop),
+            ("fewest_steps", noop),
+        ]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect()
+    }
+
+    /// The real-game advisor runs the reorder and its swaps, nothing else,
+    /// unless a rule is asked for.
+    #[test]
+    fn the_live_advisor_runs_reorder_and_swap_only_by_default() {
+        let none = env_of(&[]);
+        assert_eq!(live_rules(&none), ["reorder", "swap"]);
+        let r = live_rules_cfg_from(&none);
+        assert!((r.budget_ms - 300.0).abs() < f64::EPSILON);
+        // Budgets and unrelated switches turn no rule on.
+        let budgets = env_of(&[
+            ("STS2_RULES_BUDGET_MS", "60000"),
+            ("STS2_RULES35_BUDGET_MS", "60000"),
+            ("STS2_NOOP_SELECT_BUDGET_MS", "60000"),
+            ("STS2_VETO_EQUAL", "off"),
+        ]);
+        assert_eq!(live_rules(&budgets), ["reorder", "swap"]);
+        assert!((live_rules_cfg_from(&budgets).budget_ms - 60000.0).abs() < f64::EPSILON);
+    }
+
+    /// Every rule stays reachable: all at once, one by one, or none.
+    #[test]
+    fn the_live_advisors_other_rules_are_opt_in() {
+        let every = [
+            "lethal",
+            "draw_first",
+            "reorder",
+            "swap",
+            "next_lethal",
+            "veto",
+            "overblock",
+            "noop_select",
+            "fewest_steps",
+        ];
+        assert_eq!(live_rules(&env_of(&[("STS2_RULES", "all")])), every);
+        assert!(live_rules(&env_of(&[("STS2_RULES", "off")])).is_empty());
+        // `off` wins over any rule turned on.
+        assert!(live_rules(&env_of(&[
+            ("STS2_RULES", "off"),
+            ("STS2_RULES_LETHAL", "on"),
+            ("STS2_RULES35", "on"),
+            ("STS2_NOOP_SELECT", "on"),
+        ]))
+        .is_empty());
+        for (key, value, more) in [
+            ("STS2_RULES_LETHAL", "on", &["lethal"][..]),
+            ("STS2_RULES_DRAW_FIRST", "on", &["draw_first"][..]),
+            ("STS2_RULES_NEXT_LETHAL", "on", &["next_lethal"][..]),
+            ("STS2_RULES35", "on", &["veto", "overblock"][..]),
+            ("STS2_RULES35", "veto", &["veto"][..]),
+            ("STS2_RULES35", "overblock", &["overblock"][..]),
+            (
+                "STS2_NOOP_SELECT",
+                "on",
+                &["noop_select", "fewest_steps"][..],
+            ),
+        ] {
+            let mut want = vec!["reorder", "swap"];
+            want.extend_from_slice(more);
+            let mut got = live_rules(&env_of(&[(key, value)]));
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "{key}={value}");
+        }
+        // Rule by rule off under `all`, swaps off alone.
+        let mut got = live_rules(&env_of(&[
+            ("STS2_RULES", "all"),
+            ("STS2_RULES_NEXT_LETHAL", "off"),
+            ("STS2_RULES35", "veto"),
+            ("STS2_NOOP_SELECT", "off"),
+        ]));
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            ["draw_first", "lethal", "reorder", "swap", "veto"],
+            "all, less next-turn lethal, overblock and the fewest-actions pass"
+        );
+        assert_eq!(
+            live_rules(&env_of(&[("STS2_RULES_SWAP", "off")])),
+            ["reorder"]
+        );
     }
 }

@@ -95,19 +95,30 @@ impl Default for Cfg {
 }
 
 impl Cfg {
-    /// The live advisor's: on unless `STS2_RULES=off` or
-    /// `STS2_NOOP_SELECT=off`; `STS2_NOOP_SELECT_BUDGET_MS` sets the budget.
+    /// The live (real-game) advisor's, for both of its passes (the select's
+    /// fewest picks, `noop_select`, and the plan's fewest steps,
+    /// `fewest_steps`): off unless `STS2_RULES=all` (every rule,
+    /// [`crate::backend::live_rules_cfg`]) or `STS2_NOOP_SELECT=on`;
+    /// `STS2_RULES=off` or `STS2_NOOP_SELECT=off` keeps it off.
+    /// `STS2_NOOP_SELECT_BUDGET_MS` sets the budget.
     #[must_use]
     pub fn live() -> Option<Self> {
-        let off = |k: &str| std::env::var(k).is_ok_and(|v| v == "off");
-        if off("STS2_RULES") || off("STS2_NOOP_SELECT") {
+        Self::live_from(&crate::backend::process_env)
+    }
+
+    /// [`Self::live`] under the environment `env`.
+    #[must_use]
+    pub fn live_from(env: crate::backend::Env<'_>) -> Option<Self> {
+        let rules = env("STS2_RULES");
+        let on = match crate::backend::switch(env, "STS2_NOOP_SELECT") {
+            Some(on) => on,
+            None => rules.as_deref() == Some("all"),
+        };
+        if !on || rules.as_deref() == Some("off") {
             return None;
         }
         let mut c = Self::default();
-        if let Some(ms) = std::env::var("STS2_NOOP_SELECT_BUDGET_MS")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-        {
+        if let Some(ms) = env("STS2_NOOP_SELECT_BUDGET_MS").and_then(|v| v.parse::<f64>().ok()) {
             c.budget_ms = ms;
         }
         Some(c)

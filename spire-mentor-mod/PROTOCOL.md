@@ -1000,6 +1000,15 @@ no change:
   after it while the hand is still certain (the same cards, a picked card
   changed in place, or the picked cards gone), and ends after the opening move
   on a generated offer.
+- **Rules on by default:** the live advisor runs rule 2 (the reorder below
+  and its card swaps) only. Draw first, lethal (rule 1), next-turn lethal,
+  veto (rule 3), overblock (rule 5) and the fewest-actions passes
+  (`noop_select`, `fewest_steps`) are opt-in: `STS2_RULES=all` turns every
+  rule on (as `run_eval --rules all` runs them); `STS2_RULES_DRAW_FIRST=on`,
+  `STS2_RULES_LETHAL=on`, `STS2_RULES_NEXT_LETHAL=on`, `STS2_RULES35=on`
+  (or `veto` / `overblock`) and `STS2_NOOP_SELECT=on` turn one on, and the
+  same keys set to `off` turn one off under `all`. `STS2_RULES=off` turns
+  every rule off.
 - **Draw first:** when the plan ends on a move the engine saw draw cards and
   that move is not first, the brain tries it one slot earlier at a time, and
   keeps a slot only when the engine proves the order does not matter: the rest
@@ -1060,8 +1069,8 @@ no change:
   draw is enumerated. The plan is then that line, `best` its first move,
   `advice.dominance = {"rule": "next_turn_lethal", "line", "margin", "order",
   "swap": {"out", "in"}}`, and the `note` ends "next-turn kill either way:
-  block instead (proven no worse)". `STS2_RULES_NEXT_LETHAL=off` turns it
-  off.
+  block instead (proven no worse)". Opt-in: `STS2_RULES_NEXT_LETHAL=on`
+  (or `STS2_RULES=all`) turns it on.
 - `advice.rules = {"lethal": {found, nodes, complete, fired, skip, potions,
   rock, potion_only, margin, search_ms, ms}, "reorder": {units, tail,
   candidates, distinct, screened, checked, dominant, fired, retargets, stop,
@@ -1116,8 +1125,8 @@ no change:
   dominance: the comparator folds its exhaust against the discard pile.
   `advice.rules.noop_select` / `advice.rules.fewest_steps` record every
   check, `timing_ms.noop_select` / `timing_ms.fewest_steps` their time (600
-  ms budget, `STS2_NOOP_SELECT_BUDGET_MS`); `STS2_NOOP_SELECT=off` turns the
-  choice and plan passes off.
+  ms budget, `STS2_NOOP_SELECT_BUDGET_MS`). Opt-in: `STS2_NOOP_SELECT=on`
+  (or `STS2_RULES=all`) turns the choice and plan passes on.
 - **Overblock (rule 5):** when the model's move is a block card the turn
   does not need (ending the turn now loses no HP) and a card of equal or
   lower cost in its place (Attacks first) is proven dominant through the
