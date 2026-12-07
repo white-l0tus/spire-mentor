@@ -125,6 +125,31 @@ pub fn reseed(rm: &mut RunManager, seed: u32) {
     }
 }
 
+/// Redraw the hidden future of `rm` from `seed` and public information only,
+/// for out-of-combat search worlds (`--ooc-reseed public`).
+///
+/// Unlike [`reseed`] (C# `RunSession.Reseed`, kept as it is for the legacy
+/// arm and the fight search), nothing the player cannot see survives: the
+/// master seed and every stream derived from it (encounter rosters, event
+/// and ancient rolls, the next acts' maps, the next fight's legacy stream),
+/// every run stream (`?` rooms, treasure, the next fight's draw order and
+/// intents included), the unseen rooms, the relic bags' order and the
+/// streams of an event in progress
+/// ([`RunManager::redeal_hidden_future`]). In a fight, the fight's own
+/// hidden state too ([`sts2_core::blindfold::blindfold_root`]). A finished
+/// fight (kept in `rm.combat` after the run moves on) is left alone: the
+/// encoder tells one won fight from the next by its streams.
+///
+/// Two runs that look the same to the player get the same world for the
+/// same `seed`.
+pub fn reseed_ooc(rm: &mut RunManager, seed: u32) {
+    let s = splitmix64(u64::from(seed) ^ 0x00C5_EED0_0000_0000);
+    if let Some(c) = rm.combat.as_mut().filter(|c| !c.is_over) {
+        sts2_core::blindfold::blindfold_root(c, s);
+    }
+    rm.redeal_hidden_future(s);
+}
+
 /// One world: a copy of the run, its host (with the encoder latches), the
 /// frame it stands on.
 pub struct World {
@@ -259,3 +284,6 @@ impl Worlds for EngineWorlds<'_> {
         guarded(|| Ok(crate::ad_opt::reduce(c, acts, w.is_none()))).ok()
     }
 }
+
+#[cfg(test)]
+mod ooc_tests;
