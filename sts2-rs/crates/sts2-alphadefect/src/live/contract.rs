@@ -211,6 +211,12 @@ pub fn surface_kinds(advice_for: &str) -> Option<&'static [i64]> {
     })
 }
 
+/// `C-OUT-3`: how far the option rows' probabilities may sum from 1.
+pub const PROB_SUM_TOL: f64 = 1e-3;
+
+/// `C-OUT-3`: the most one row's rounded probability can be off (4 places).
+pub const PROB_ROUNDING: f64 = 5e-5;
+
 /// A note (`C-IN-2`, not a refusal: the handles still name the frame's own
 /// candidates) when `advice_for` does not carry frames of `kind`.
 #[must_use]
@@ -821,7 +827,11 @@ pub fn check_out(
             v.push(Violation::new("C-OUT-3", format!("{} option rows dropped", before - opts.len())));
         }
         let sum: f64 = opts.iter().filter_map(|o| o["prob"].as_f64()).sum();
-        if !opts.is_empty() && (sum - 1.0).abs() > 1e-3 {
+        // The rows carry probabilities rounded to 4 places (reply::r4), up to
+        // 5e-5 off each: a crystal sphere's ~190 candidates alone can move
+        // the sum by ~0.01. Only a gap rounding cannot explain is a violation.
+        let tol = PROB_SUM_TOL.max(opts.len() as f64 * PROB_ROUNDING);
+        if !opts.is_empty() && (sum - 1.0).abs() > tol {
             v.push(Violation::new("C-OUT-3", format!("option probabilities sum to {sum:.4}")));
             if sum > 0.0 && sum.is_finite() {
                 for o in opts.iter_mut() {

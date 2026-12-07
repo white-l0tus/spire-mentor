@@ -732,6 +732,27 @@ fn w2_every_screen_kind_answers_on_track_a() {
     }
 }
 
+/// A crystal sphere frame of 194 candidates (97 hidden cells, two tools;
+/// W2-5's round trip on the kit's frames): the rows' probabilities, rounded
+/// to 4 places, sum to 1 only within the rounding (194 x 1/194 rounds to
+/// 194 x 0.0052 = 1.0088). That is not a C-OUT-3 violation; a real gap is.
+#[test]
+fn w2_c_out_3_allows_the_rounding_of_many_rows() {
+    let mut toks = vec![(Tok::Global, 3, Zone::None, -1)];
+    toks.extend((0..97).map(|_| (Tok::SphereCell, 90, Zone::None, -1)));
+    toks.push((Tok::RouteSummary, 40, Zone::None, -1));
+    let cands: Vec<(i32, i32, i32)> = (1..=97).flat_map(|t| [(18, -1, t), (18, -1, t)]).collect();
+    let (_, mut v) = frame_req(10, &toks, &cands, kinds(&cands));
+    v["expect_route"] = json!(true);
+    let req = FrameReq::of(&v, None).unwrap();
+    let mut logits = vec![0.0; cands.len()];
+    logits[5] = 1e-3;
+    let a = answer_a_only(&req, logits);
+    assert_track_a(&a, 5, 194, "crystal_sphere");
+    let sum: f64 = a["options"].as_array().unwrap().iter().map(|o| o["prob"].as_f64().unwrap()).sum();
+    assert!((sum - 1.0).abs() > contract::PROB_SUM_TOL, "the rounding moved the sum: {sum}");
+}
+
 /// C-IN-3 holds each decision kind to its own moves and objects, and header
 /// 11 to the kind.
 #[test]
