@@ -3,6 +3,7 @@ use super::prelude::*;
 
 /// Anger (Common, 0 energy, 6 damage). Adds a copy of itself to the discard
 /// pile after damage. Python: `make_anger` in ironclad.py.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_anger(state: &mut CombatState, target: Option<CreatureUid>) -> EffectResult {
     let t = target.expect("Anger: Enemy-targeted");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));

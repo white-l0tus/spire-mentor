@@ -10,6 +10,7 @@ use super::prelude::*;
 ///
 /// Bead `sts2-rs-c46l`: wires `card_effects::pick_random_alive_enemy`
 /// in place of the prior first-alive fallback.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_stardust(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     // C# `Stardust.OnPlay` (Stardust.cs:24) hits `ResolveStarXValue()` times,
     // and that X value is `LastStarsSpent` (CardModel.cs:1139-1145), set by

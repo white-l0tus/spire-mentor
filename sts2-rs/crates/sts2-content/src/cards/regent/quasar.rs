@@ -58,6 +58,8 @@ pub(crate) fn play_quasar(state: &mut CombatState, _t: Option<CreatureUid>) -> E
         1,
         1,
         true,
+        // `Quasar.cs`: `FromChooseACardScreen`.
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
     );
     EffectResult::Resolved
 }

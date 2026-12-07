@@ -67,7 +67,19 @@ pub(crate) fn play_hand_trick(state: &mut CombatState, _t: Option<CreatureUid>) 
                     })
                 })
                 .collect();
-            state.request_card_choice(sts2_core::ChoiceKind::ApplySlyInHand, options, 1, 1, false);
+            state.request_card_choice(
+                sts2_core::ChoiceKind::ApplySlyInHand,
+                options,
+                1,
+                1,
+                false,
+                // `HandTrick.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::HandTrick,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
+            );
         }
     }
     EffectResult::Resolved

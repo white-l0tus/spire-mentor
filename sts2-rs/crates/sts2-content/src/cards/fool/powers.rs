@@ -1,6 +1,7 @@
 //! Fool cards whose own effect is applying a (mostly new) power. The power's
 //! behaviour is the core lane's; these handlers apply it with the card's
 //! amount, in the C# order. Values from the v0.113.0 decomp.
+use sts2_core::card_cx::CardCx;
 use sts2_core::card_effects::{self, deal_damage_player_to_enemy, EffectResult};
 use sts2_core::{CombatState, CreatureUid, DrawThen, PowerKind};
 
@@ -80,7 +81,7 @@ pub(crate) fn self_power_for(
 }
 
 /// `PowerCmd.Apply<XPower>(Owner.Creature, amount)` for [`self_power`] cards.
-pub(crate) fn play_self_power(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_self_power(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let id = card_effects::originating_card_id(state).expect("resolving card");
     let (kind, base, up) = self_power_for(id, state.game_version).expect("self-power card");
     let n = var(state, base, up);
@@ -89,8 +90,8 @@ pub(crate) fn play_self_power(state: &mut CombatState, _t: Option<CreatureUid>) 
 }
 
 /// `ChoBarbs.cs`: `GainBlock` (7, +2), then ChoBarbsPower 3 (+1).
-pub(crate) fn play_cho_barbs(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    card_effects::gain_block_player(state, current_block(state));
+pub(crate) fn play_cho_barbs(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
+    state.block(state.base_block());
     // v0.114.0 `ChoBarbs.cs`: ChoBarbsPower 2 (+1).
     let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         var(state, 2, 3)
@@ -102,8 +103,8 @@ pub(crate) fn play_cho_barbs(state: &mut CombatState, _t: Option<CreatureUid>) -
 }
 
 /// `ChoReady.cs`: `GainBlock` (8, +3), then Aim 3 (+2).
-pub(crate) fn play_cho_ready(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    card_effects::gain_block_player(state, current_block(state));
+pub(crate) fn play_cho_ready(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
+    state.block(state.base_block());
     // v0.114.0 `ChoReady.cs`: AimPower upgrade +2 -> +1.
     let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         var(state, 3, 4)
@@ -116,16 +117,16 @@ pub(crate) fn play_cho_ready(state: &mut CombatState, _t: Option<CreatureUid>) -
 
 /// `DislikeYou.cs`: attack (8, +1), then DislikeYouPower 50 (+25) on the
 /// target.
-pub(crate) fn play_dislike_you(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_dislike_you(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("DislikeYou: AnyEnemy-targeted");
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     let n = var(state, 50, 75);
     apply_to_enemy(state, t, PowerKind::DislikeYou, n);
     EffectResult::Resolved
 }
 
 /// `Brace.cs` (X cost): X separate `Apply<AimPower>` of 8 (+3).
-pub(crate) fn play_brace(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_brace(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let x = card_effects::resolving_card_x_value(state);
     let n = var(state, 8, 11);
     for _ in 0..x {
@@ -135,7 +136,7 @@ pub(crate) fn play_brace(state: &mut CombatState, _t: Option<CreatureUid>) -> Ef
 }
 
 /// `DeepStretch.cs`: Stretch 7 (+3), then `Draw(1)`.
-pub(crate) fn play_deep_stretch(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_deep_stretch(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let n = var(state, 7, 10);
     apply_to_player(state, PowerKind::Stretch, n);
     let was_suspended = state.pending_draw_resume.is_some();
@@ -146,7 +147,7 @@ pub(crate) fn play_deep_stretch(state: &mut CombatState, _t: Option<CreatureUid>
 
 /// `Encore.cs`: `GainEnergy(1)`, `Draw(2 (+1))`, then EncorePower 1
 /// ([`DrawThen::FoolEncore`] when the draw suspends).
-pub(crate) fn play_encore(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_encore(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     state.gain_energy(1);
     let n = var(state, 2, 3);
     let was_suspended = state.pending_draw_resume.is_some();
@@ -157,7 +158,7 @@ pub(crate) fn play_encore(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 
 /// `Enrapture.cs` (MP-only, AnyAlly): Vigor 6 (+3) then Stretch 6 (+3) on
 /// the target ally. Unplayable solo (no living ally to target).
-pub(crate) fn play_enrapture(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_enrapture(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // `AnyAlly` (`card_effects::card_is_any_ally`): "Give another player ..."
     // — both powers land on the card's target teammate, not the owner. Read
     // the amount before the target is seated (the card leaves with our seat).
@@ -169,7 +170,7 @@ pub(crate) fn play_enrapture(state: &mut CombatState, _t: Option<CreatureUid>) -
 
 /// `Yoga.cs` (MP-only, AllAllies): Stretch 6 (+2) on every living player,
 /// the owner included ("ALL players gain Stretch").
-pub(crate) fn play_yoga(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_yoga(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // Read before the seats move: the played card stays with its owner.
     let n = var(state, 6, 8);
     sts2_core::coop::every_player(state, |state| {
@@ -203,7 +204,7 @@ fn last_player_power_mut(
 /// `Ennui.cs`: `Apply<EnnuiPower>(2 (+1))?.IncrementSadnessAmount()`. The
 /// power's `Cards` var (Sadness added before each hand draw) is its
 /// `counter`, +1 per Ennui played.
-pub(crate) fn play_ennui(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_ennui(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let n = var(state, 2, 3);
     apply_to_player(state, PowerKind::Ennui, n);
     if let Some(p) = last_player_power_mut(state, PowerKind::Ennui) {
@@ -215,7 +216,7 @@ pub(crate) fn play_ennui(state: &mut CombatState, _t: Option<CreatureUid>) -> Ef
 /// `MythicForm.cs`: `Apply<MythicFormPower>(1)`, then `IncrementUpgraded()`
 /// when upgraded. The power's `Upgraded` var (how many of its tarot cards
 /// come upgraded) is its `counter`.
-pub(crate) fn play_mythic_form(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_mythic_form(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     apply_to_player(state, PowerKind::MythicForm, 1);
     if super::helpers::upgraded(state) {
         if let Some(p) = last_player_power_mut(state, PowerKind::MythicForm) {
@@ -229,7 +230,8 @@ pub(crate) fn play_mythic_form(state: &mut CombatState, _t: Option<CreatureUid>)
 /// IncreasedAim` (the card's `Generic` var), then the Instanced
 /// `ShowOffPower` 2 (+1) with `ShowOffInstance = this`: the new instance's
 /// `counter` holds the card's uid, for the power's fatal-kill `IncreaseAim`.
-pub(crate) fn play_show_off(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
+pub(crate) fn play_show_off(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let uid = card_effects::resolving_card_uid(state);
     let increased = card_effects::resolving_card_inst(state)
         .map_or(0, |c| c.combat_var(sts2_core::cards::VarKey::Generic));

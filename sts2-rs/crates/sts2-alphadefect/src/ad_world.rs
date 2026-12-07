@@ -23,15 +23,15 @@
 //! is the live one: the run's is overwritten from it when the fight ends
 //! (`sts2-content` `run_bridge`), so both are reseeded.
 //!
-//! **Host state.** The encoder keeps per-run latches in process globals
-//! ([`Globals`]); each world carries its own, put back before it steps and
-//! saved after, so worlds in flight together stay apart. The root's are
-//! restored when the worlds are dropped.
+//! **Host state.** The encoder's latches live in the [`Host`]
+//! (`fool_alphadefect_adapter::obs::ObsState`): each world's copy of the root
+//! host carries its own, so worlds in flight together stay apart and the
+//! root is never touched.
 
 use std::panic::AssertUnwindSafe;
 
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::{Frame, Globals};
+use fool_alphadefect_adapter::obs::Frame;
 use fool_alphadefect_adapter::Host;
 use sts2_core::run_manager::RunManager;
 use sts2_core::run_rng_set::splitmix64;
@@ -47,10 +47,9 @@ pub mod prof {
     use std::time::Instant;
 
     /// The parts, in [`PARTS`] order.
-    pub const PARTS: [&str; 10] = [
+    pub const PARTS: [&str; 9] = [
         "clone_rm",
         "clone_host",
-        "globals",
         "reseed",
         "step_play",
         "step_end_turn",
@@ -61,17 +60,16 @@ pub mod prof {
     ];
     pub const CLONE_RM: usize = 0;
     pub const CLONE_HOST: usize = 1;
-    pub const GLOBALS: usize = 2;
-    pub const RESEED: usize = 3;
-    pub const STEP_PLAY: usize = 4;
-    pub const STEP_END: usize = 5;
-    pub const STEP_OTHER: usize = 6;
-    pub const OBSERVE: usize = 7;
-    pub const CLONE_COMBAT: usize = 8;
-    pub const START: usize = 9;
+    pub const RESEED: usize = 2;
+    pub const STEP_PLAY: usize = 3;
+    pub const STEP_END: usize = 4;
+    pub const STEP_OTHER: usize = 5;
+    pub const OBSERVE: usize = 6;
+    pub const CLONE_COMBAT: usize = 7;
+    pub const START: usize = 8;
 
-    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
-    static N: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static N: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
     #[must_use]
     pub fn on() -> bool {
@@ -127,12 +125,11 @@ pub fn reseed(rm: &mut RunManager, seed: u32) {
     }
 }
 
-/// One world: a copy of the run, its host and encoder latches, the frame
-/// it stands on.
+/// One world: a copy of the run, its host (with the encoder latches), the
+/// frame it stands on.
 pub struct World {
     rm: RunManager,
     host: Host,
-    globals: Globals,
     frame: HostFrame,
     steps: usize,
 }
@@ -141,28 +138,20 @@ pub struct World {
 pub struct EngineWorlds<'a> {
     rm: &'a RunManager,
     host: &'a Host,
-    root: Globals,
     /// Leave the hidden future as it is (the original's `--oracle`
     /// diagnostic; never a real search).
     pub oracle: bool,
 }
 
 impl<'a> EngineWorlds<'a> {
-    /// The worlds of the host's position `rm` (the latches as they are now).
+    /// The worlds of the host's position `rm` (the host's latches as they are now).
     #[must_use]
     pub fn new(rm: &'a RunManager, host: &'a Host) -> Self {
         Self {
             rm,
             host,
-            root: Globals::save(),
             oracle: false,
         }
-    }
-}
-
-impl Drop for EngineWorlds<'_> {
-    fn drop(&mut self) {
-        self.root.restore();
     }
 }
 
@@ -215,7 +204,6 @@ impl Worlds for EngineWorlds<'_> {
             }
             let mut rm = prof::time(prof::CLONE_RM, || self.rm.clone());
             let mut host = prof::time(prof::CLONE_HOST, || self.host.clone());
-            prof::time(prof::GLOBALS, || self.root.restore());
             if !self.oracle {
                 prof::time(prof::RESEED, || reseed(&mut rm, seed));
             }
@@ -223,7 +211,6 @@ impl Worlds for EngineWorlds<'_> {
             Ok(World {
                 rm,
                 host,
-                globals: prof::time(prof::GLOBALS, Globals::save),
                 frame,
                 steps,
             })
@@ -231,11 +218,9 @@ impl Worlds for EngineWorlds<'_> {
     }
 
     fn step(&mut self, w: &mut World, i: usize) -> Result<(), String> {
-        prof::time(prof::GLOBALS, || w.globals.restore());
         let (frame, n) = guarded(|| advance(&mut w.host, &mut w.rm, i))?;
         w.frame = frame;
         w.steps += n;
-        w.globals = prof::time(prof::GLOBALS, Globals::save);
         Ok(())
     }
 

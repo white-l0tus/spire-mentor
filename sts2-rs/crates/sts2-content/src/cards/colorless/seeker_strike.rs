@@ -147,6 +147,12 @@ pub(crate) fn play_seeker_strike(
         1,
         1,
         false,
+        // `SeekerStrike.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::SeekerStrike,
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

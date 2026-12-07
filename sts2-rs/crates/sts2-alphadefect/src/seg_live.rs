@@ -52,7 +52,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::Host;
 use serde_json::{json, Value};
 use sts2_advisor::display_names::Names;
@@ -447,7 +446,6 @@ fn pending() -> std::sync::MutexGuard<'static, Option<Pending>> {
 /// candidate where it comes (a lone forced candidate in between is taken).
 #[must_use]
 pub fn plan_positions(host: &Host, rm: &RunManager, first: usize, line: &[Move]) -> Vec<(u64, Move)> {
-    let g = Globals::save();
     let mut out = Vec::new();
     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut h = host.clone();
@@ -477,7 +475,6 @@ pub fn plan_positions(host: &Host, rm: &RunManager, first: usize, line: &[Move])
             break;
         }
     }));
-    g.restore();
     if got.is_err() {
         out.clear();
     }
@@ -661,12 +658,7 @@ fn apply_inner(
     }
     let dec = position_seed(&root);
     let t0 = Instant::now();
-    let got = {
-        let g = Globals::save();
-        let r = segment::search_net(host, rm, &probs, model, &live.net, dec, &cfg);
-        g.restore();
-        r
-    };
+    let got = segment::search_net(host, rm, &probs, model, &live.net, dec, &cfg);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     timing["seg_search"] = json!(py::round(ms, 1));
     let (out, st) = match got {

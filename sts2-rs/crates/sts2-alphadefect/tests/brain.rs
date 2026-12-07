@@ -135,17 +135,17 @@ fn the_reward_set_behind_a_card_reward_lands_on_the_rebuild() {
     let (slots, pending) = b.rewards.clone().expect("rewards");
     assert_eq!(slots, [1, 3]);
     assert_eq!(pending.len(), 4);
-    let (_host, mut rm) = Host::new_run(&RunConfig {
+    let (mut host, mut rm) = Host::new_run(&RunConfig {
         seed: "LS02560".into(),
         ascension: 10,
         ..RunConfig::default()
     })
     .expect("run");
     // Not on a card pick: the screen is left alone.
-    b.apply_run(&mut rm);
+    b.apply_run(&mut rm, host.obs_state_mut());
     assert!(rm.reward_screen().is_none());
     rm.debug_open_card_offer(&[], true, false, None);
-    b.apply_run(&mut rm);
+    b.apply_run(&mut rm, host.obs_state_mut());
     let screen = rm.reward_screen().expect("the set's rewards");
     let idx: Vec<usize> = screen.iter().map(|e| e.index).collect();
     assert_eq!(idx, [0, 3, 4], "an unknown kind is dropped");
@@ -153,10 +153,7 @@ fn the_reward_set_behind_a_card_reward_lands_on_the_rebuild() {
         sts2_core::runstate::ScreenReward::Card(cr) => assert_eq!(cr.upgraded, [true]),
         other => panic!("{other:?}"),
     }
-    assert_eq!(
-        fool_alphadefect_adapter::obs::run::card_reward_indices(),
-        [1, 3]
-    );
+    assert_eq!(host.obs_state().card_reward_indices(), [1, 3]);
 }
 
 /// This turn's melodies ride the block onto the rebuilt fight (live log,

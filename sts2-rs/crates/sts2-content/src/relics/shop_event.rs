@@ -1756,14 +1756,12 @@ fn listener_toasty_mittens(state: &mut CombatState) -> EffectResult {
             return EffectResult::Resolved;
         }
     }
-    if let Some(player_uid) = state.player.creature_uid {
-        apply_power_to_creature(
-            state,
-            player_uid,
-            PowerKind::Strength,
-            TOASTY_MITTENS_STRENGTH,
-        );
-    }
+    sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::ToastyMittensStrength,
+        TOASTY_MITTENS_STRENGTH,
+        0,
+    );
     EffectResult::Resolved
 }
 
@@ -1816,6 +1814,12 @@ fn listener_toasty_mittens_v0111(state: &mut CombatState) -> EffectResult {
         .collect();
     state.open_hand_choice(sts2_core::PendingChoice {
         kind: sts2_core::ChoiceKind::ExhaustFromHand,
+        // `ToastyMittens.cs`: `FromHand(prefs(ExhaustSelectionPrompt), null, this)`.
+        origin: sts2_core::ChoiceOrigin::relic(
+            sts2_core::RelicKind::ToastyMittens,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::ToExhaust,
+        ),
         options,
         min_select: 1,
         max_select: 1,
@@ -4071,7 +4075,15 @@ fn listener_toolbox_before_hand_draw(state: &mut CombatState) -> EffectResult {
             source_pile: None,
         })
         .collect();
-    state.request_card_choice(ChoiceKind::AddGeneratedToHand, options, 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::AddGeneratedToHand,
+        options,
+        1,
+        1,
+        false,
+        // `Toolbox.cs`: `FromChooseACardScreen`.
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
+    );
     state.relics[relic_idx].counter = 1;
     EffectResult::Resolved
 }
@@ -4158,7 +4170,19 @@ fn listener_choices_paradox(state: &mut CombatState, side: Side) -> EffectResult
             source_pile: None,
         })
         .collect();
-    state.request_card_choice(ChoiceKind::AddGeneratedRetainedToHand, options, 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::AddGeneratedRetainedToHand,
+        options,
+        1,
+        1,
+        false,
+        // `ChoicesParadox.cs`: `FromSimpleGrid(prefs(CHOICES_PARADOX.selectionScreenPrompt))`.
+        sts2_core::ChoiceOrigin::relic(
+            sts2_core::RelicKind::ChoicesParadox,
+            sts2_core::SelectMode::FromSimpleGrid,
+            sts2_core::PromptKey::Own,
+        ),
+    );
     state.relics[relic_idx].counter = 1;
     EffectResult::Resolved
 }
@@ -11876,12 +11900,22 @@ mod tests {
         );
         let pc = state.pending_choice.as_ref().expect("pick");
         let pick = pc.options[2].card_uid.expect("uid");
-        let _ = sts2_core::apply(
-            &mut state,
-            sts2_core::Action::ResolveChoice {
-                selection: smallvec::smallvec![2],
-            },
-        );
+        // Phase 3 slice 4: the owed Strength is a card-body segment
+        // (`Frame::CardBody` under the frame drive); the inline drive must
+        // reach the same state.
+        let mut inline = state.clone();
+        sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Inline);
+        for s in [&mut state, &mut inline] {
+            let _ = sts2_core::apply(
+                s,
+                sts2_core::Action::ResolveChoice {
+                    selection: smallvec::smallvec![2],
+                },
+            );
+        }
+        assert!(state.exec.is_idle());
+        sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Frames);
+        assert!(state == inline, "the two drives diverged after the resume");
         // The pick, then Dark Embrace's draw, then Joss Paper's.
         assert_eq!(state.player.hand.len(), 3, "hand {:?}", state.player.hand);
         assert_eq!(state.player.hand[0], pick, "the pick lands first");

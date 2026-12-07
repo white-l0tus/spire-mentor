@@ -59,6 +59,12 @@ pub(crate) fn play_transfigure(state: &mut CombatState, _t: Option<CreatureUid>)
                 1,
                 1,
                 false,
+                // `Transfigure.cs`: `FromHand(prefs(SelectionScreenPrompt), null, this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Transfigure,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

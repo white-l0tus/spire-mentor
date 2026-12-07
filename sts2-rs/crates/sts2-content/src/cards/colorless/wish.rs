@@ -61,6 +61,12 @@ pub(crate) fn play_wish(state: &mut CombatState, _t: Option<CreatureUid>) -> Eff
                 1,
                 1,
                 false,
+                // `Wish.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt))`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Wish,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

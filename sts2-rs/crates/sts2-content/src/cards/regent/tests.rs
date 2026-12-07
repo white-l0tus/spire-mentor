@@ -1331,7 +1331,14 @@ fn request_card_choice_skip_path_is_noop() {
         card_uid: Some(h1),
         source_pile: Some(sts2_core::cards::PileKind::Hand),
     }];
-    state.request_card_choice(ChoiceKind::PutBack, opts, 0, 1, true);
+    state.request_card_choice(
+        ChoiceKind::PutBack,
+        opts,
+        0,
+        1,
+        true,
+        sts2_core::ChoiceOrigin::LEGACY,
+    );
     let acts = legal_actions(&state);
     // Expect: 1 single-pick action + 1 empty-selection skip.
     let has_skip = acts
@@ -1358,7 +1365,14 @@ fn request_card_choice_skip_path_is_noop() {
 #[test]
 fn request_card_choice_empty_options_no_choice_opened() {
     let mut state = CombatState::default();
-    state.request_card_choice(ChoiceKind::PutBack, Vec::new(), 1, 1, false);
+    state.request_card_choice(
+        ChoiceKind::PutBack,
+        Vec::new(),
+        1,
+        1,
+        false,
+        sts2_core::ChoiceOrigin::LEGACY,
+    );
     assert!(state.pending_choice.is_none());
 }
 
@@ -3049,7 +3063,7 @@ fn after_side_turn_start_fires_during_the_foregone_conclusion_pause() {
     );
 }
 
-/// `CombatState::defer_side_turn_start_on_pick` (the AlphaDefect host's
+/// `HostProfile::side_turn_start_on_pick` (the AlphaDefect host's
 /// order): its selector does not pause `StartTurn`, so DemonForm's
 /// `AfterSideTurnStart` waits for the Foregone Conclusion pick and the rest
 /// of setup, then fires once (lockstep seeds LS00177, LS00311).
@@ -3060,7 +3074,7 @@ fn deferred_side_turn_start_waits_for_the_foregone_conclusion_pick() {
     crate::cards::dispatch::install_default_registry();
     let (mut state, _e) = fresh_state_with_enemy(200);
     let _ = state.init_player_creature();
-    state.defer_side_turn_start_on_pick = true;
+    state.host.side_turn_start_on_pick = sts2_core::SideTurnStartOnPick::Deferred;
     state.phase = sts2_core::CombatPhase::PlayerTurnStart;
     state.round = 2;
     apply_power_to_player(&mut state, PowerKind::ForegoneConclusion, 1);
@@ -3075,9 +3089,21 @@ fn deferred_side_turn_start_waits_for_the_foregone_conclusion_pick() {
         StepResult::PendingChoice
     );
     assert_eq!(player_has_power(&state, PowerKind::Strength), None);
+    assert!(state.pending_hand_draw_resume.is_some());
+    // Phase 3 slice 4: the rest of the turn start re-enters as
+    // `Frame::Turn { PlayerTurnStart, Some(HandDraw) }` under the frame drive;
+    // the inline drive must reach the same state.
+    let mut inline = state.clone();
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Inline);
     let mut sel: SmallVec<[u8; 4]> = SmallVec::new();
     sel.push(0);
-    let _ = apply(&mut state, Action::ResolveChoice { selection: sel });
+    let rf = apply(&mut state, Action::ResolveChoice { selection: sel.clone() });
+    let ri = apply(&mut inline, Action::ResolveChoice { selection: sel });
+    assert_eq!(rf, ri);
+    assert!(state.exec.is_idle());
+    assert!(state.pending_hand_draw_resume.is_none());
+    sts2_core::exec::fuzz::set_drive(&mut inline, sts2_core::ExecDrive::Frames);
+    assert!(state == inline, "the two drives diverged after the resume");
     assert_eq!(player_has_power(&state, PowerKind::Strength), Some(2));
 }
 

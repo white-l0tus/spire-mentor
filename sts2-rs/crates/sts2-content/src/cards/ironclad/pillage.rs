@@ -12,8 +12,9 @@ pub(crate) fn play_pillage(state: &mut CombatState, target: Option<CreatureUid>)
     // The do/while (`Pillage.cs:28-33`) lives in core so a draw that suspends
     // on a select can re-enter it from the resume; see
     // `CombatState::pillage_draw_loop` (Hellraiser auto-plays, the
-    // no-progress soft-lock guard, bead `sts2-rs-65mbx`).
-    state.pillage_draw_loop(false);
+    // no-progress soft-lock guard, bead `sts2-rs-65mbx`). The same segment
+    // the suspended draw's resume runs (Phase 3 slice 6).
+    let _ = sts2_core::exec::card_body(state, sts2_core::exec::BodySeg::PillageLoop, 0, 0);
     EffectResult::Resolved
 }
 

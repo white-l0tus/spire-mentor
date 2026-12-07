@@ -1,6 +1,7 @@
 //! Fool melody cards (`MelodyCmd`, core lane's `sts2_core::fool`). Values
 //! from the v0.113.0 decomp `Models.Cards/<Name>.cs`. Coda's and ChoLimbs'
 //! cost reductions live in the core cost pipeline (`hooks::card_self_cost`).
+use sts2_core::card_cx::CardCx;
 use smallvec::SmallVec;
 use sts2_core::card_effects::{self, deal_damage_player_to_enemy, EffectResult};
 use sts2_core::cards::{CardTag, PileKind};
@@ -14,14 +15,14 @@ fn target(t: Option<CreatureUid>, card: &str) -> CreatureUid {
 }
 
 /// `Coda.cs`: one attack (40, +15).
-pub(crate) fn play_coda(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_coda(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "Coda");
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     EffectResult::Resolved
 }
 
 /// `ChoLimbs.cs`: `GainBlock` (5, +2) twice.
-pub(crate) fn play_cho_limbs(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_cho_limbs(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     for _ in 0..2 {
         let b = current_block(state);
         let _ = card_effects::gain_block_player(state, b);
@@ -31,7 +32,7 @@ pub(crate) fn play_cho_limbs(state: &mut CombatState, _t: Option<CreatureUid>) -
 
 /// `HarmonicShield.cs`: `GainBlock(0 + 5 (+2) x MelodiesThisTurn)`, Move.
 pub(crate) fn play_harmonic_shield(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     // v0.114.0 `HarmonicShield.cs`: `CalculationBase(4) + 4 x` (both +2).
@@ -46,7 +47,7 @@ pub(crate) fn play_harmonic_shield(
 }
 
 /// `RhythmStrike.cs`: `1 + MelodiesThisTurn` hits of 4 (+1).
-pub(crate) fn play_rhythm_strike(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_rhythm_strike(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RhythmStrike");
     let hits = sts2_core::card_effects::resolving_card_attack_hits(
         state,
@@ -60,15 +61,15 @@ pub(crate) fn play_rhythm_strike(state: &mut CombatState, t: Option<CreatureUid>
         {
             break;
         }
-        let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+        let _ = state.damage(t, state.base_damage());
     }
     EffectResult::Resolved
 }
 
 /// `SteadyCadence.cs`: attack (10, +3), then `Draw(MelodiesThisTurn)`.
-pub(crate) fn play_steady_cadence(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_steady_cadence(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "SteadyCadence");
-    let _ = deal_damage_player_to_enemy(state, t, current_damage(state));
+    let _ = state.damage(t, state.base_damage());
     let n = fool::melodies_this_turn(state);
     if n > 0 {
         let was_suspended = state.pending_draw_resume.is_some();
@@ -80,7 +81,7 @@ pub(crate) fn play_steady_cadence(state: &mut CombatState, t: Option<CreatureUid
 
 /// `KiRest.cs`: `EnergyNextTurn` 5 (+1); `RetainHand` 1 once Wah or Cho was
 /// played this turn.
-pub(crate) fn play_ki_rest(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_ki_rest(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // v0.114.0 `KiRest.cs`: `EnergyVar(4)` (+1).
     let e = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         var(state, 4, 5)
@@ -96,7 +97,7 @@ pub(crate) fn play_ki_rest(state: &mut CombatState, _t: Option<CreatureUid>) -> 
 
 /// `WahBlast.cs`: all enemies, (14, +4) x 2 hits once Cho or Ki was played
 /// this turn, else 1.
-pub(crate) fn play_wah_blast(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_wah_blast(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let twice =
         fool::played_this_turn(state, CardTag::Cho) || fool::played_this_turn(state, CardTag::Ki);
     let hits =
@@ -116,7 +117,7 @@ pub(crate) fn play_wah_blast(state: &mut CombatState, _t: Option<CreatureUid>) -
 
 /// `WahSymphony.cs`: all enemies, `6 + 4 (+2) x` the player's cards (every
 /// combat pile) carrying Wah, Cho or Ki.
-pub(crate) fn play_wah_symphony(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_wah_symphony(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let p = &state.player;
     let notes = p
         .hand
@@ -144,7 +145,7 @@ pub(crate) fn play_wah_symphony(state: &mut CombatState, _t: Option<CreatureUid>
 /// `ChoChorus.cs`: `GainBlock` (12, +3), then `CardCmd.AutoPlay` each hand
 /// card carrying Wah or Ki (captured before the first play), in hand order,
 /// suspending on a surfaced select as BeatDown does.
-pub(crate) fn play_cho_chorus(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_cho_chorus(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let b = current_block(state);
     let _ = card_effects::gain_block_player(state, b);
     let list: SmallVec<[CardUid; 8]> = state
@@ -185,7 +186,7 @@ fn autoplay_list_resume(state: &mut CombatState, cont: &sts2_core::AutoPlayLoopC
 
 /// `ChoKi.cs`: read Stretch, `GainBlock` (8, +3), then Stretch again by the
 /// amount read (doubling it) when it was positive.
-pub(crate) fn play_cho_ki(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_cho_ki(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let stretch = state.player_power_amount(PowerKind::Stretch);
     let b = current_block(state);
     let _ = card_effects::gain_block_player(state, b);
@@ -201,7 +202,7 @@ pub(crate) fn play_cho_ki(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 ///
 /// A Stratagem pick opened by the shuffle holds the offer until it resolves
 /// ([`sts2_core::PostChoiceEffect::KiChantPick`]).
-pub(crate) fn play_ki_chant(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_ki_chant(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let count = usize::try_from(var(state, 3, 4)).unwrap_or(0);
     let had_choice = state.pending_choice.is_some();
     if state.player.draw.is_empty() {

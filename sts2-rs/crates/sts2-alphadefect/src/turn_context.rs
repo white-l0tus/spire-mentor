@@ -595,10 +595,13 @@ pub(crate) fn external_reference(s: &CombatState, card: Option<CardUid>) -> bool
                 && card.is_none_or(|u| u.get() == v.counter.unsigned_abs())
         })
         || p.fool.as_ref().is_some_and(|f| {
-            f.aim_source.is_some_and(hits)
+            s.attacks.latches().aim_source.is_some_and(hits)
                 || f.aim_spent.and_then(|(_, id, _)| id).is_some_and(hits)
                 || f.stretch_latch.is_some_and(|(id, _, _)| hits(id))
-                || f.deferred_walks.iter().any(|w| w.card.is_some_and(hits))
+                || s.exec
+                    .parked_walks()
+                    .iter()
+                    .any(|w| w.ev.card.is_some_and(hits))
                 || !f.open_plays.is_empty()
         })
 }

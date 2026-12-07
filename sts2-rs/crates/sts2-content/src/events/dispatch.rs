@@ -140,9 +140,9 @@ pub fn spec_for(id: EventId) -> &'static EventSpec {
 
 /// The current page's options as C# generated them. The first page is built
 /// with the gold the player had when the map move bound the event, before
-/// the room-entry hooks ran ([`sts2_core::events::MultiPageEventState::initial_gold`]).
+/// the room-entry hooks ran ([`sts2_core::events::RoomEntrySnap::gold`]).
 fn generate_presented(state: &RunState, spec: &EventSpec) -> Vec<EventOptionInfo> {
-    match state.event_state.initial_gold {
+    match sts2_core::events::EventBuildCx::new(state).entry_gold() {
         Some(gold) if state.event_state.page == 0 && gold != state.gold => {
             let mut view = state.clone();
             view.gold = gold;
@@ -790,7 +790,7 @@ mod tests {
         rs.max_hp = 80;
         rs.current_hp = 50;
         rs.enter_event_room(EventId::UnrestSite);
-        assert_eq!(rs.event_state.initial_hp, Some(50));
+        assert_eq!(rs.event_state.entry.hp, Some(50));
         // Planisphere's room-entry heal (5) after the bind.
         rs.current_hp = 55;
         let opts = present(&rs).expect("bound");
@@ -812,10 +812,10 @@ mod tests {
         rs.game_version = sts2_core::GameVersion::V0_114_0;
         rs.enter_event_room(EventId::WaterloggedScriptorium);
         rs.gold = 130;
-        rs.event_state.initial_gold = Some(118);
+        rs.event_state.entry.gold = Some(118);
         let opts = present(&rs).expect("bound");
         assert!(!opts[2].enabled, "Prickly Sponge (120g) locked at 118g");
-        rs.event_state.initial_gold = None;
+        rs.event_state.entry.gold = None;
         assert!(present(&rs).expect("bound")[2].enabled);
     }
 

@@ -48,6 +48,8 @@ pub(crate) fn play_splash(state: &mut CombatState, _t: Option<CreatureUid>) -> E
         1,
         1,
         true,
+        // `Splash.cs`: `FromChooseACardScreen`.
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
     );
     EffectResult::Resolved
 }

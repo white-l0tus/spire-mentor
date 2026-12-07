@@ -24,6 +24,16 @@ mimalloc = ["dep:mimalloc"]
 # failures and must not run in `ci-fast`. See `tests/parity/README.md`
 # §Failure-shrinking-loop for the workflow.
 shrink = []
+# Phase 0.5 (parity-safe refactoring plan §5.2): opt-in hook execution trace.
+# Default OFF: every trace call site is compiled out. With it on, a
+# thread-local flag (`hook_trace::set_armed`) arms recording.
+hook-trace = []
+# Phase 1.7 I-D1 diagnosis: on every card-source fallback
+# (`card_effects::resolving_card_uid` inferring from `play.last()`), capture a
+# backtrace and tally it by caller chain (`parity_counters::fallback_callers`).
+# Default OFF; build with line tables (`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`)
+# for file:line frames.
+src-fallback-trace = []
 
 [dependencies]
 smallvec = { workspace = true, features = ["const_generics", "union"] }

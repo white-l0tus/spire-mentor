@@ -419,10 +419,9 @@ pub fn enter_combat_from_roster_for_encounter(
         // v0.107.1, so `from_seed` == the old `Rng::new(seed as i32)`).
         rng: sts2_core::dotnet_rng::Rng::from_seed(rs.rng.seed),
         run_rng: rs.rng.clone(),
-        // Agent mode plays the game's real turn-start screens (GH #1642).
-        interactive_turn_start_picks: rs.has_agent_decisions(),
-        defer_side_turn_start_on_pick: rs.host_defers_side_turn_start,
-        host_test_mode: rs.host_test_mode,
+        // The run's host profile, copied once; agent mode plays the game's
+        // real turn-start screens (GH #1642).
+        host: rs.combat_host_profile(),
         ..CombatState::default()
     };
 
@@ -1425,9 +1424,17 @@ mod tests {
     fn enter_combat_carries_agent_mode_turn_start_picks() {
         let mut rs = fresh_run();
         let encounter = select_first(act1_normal_pool());
-        assert!(!enter_combat(&rs, encounter).interactive_turn_start_picks);
+        assert!(
+            !enter_combat(&rs, encounter)
+                .host
+                .interactive_turn_start_picks
+        );
         rs.set_agent_decisions();
-        assert!(enter_combat(&rs, encounter).interactive_turn_start_picks);
+        assert!(
+            enter_combat(&rs, encounter)
+                .host
+                .interactive_turn_start_picks
+        );
     }
 
     /// GitHub issue #215 regression: against TheInsatiable, with the Sandpit

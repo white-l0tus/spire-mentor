@@ -53,6 +53,12 @@ pub(crate) fn play_dual_wield(state: &mut CombatState, _t: Option<CreatureUid>) 
                 .collect();
             state.open_hand_choice(sts2_core::PendingChoice {
                 kind: sts2_core::ChoiceKind::AddGeneratedToHand,
+                // `DualWield.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, source: this)`.
+                origin: sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::DualWield,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
                 options,
                 min_select: 1,
                 max_select: 1,

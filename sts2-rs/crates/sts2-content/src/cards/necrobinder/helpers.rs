@@ -15,6 +15,7 @@ use sts2_core::{CombatState, CreatureUid, Power, PowerKind, PowerUid};
 /// Arena index of the card currently resolving, or `None` when no card is
 /// (GH #422 — an effect can move the resolving card off the Play pile while
 /// its remaining play iterations are still owed).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn current_card_idx(state: &CombatState) -> Option<usize> {
     card_effects::resolving_card_uid(state).map(|u| u.0.get() as usize - 1)
 }

@@ -54,6 +54,12 @@ pub(crate) fn play_purity(state: &mut CombatState, _t: Option<CreatureUid>) -> E
         0,
         max,
         true,
+        // `Purity.cs`: `FromHand(prefs(SelectionScreenPrompt), source: this)`.
+        sts2_core::ChoiceOrigin::card(
+            sts2_core::cards::CardId::Purity,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

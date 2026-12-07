@@ -1,5 +1,6 @@
 //! Fool cards with a one-off shape: Anguish, TheHangedMan, SelfDeprecate,
 //! Bounce. Values from the v0.113.0 decomp `Models.Cards/<Name>.cs`.
+use sts2_core::card_cx::CardCx;
 use sts2_core::card_effects::{deal_damage_player_to_enemy, EffectResult};
 use sts2_core::cards::{CardId, VarKey};
 use sts2_core::{CombatState, CreatureUid, PowerKind};
@@ -23,7 +24,7 @@ pub(super) fn sadness_generated_this_combat(state: &CombatState) -> i32 {
 
 /// `Anguish.cs`: `CalculatedDamage` = 6 (+1) + 6 (+1) x Sadness generated
 /// this combat.
-pub(crate) fn play_anguish(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_anguish(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("Anguish: AnyEnemy-targeted");
     let per = var(state, 6, 7);
     let dmg = per.saturating_add(per.saturating_mul(sadness_generated_this_combat(state)));
@@ -36,10 +37,11 @@ pub(crate) fn play_anguish(state: &mut CombatState, t: Option<CreatureUid>) -> E
 /// v0.111.0's `AmbergrisPower` to `ExtraTurnPower` (same body; the Ambergris
 /// potion applies it too), which the engine keeps as [`PowerKind::Ambergris`].
 pub(crate) fn play_the_hanged_man(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
-    crate::cards::ironclad::helpers::self_hp_loss(state, var(state, 6, 3));
+    let n = var(state, 6, 3);
+    crate::cards::ironclad::helpers::self_hp_loss(state, n);
     if state.player.current_hp > 0 {
         apply_to_player(state, PowerKind::Ambergris, 1);
     }
@@ -51,7 +53,7 @@ pub(crate) fn play_the_hanged_man(
 /// (`GetTeammatesOf(...).Where(c => c.IsAlive && c.IsPlayer && c.Player !=
 /// Owner)`), in player order. Solo there is nobody else.
 pub(crate) fn play_self_deprecate(
-    state: &mut CombatState,
+    state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
     // Read before the seats move: the played card stays with its owner.
@@ -71,7 +73,7 @@ pub(crate) fn play_self_deprecate(
 /// `Bounce.cs`: `Apply<StretchPower>(10 (+3))`. Its `BeforeHandDraw` return
 /// to hand is the Bolas sweep (`combat_loop::bolas_hatchet_returning`),
 /// keyed on the play's turn stamp.
-pub(crate) fn play_bounce(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_bounce(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     // v0.114.0 `Bounce.cs`: StretchPower 8 (+3).
     let n = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         var(state, 8, 11)
@@ -85,7 +87,7 @@ pub(crate) fn play_bounce(state: &mut CombatState, _t: Option<CreatureUid>) -> E
 
 /// `TheTower.cs`: `CalculatedDamage` = 0 + 2 (+1) x `RunState.TotalFloor`
 /// (the combat's [`CombatState::total_floor`] snapshot).
-pub(crate) fn play_the_tower(state: &mut CombatState, t: Option<CreatureUid>) -> EffectResult {
+pub(crate) fn play_the_tower(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("TheTower: AnyEnemy-targeted");
     // v0.114.0 `TheTower.cs`: `ExtraDamageVar(1)` (+1).
     let per = if state.game_version >= sts2_core::GameVersion::V0_114_0 {

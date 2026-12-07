@@ -97,6 +97,8 @@ pub(crate) fn open_generated_free_choice(
         1,
         1,
         true,
+        // Attack/Skill/Power/Colorless Potion: `FromChooseACardScreen` (the host shows the potion in use).
+        sts2_core::ChoiceOrigin::CHOOSE_A_CARD,
     );
 }
 

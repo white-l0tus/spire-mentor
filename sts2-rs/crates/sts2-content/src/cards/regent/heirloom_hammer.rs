@@ -92,6 +92,12 @@ pub(crate) fn play_heirloom_hammer(
                 1,
                 1,
                 false,
+                // `HeirloomHammer.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::HeirloomHammer,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
             );
             EffectResult::Resolved
         }

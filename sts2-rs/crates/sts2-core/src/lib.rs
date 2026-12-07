@@ -67,6 +67,21 @@ pub mod card_mechanics;
 /// v0.113.0 The Fool: arrows, Impaled, Aim latch, melody tracking.
 pub mod fool;
 pub mod hooks;
+/// Read-only damage / block / HP-loss calculation kernel (plan §3.5.2).
+pub mod calc;
+pub mod host_profile;
+/// Phase 2 execution kernel: frame stack and driver (plan §3.1).
+pub mod exec;
+/// A suspended draw's resume order as one table (Phase 3 slice 7).
+pub mod draw_resume;
+/// Turn clock, typed round / turn stamps and side guards (plan §3.4).
+pub mod turn_clock;
+/// Engine-owned display state (plan §3.5.3).
+pub mod obs_shadow;
+pub mod run_phase;
+pub use turn_clock::{RoundStamp, SideGuard, TurnClock, TurnPhase, TurnStamp};
+pub(crate) use exec::DrawStep;
+pub use host_profile::{ExecDrive, HostProfile, SelectSemantics, SelectionOrder, SideTurnStartOnPick};
 
 // Phase 0 (bead sts2-rs-ose): parity-trace serialization. Output shape
 // mirrors `sts2_env.parity.bridge_replay.combat_state_to_bridge_state` from
@@ -80,6 +95,8 @@ pub mod parity;
 // the `Vulnerable` variant; bead sts2-rs-6w8 (P2-2) adds the rest.
 pub mod powers;
 pub use powers::PowerKind;
+pub mod choice_origin;
+pub use choice_origin::{ChoiceOrigin, OriginModel, PromptKey, SelectMode};
 
 // Phase 2 (bead sts2-rs-5if VTHIN-2): direct `apply_damage` primitive.
 // Walks the modify_damage pipeline plumbed by sts2-rs-58w, then absorbs
@@ -91,6 +108,30 @@ pub mod damage;
 // Opt-in forensics for "which effect spent that HP?" — the question a mirror
 // desync poses and cannot answer. Off by default; see the module docs.
 pub mod damage_trace;
+
+// Listener classes whose in-combat hooks can open a player select mid-flow,
+// generated from the decompilation by `scripts/gen_suspender_sets.py`
+// (parity-safe refactoring plan §3.1.3).
+#[rustfmt::skip]
+pub mod suspender_sets_generated;
+
+// Per-stage suspend potential over the generated sets and the in-place
+// capture gates built on it (plan §3.1.3, Phase 1.4).
+pub mod suspend_potential;
+
+// Phase 0 parity-safe refactoring: always-on invariant counters (I-D1, I-A3)
+// and the harness-run decision-boundary census (I-A1, I-A2, suspend
+// potential). Behaviour-neutral; see the module docs.
+pub mod parity_counters;
+
+// Phase 1.7 (plan §3.2.1-3.2.2): attack commands as values and records, and
+// the card-play context card bodies take.
+pub mod attack;
+pub mod card_cx;
+
+// Opt-in hook execution trace (plan §5.2): compiled out unless the
+// `hook-trace` feature is on, and then a thread-local flag arms it.
+pub mod hook_trace;
 
 // The game's own combat log, ported: an opt-in, STATE-RESIDENT list of every
 // hit / block / power / play, with the card or move that caused it. Unlike
@@ -1412,6 +1453,40 @@ impl RelicKindSet {
         }
     }
 
+    /// A compile-time mask of `kinds` (an out-of-range kind fails const-eval),
+    /// as [`PowerKindSet::from_kinds`].
+    #[must_use]
+    pub const fn from_kinds(kinds: &[RelicKind]) -> Self {
+        let mut words = [0u64; RELIC_KIND_WORDS];
+        let mut n = 0;
+        while n < kinds.len() {
+            let i = kinds[n] as usize;
+            words[i / 64] |= 1u64 << (i % 64);
+            n += 1;
+        }
+        Self { words }
+    }
+
+    /// True if any kind is in both sets.
+    #[inline]
+    #[must_use]
+    pub fn intersects(&self, other: &RelicKindSet) -> bool {
+        self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
+    }
+
+    /// `self` plus every kind in `other`, in const context (as
+    /// [`PowerKindSet::union`]).
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        let mut words = self.words;
+        let mut i = 0;
+        while i < RELIC_KIND_WORDS {
+            words[i] |= other.words[i];
+            i += 1;
+        }
+        Self { words }
+    }
+
     /// The kinds of the non-melted relics in `relics` — exactly the kinds
     /// `relic_effects::helpers::player_owns_relic` answers `true` for.
     #[must_use]
@@ -2402,7 +2477,7 @@ pub enum CombatPhase {
 }
 
 /// Which side currently "has" the turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     Player,
     Enemy,
@@ -2907,10 +2982,14 @@ pub struct ChoiceOption {
 /// real choices without further churn, and so the hash impl
 /// (`hashing.rs`) can mix the payload deterministically — see
 /// `hash_pending_choice`.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingChoice {
     /// Discriminant — what *kind* of choice is open.
     pub kind: ChoiceKind,
+    /// What opened the choice: the C# host's `SelectInfo` (source model,
+    /// `CardSelectCmd` method, prompt). Required at every construction site
+    /// (no `Default`); excluded from the state hashes and the wire dict.
+    pub origin: ChoiceOrigin,
     /// Ordered list of selectable options. Order is preserved (matches
     /// Python `selected_indices: set[int]` indexing into `options`).
     pub options: Vec<ChoiceOption>,
@@ -2953,6 +3032,25 @@ pub struct PendingChoice {
     /// `CombatResolveChoiceTakeFirst`) bypass accumulation entirely via
     /// [`resolve_choice_atomic`], driving the full selection in one shot.
     pub picked: SmallVec<[u8; 4]>,
+}
+
+/// Unit-test fixtures only: an empty `CardSelect` with no stated origin.
+/// Engine code (any non-test build) has no `Default` and must state a
+/// [`ChoiceOrigin`].
+#[cfg(test)]
+impl Default for PendingChoice {
+    fn default() -> Self {
+        Self {
+            kind: ChoiceKind::default(),
+            origin: ChoiceOrigin::LEGACY,
+            options: Vec::new(),
+            min_select: 0,
+            max_select: 0,
+            can_skip: false,
+            post_effect: None,
+            picked: SmallVec::new(),
+        }
+    }
 }
 
 /// A follow-up effect a [`PendingChoice`] applies once its selection
@@ -3103,7 +3201,9 @@ pub struct PendingDrawResume {
     /// (ThinkingAhead.cs OnPlay awaits `CardPileCmd.Draw` first), so the
     /// select opens when the resumed draw finishes —
     /// [`CombatState::open_put_back_from_hand`].
-    pub then_put_back_from_hand: bool,
+    /// The card (Thinking Ahead, Glimmer, Photon Cut) is the put-back
+    /// select's [`ChoiceOrigin`] source; `None` = no deferred put-back.
+    pub then_put_back_from_hand: Option<crate::cards::CardId>,
     /// Set by DecisionsDecisions when its `Draw` suspended: C# picks the
     /// Skill to repeat only after the whole draw completes
     /// (DecisionsDecisions.cs:29-34), so the pick opens when the resumed draw
@@ -3116,6 +3216,9 @@ pub struct PendingDrawResume {
     /// (Prepared.cs OnPlay), so the discard select opens once the resumed
     /// draw finishes. `0` = no deferred discard.
     pub then_discard_from_hand: u8,
+    /// The card whose deferred discard [`Self::then_discard_from_hand`] owes:
+    /// the select's [`ChoiceOrigin`] source (`FromHandForDiscard(…, this)`).
+    pub then_discard_card: Option<crate::cards::CardId>,
     /// Set by a [`PostChoiceEffect::DrawCards`] whose choice resolved while
     /// the resolution's own draw was suspended: Burning Pact's exhaust fires
     /// Dark Embrace, whose draw reshuffles into a Stratagem select. C#
@@ -3854,7 +3957,7 @@ pub struct PendingAutoplayResume {
 /// the flush, the enemy turn — runs only once the selector returns. The Rust
 /// port has to unwind to the caller and come back, so it records the resume
 /// point explicitly. Bead `sts2-rs-eirvo`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EndTurnResume {
     /// Suspended INSIDE `AutoPostPlay`, mid-Stampede-batch. `stampede_remaining`
     /// iterations of C# `StampedePower`'s `for (i < Amount)` loop are still
@@ -3929,6 +4032,46 @@ pub enum EndTurnResume {
         current: CardUid,
         /// Number of queued effects after it.
         remaining: u8,
+    },
+    /// The player's turn start (`TurnPhase::PlayerTurnStart`) paused on a
+    /// select a `BeforeSideTurnStart` listener opened
+    /// ([`CombatState::pending_turn_setup_resume`]): the rest of the setup
+    /// (`combat_loop::continue_player_turn_setup`) is owed.
+    TurnSetup,
+    /// The turn start's hand draw paused on a Foregone Conclusion
+    /// `BeforeHandDraw` select ([`CombatState::pending_hand_draw_resume`]):
+    /// the deferred `BeforeHandDraw` power arms, then the rest of the setup
+    /// from the relic `BeforeHandDraw` walk on
+    /// (`combat_loop::resume_after_foregone_select`), are owed.
+    HandDraw {
+        /// The hand draw's card count.
+        draw_count: i32,
+        /// The `BeforeHandDraw` power arms deferred behind the select.
+        deferred_arms: u16,
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
+    },
+    /// The turn start's hand draw suspended on a reshuffle select and has
+    /// now finished ([`PendingDrawResume::resume_turn_setup`]): the setup
+    /// steps after the draw (`combat_loop::finish_player_turn_setup`) are
+    /// owed.
+    FinishSetup {
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
+    },
+    /// The turn start's relic `BeforeHandDraw` walk paused on a select a
+    /// relic opened (Toolbox, or the walk's tail: Knowledge Demon's screen at
+    /// `next_relic == u8::MAX`) and the pick is in
+    /// ([`CombatState::pending_relic_hand_draw_resume`]): the walk from equip
+    /// index `next_relic` on, then the rest of the setup
+    /// (`combat_loop::resume_before_hand_draw_relics`), are owed.
+    RelicHandDraw {
+        /// The hand draw's card count.
+        draw_count: i32,
+        /// Equip index the relic walk re-enters at.
+        next_relic: u8,
+        /// `AfterSideTurnStart` already fired at the pause.
+        side_fired: bool,
     },
 }
 
@@ -4071,7 +4214,7 @@ pub struct EnemySideCapture {
 /// host opens that select where the listener awaits it, in the middle of the
 /// action; Rust runs the action to the end, so it captures the state at the
 /// select and replays the action with the answer given inline.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CapturedAction {
     /// `Action::PlayCard` from the hand.
     PlayCard { hand_index: u8, target: Option<u8> },
@@ -4081,6 +4224,15 @@ pub enum CapturedAction {
     /// parked Lost Lute walk) runs the listener. `atomic` is
     /// [`resolve_choice_atomic_apply`]'s whole-set form.
     ResolveChoice { selection: SmallVec<[u8; 4]>, atomic: bool },
+    /// `Action::EndTurn`'s player side: the end-of-turn phases one and two,
+    /// up to the enemy side (which has its own capture). A kill there (an
+    /// orb passive, Stone Calendar, Simpleton's auto-played card) whose
+    /// Gremlin Horn draw reshuffles into Stratagem's grid opens it in place:
+    /// C# awaits the draw inside `DoTurnEnd`, before the hand's turn-end
+    /// effects (Ethereal exhaust) and the flush (cs_repro track, phase 3
+    /// progress §8.4). Kills only: a turn-end hit's Centennial Puzzle draw
+    /// keeps the parked path (`with_action_capture_active`).
+    EndTurn,
 }
 
 impl CombatState {
@@ -5529,29 +5681,19 @@ pub struct CombatState {
     /// not the `min_select.max(1)` prefix of [`Self::autoplay_inline_resolve`].
     /// Raised and lowered inside one `apply()`; `false` at rest (not hashed).
     pub vakuu_selector: bool,
-    /// The host's turn-start picks are real screens (the C# headless host's
-    /// `STS2_INTERACTIVE_TURN_START_PICKS`, and the game): `EntropyPower`'s
-    /// `FromHand` select signals `SignalPlayerChoiceBegun` and pauses
-    /// `SetupPlayerTurn`, so `AfterSideTurnStart` (Furnace) and Plasma run
-    /// before the pick resolves (GH #1642). Off in parity mode, where the host
-    /// patches Entropy to auto-take synchronously. Set from
-    /// `RunState::has_agent_decisions` by the run→combat builder; constant
-    /// for the whole fight (not hashed).
-    pub interactive_turn_start_picks: bool,
-    /// The AlphaDefect headless host's turn-start order: a setup pick does not
-    /// pause `StartTurn`, so `AfterSideTurnStart` and Plasma wait for the pick
-    /// (and the rest of `SetupPlayerTurn`) instead of running while the screen
-    /// is open ([`crate::combat_loop`]'s setup-pause fire). Off for the game's
-    /// own order. Set from `RunState::host_defers_side_turn_start` by the
-    /// run→combat builder; constant for the fight (not hashed).
-    pub defer_side_turn_start_on_pick: bool,
-    /// The AlphaDefect headless host runs with `TestMode.IsOn`, so the few
-    /// combat branches that read it take the test-mode path: Rolling Boulder
-    /// hits every enemy in one `CreatureCmd.Damage` (`RollingBoulderPower.cs`
-    /// `TestMode.IsOn` branch) instead of one call per enemy as the boulder
-    /// rolls. Off for the game's own order. Set from `RunState::host_test_mode`
-    /// by the run→combat builder; constant for the fight (not hashed).
-    pub host_test_mode: bool,
+    /// The host semantics this fight runs under (turn-start pick timing,
+    /// `TestMode`, interactive turn-start picks, ...): see
+    /// [`HostProfile`]. Set once from
+    /// [`RunState::combat_host_profile`](crate::RunState::combat_host_profile)
+    /// by the run→combat builder; constant for the whole fight (not hashed).
+    /// Replaces the former `interactive_turn_start_picks`,
+    /// `defer_side_turn_start_on_pick` and `host_test_mode` bools.
+    pub host: HostProfile,
+    /// Phase 2 execution frame stack (plan §3.1.2). Empty at rest, and empty
+    /// whenever control returns to the caller: until Phase 3 deletes the
+    /// resume slots, a frame that suspends unwinds its remainder into the
+    /// legacy slot. See [`crate::exec`].
+    pub exec: crate::exec::ExecStack,
     pub combat_log: TurnEvents,
 
     /// Cards stolen from the run deck this combat by `SwipePower` thieves
@@ -5661,21 +5803,14 @@ pub struct CombatState {
     /// `sts2-rs-3f8`.
     pub master_deck: Vec<crate::cards::CardId>,
 
-    /// Currently-resolving attack frame, or `None` when no attack is
-    /// in flight. Mirrors Python's `combat._attack_context_stack[-1]`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py::CombatState
-    /// .active_attack`) but stored as a single frame rather than a
-    /// stack — nesting is not exercised by any pinned fixture at this
-    /// pin.
-    ///
-    /// Read-only access through [`Self::active_attack()`]; mutators are
-    /// [`Self::begin_attack`] / [`Self::end_attack`] /
-    /// [`Self::record_attack_hit`]. Bead `sts2-rs-c7ak` (P7-surf).
-    /// Combat-loop auto-push/pop wiring is deferred to a follow-up
-    /// bead; until then the field is only set by tests + direct
-    /// callers, so `HandDrill`'s listener is observationally inert in
-    /// production combat.
-    pub active_attack: Option<ActiveAttack>,
+    /// The attack command record slot (plan §3.2.2, Phase 1.7): the open
+    /// [`crate::attack::AttackRec`] with its latch table, or idle. Replaces
+    /// the Python-port `active_attack: Option<ActiveAttack>` frame (same 32
+    /// bytes; its heap `results: Vec` is now inline). Read through
+    /// [`Self::active_attack()`]; the Fool's arrow attack commands open and
+    /// retire it ([`crate::fool::begin_arrow_attack`]), the damage pipeline
+    /// records hits into it ([`Self::record_attack_hit`]). Idle at rest.
+    pub attacks: crate::attack::AttackTable,
 
     /// The most-recently-appended entry in [`Self::master_deck`].
     /// `None` when no card has been added yet. Bead `sts2-rs-anx`.
@@ -5813,6 +5948,10 @@ pub struct CombatState {
     /// that `TurnNumber` after the fight). Set in
     /// [`crate::combat_loop::enemy_turn_end`].
     pub ended_at_enemy_turn_end: bool,
+    /// Engine-owned display state the combat encoder reads (Phase 2.6,
+    /// plan §3.5.3): refreshed by the run manager at each combat decision
+    /// point, never read by the rules. Not hashed.
+    pub obs_shadow: crate::obs_shadow::CombatObsShadow,
 }
 
 /// Hand-written so the `Copy` roster vector clones in one bulk copy
@@ -5857,9 +5996,8 @@ impl Clone for CombatState {
             pending_autoplay_resume,
             autoplay_inline_resolve,
             vakuu_selector,
-            interactive_turn_start_picks,
-            defer_side_turn_start_on_pick,
-            host_test_mode,
+            host,
+            exec,
             combat_log,
             swipe_stolen,
             deck_link,
@@ -5875,7 +6013,7 @@ impl Clone for CombatState {
             game_mode,
             dominion,
             master_deck,
-            active_attack,
+            attacks,
             last_added_card,
             is_elite,
             is_boss,
@@ -5887,6 +6025,7 @@ impl Clone for CombatState {
             last_drawn_card,
             enemy_turn_end_last_participant,
             ended_at_enemy_turn_end,
+            obs_shadow,
         } = self;
         Self {
             phase: *phase,
@@ -5923,9 +6062,8 @@ impl Clone for CombatState {
             pending_autoplay_resume: pending_autoplay_resume.clone(),
             autoplay_inline_resolve: *autoplay_inline_resolve,
             vakuu_selector: *vakuu_selector,
-            interactive_turn_start_picks: *interactive_turn_start_picks,
-            defer_side_turn_start_on_pick: *defer_side_turn_start_on_pick,
-            host_test_mode: *host_test_mode,
+            host: *host,
+            exec: exec.clone(),
             combat_log: combat_log.clone(),
             swipe_stolen: clone_vec_or_empty(swipe_stolen),
             deck_link: *deck_link,
@@ -5941,7 +6079,7 @@ impl Clone for CombatState {
             game_mode: *game_mode,
             dominion: *dominion,
             master_deck: master_deck.clone(),
-            active_attack: active_attack.clone(),
+            attacks: *attacks,
             last_added_card: *last_added_card,
             is_elite: *is_elite,
             is_boss: *is_boss,
@@ -5953,6 +6091,7 @@ impl Clone for CombatState {
             last_drawn_card: *last_drawn_card,
             enemy_turn_end_last_participant: *enemy_turn_end_last_participant,
             ended_at_enemy_turn_end: *ended_at_enemy_turn_end,
+            obs_shadow: *obs_shadow,
         }
     }
 }
@@ -6010,9 +6149,8 @@ impl Default for CombatState {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: HostProfile::GAME,
+            exec: crate::exec::ExecStack::new(),
             combat_log: TurnEvents::default(),
             swipe_stolen: Vec::new(),
             deck_link: None,
@@ -6035,13 +6173,14 @@ impl Default for CombatState {
             total_floor: 0,
             game_mode: crate::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: crate::attack::AttackTable::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         }
     }
 }
@@ -6873,77 +7012,39 @@ impl CombatState {
         Some(new_uid)
     }
 
-    /// Borrow the currently-resolving attack context, or `None` when
-    /// no attack is in flight.
+    /// The open attack command record, or `None` when no attack is in
+    /// flight (a snapshot of [`Self::attacks`]).
     ///
     /// Mirrors `sts2-rl-agent@01c094d:sts2_env/core/combat.py::
-    /// CombatState.active_attack` (lines 312-316), which returns the
-    /// top of `combat._attack_context_stack` if any.
-    ///
-    /// The Rust port stores at most one in-flight attack
-    /// ([`Self::active_attack`] field), which is sufficient at the
-    /// current pin because every Python fixture that consults
-    /// `active_attack` is single-frame. Nested attack contexts
-    /// (e.g. damage reflection landing inside `before_damage_received`)
-    /// would need a `Vec<ActiveAttack>` stack; deferred until a
-    /// fixture actually requires it.
-    ///
-    /// Bead `sts2-rs-c7ak`. Surface required by the `HandDrill`
-    /// event-reward relic, which checks `combat.active_attack is not
-    /// None` + on-block-break before applying Vulnerable on
-    /// [`crate::relic_effects::after_damage_given`].
-    ///
-    /// **Wiring status:** the field defaults to `None` and is
-    /// currently only mutated by callers that explicitly invoke
-    /// [`Self::begin_attack`] / [`Self::end_attack`]. Combat-loop
-    /// integration (auto-push on card-play attack frames, auto-pop on
-    /// resolution) is deferred to a follow-up bead — until then
-    /// `HandDrill`'s listener is a no-op in production combat. Tests
-    /// can drive the field directly via the helpers.
+    /// CombatState.active_attack`. Phase 1.7: the Fool's arrow attack
+    /// commands open it; other attacks do not yet (Phase 2.5). No
+    /// production listener reads it (`HandDrill` reads the damage ctx's
+    /// `was_block_broken`).
     #[must_use]
-    pub fn active_attack(&self) -> Option<&ActiveAttack> {
-        self.active_attack.as_ref()
+    pub fn active_attack(&self) -> Option<crate::attack::AttackRec> {
+        self.attacks.open_rec()
     }
 
-    /// Push a fresh [`ActiveAttack`] frame onto [`Self::active_attack`].
-    /// Mirrors Python's `_push_attack_context`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py:356-360`).
-    /// Bead `sts2-rs-c7ak`.
-    pub fn begin_attack(&mut self, attacker: Option<CreatureUid>, target: Option<CreatureUid>) {
-        self.active_attack = Some(ActiveAttack {
-            attacker,
-            target,
-            results: Vec::new(),
-        });
+    /// Open an attack record (or join the open one). Mirrors Python's
+    /// `_push_attack_context` (`combat.py:356-360`). Test surface; the engine
+    /// opens records through its attack commands. `attacker` / `target` are
+    /// not kept: hit targets are in the results.
+    pub fn begin_attack(&mut self, _attacker: Option<CreatureUid>, _target: Option<CreatureUid>) {
+        let _ = self.attacks.open(None);
     }
 
-    /// Drop the in-flight [`ActiveAttack`] frame. Mirrors Python's
-    /// `_pop_attack_context`
-    /// (`sts2-rl-agent@01c094d:sts2_env/core/combat.py:362-372`).
-    /// Bead `sts2-rs-c7ak`.
+    /// Close the attack record. Mirrors Python's `_pop_attack_context`
+    /// (`combat.py:362-372`). Test surface.
     pub fn end_attack(&mut self) {
-        self.active_attack = None;
+        let _ = self.attacks.close();
     }
 
-    /// Append a per-target [`AttackResult`] to the in-flight attack
-    /// frame. No-op when no attack is in flight (i.e. when
-    /// [`Self::active_attack`] is `None`). Bead `sts2-rs-c7ak`.
-    ///
-    /// Mirrors Python's `AttackContext.results.append(…)` from
-    /// `sts2-rl-agent@01c094d:sts2_env/core/combat.py::AttackContext`.
-    /// Called by [`crate::damage::apply_damage`] right after the
-    /// block/HP write so the latest `AttackResult` reflects the
-    /// post-hit creature state — `HandDrill` reads
-    /// `results[-1].blocked > 0 && target.block == 0` to detect
-    /// block-break.
+    /// Record a hit's result into the open attack record. No-op when none
+    /// is open. Called by [`crate::damage::apply_damage`] right after the
+    /// block/HP write. Mirrors Python's `AttackContext.results.append(…)`.
+    #[inline]
     pub fn record_attack_hit(&mut self, target: CreatureUid, blocked: i32, hp_loss: i32) {
-        if let Some(attack) = self.active_attack.as_mut() {
-            attack.results.push(AttackResult {
-                target,
-                blocked,
-                hp_loss,
-            });
-        }
+        self.attacks.record_hit(target, blocked, hp_loss);
     }
 
     /// Total Stars *gained* by the player this turn (sum of amounts —
@@ -7193,39 +7294,8 @@ impl CombatState {
     }
 }
 
-/// In-flight attack context. Mirrors Python
-/// `sts2-rl-agent@01c094d:sts2_env/core/combat.py::AttackContext`
-/// (load-bearing fields only).
-///
-/// Bead `sts2-rs-c7ak`. Stored as `Option<ActiveAttack>` on
-/// [`CombatState::active_attack`] (single-frame; see
-/// [`CombatState::active_attack()`] for nesting rationale).
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ActiveAttack {
-    /// Originating creature, or `None` for environmental attacks.
-    pub attacker: Option<CreatureUid>,
-    /// Declared single-target, or `None` for multi-target attacks
-    /// (`AllEnemies` / `RandomEnemy`).
-    pub target: Option<CreatureUid>,
-    /// Per-target hit results in deal order. The most-recent entry
-    /// (`results.last()`) is the one `HandDrill` inspects.
-    pub results: Vec<AttackResult>,
-}
-
-/// Per-target outcome of one hit inside an [`ActiveAttack`] frame.
-/// Mirrors Python `AttackResult { target, blocked, hp_loss }`.
-/// Bead `sts2-rs-c7ak`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttackResult {
-    /// Hit target (the creature that the damage was applied to).
-    pub target: CreatureUid,
-    /// Amount of damage absorbed by the target's block bar before
-    /// HP loss. `> 0` AND the target's post-hit `block == 0` is the
-    /// `HandDrill` block-break detection gate.
-    pub blocked: i32,
-    /// HP loss actually inflicted (post-block, post-modify_hp_lost).
-    pub hp_loss: i32,
-}
+/// Per-target outcome of one hit inside an open attack record.
+pub use crate::attack::AttackResult;
 
 impl CombatState {
     /// Discriminate the [`Creature`] at `uid` as either [`CreatureKind::Player`]
@@ -8643,9 +8713,9 @@ impl CombatState {
     ///    resolve to an entry in `cards`.
     /// 7. **No pile aliasing.** A single `CardUid` must not appear in
     ///    more than one player pile simultaneously.
-    /// 8. **Active-attack handle resolution.** Both the attacker and
-    ///    target uids on [`Self::active_attack`] (when `Some`) must
-    ///    resolve to entries in `creatures` (`None` legs skipped).
+    /// 8. **Active-attack handle resolution.** The last hit target of
+    ///    the open attack record ([`Self::active_attack`]) must resolve to
+    ///    an entry in `creatures`.
     ///
     /// # Errors
     ///
@@ -8768,22 +8838,12 @@ impl CombatState {
         }
 
         // Active-attack handle resolution.
-        if let Some(attack) = &self.active_attack {
-            if let Some(a) = attack.attacker {
-                if !self.creatures.iter().any(|c| c.id == a.0) {
-                    return Err(format!(
-                        "active_attack.attacker uid {} not in creatures arena",
-                        a.get()
-                    ));
-                }
-            }
-            if let Some(t) = attack.target {
-                if !self.creatures.iter().any(|c| c.id == t.0) {
-                    return Err(format!(
-                        "active_attack.target uid {} not in creatures arena",
-                        t.get()
-                    ));
-                }
+        if let Some(r) = self.attacks.open_rec().and_then(|a| a.last_result) {
+            if !self.creatures.iter().any(|c| c.id == r.target.0) {
+                return Err(format!(
+                    "active_attack result target uid {} not in creatures arena",
+                    r.target.get()
+                ));
             }
         }
 
@@ -8969,6 +9029,7 @@ impl CombatState {
         min_select: u8,
         max_select: u8,
         can_skip: bool,
+        origin: ChoiceOrigin,
     ) {
         if options.is_empty() {
             return;
@@ -9059,6 +9120,7 @@ impl CombatState {
         // selection auto-resolves like C# instead of surfacing (RP101/119).
         self.open_hand_choice(PendingChoice {
             kind,
+            origin,
             options,
             min_select: min_clamped,
             max_select: max_clamped,
@@ -9569,164 +9631,189 @@ impl CombatState {
                 }
             }
         }
+        // An inline drive of the per-card loop; the frame drive
+        // (`HostProfile::drive`, plan §3.1.3) runs the same step,
+        // [`Self::draw_loop_step`], one `Frame::Draw` boundary at a time.
+        if own.is_none() && self.host.drive.frames() && remaining > 0 {
+            return crate::exec::draw_framed(self, remaining, from_hand_draw);
+        }
         while remaining > 0 {
-            if crate::cards::is_hand_full(&self.player) {
-                break;
-            }
-            // C# `CardPileCmd.Draw` re-checks `IsOverOrEnding` every iteration
-            // (CardPileCmd.cs:852 v0.107.1, :1042 v0.111.0): an on-draw
-            // auto-play (Hellraiser) that downs the last enemy stops the draw.
-            if crate::combat_loop::combat_is_ending(self) {
-                break;
-            }
-            // C# `CardPileCmd.Shuffle` (`CardPileCmd.cs:806`) early-returns on
-            // `IsOverOrEnding`: when an on-draw auto-play (Hellraiser) downs the
-            // last enemy MID-DRAW, C# does NOT reshuffle the discard pile for
-            // the remaining requested cards. Rust defers the `is_over` flip to
-            // the turn-start tail (`finish_player_turn_setup` Step 10), so
-            // `is_over` is still false here even though the enemy just died —
-            // mirror C# with the pure `combat_is_ending` read so we skip the
-            // phantom reshuffle. Without it the over-read desyncs the run-level
-            // `shuffle` stream into every later combat (PARITY86 Ironclad: +12
-            // RNG in combat 1 round 5 → combat 2 opening-hand divergence). The
-            // empty draw pile then `break`s the loop below (matching C#, whose
-            // post-no-shuffle `drawPile.FirstOrDefault()` is null). Bead
-            // `sts2-rs-draw-end-reshuffle`.
-            if self.player.draw.is_empty() && !crate::combat_loop::combat_is_ending(self) {
-                let perfect_fit_order = self.perfect_fit_listener_order();
-                let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
-                    &mut self.player,
-                    &self.cards,
-                    &mut self.run_rng.shuffle,
-                    self.game_version,
-                );
-                if shuffled {
-                    // C# `CardPileCmd.Shuffle` order: StableShuffle →
-                    // `Hook.ModifyShuffleOrder` → cards land in pile →
-                    // `Hook.AfterShuffle` (relics + powers).
-                    let cards_snapshot: Vec<crate::cards::Card> = self.cards.to_vec();
-                    let mut draw_buf: smallvec::SmallVec<[crate::CardUid; 32]> =
-                        self.player.draw.clone();
-                    crate::enchantment_hooks::dispatch_modify_shuffle_order(
-                        &mut self.player,
-                        &mut draw_buf,
-                        false,
-                        &cards_snapshot,
-                        &perfect_fit_order,
-                    );
-                    self.player.draw = draw_buf;
-                    self.fire_after_shuffle(true);
-                    // In the enemy side's capture mode the grid resolves here,
-                    // where C# awaits it (GH #1129).
-                    // Not inside a kill's `AfterDeath` walk, though: that
-                    // select does not block (see [`ParkedHookChoice`]).
-                    if self.pending_choice.is_some()
-                        && self.enemy_side_capture.is_some()
-                        && !(self.combat_log.nonblocking_hook_depth > 0
-                            && parkable_hook_choice(self))
-                    {
-                        crate::combat_loop::resolve_inline_auto_play_choices(self);
-                    }
-                    if self.pending_choice.is_some() {
-                        // Suspend: the current card has NOT been drawn.
-                        if let Some(own) = own.as_deref_mut() {
-                            own.rest = remaining;
-                        }
-                        self.pending_draw_resume = Some(PendingDrawResume {
-                            remaining,
-                            from_hand_draw,
-                            last_drawn: self.last_drawn_card,
-                            post_shuffle_take: true,
-                            ..PendingDrawResume::default()
-                        });
-                        return moved;
-                    }
-                }
-            }
-            if self.player.draw.is_empty() {
-                break;
-            }
-            // Bead `sts2-rs-09x5n` (F2): defers the random choice to here
-            // under `deferred_draw_order` (byte-identical `draw.remove(0)`
-            // otherwise) — keeps the Stratagem-suspend draw loop consistent
-            // with `cards::draw`/`cards::draw_signaling`.
-            let uid = crate::cards::pop_next_card(&mut self.player, &mut self.run_rng.shuffle);
-            crate::cards::unpin(&mut self.player, uid);
-            let hand_len_before = self.player.hand.len();
-            self.player.hand.push(uid);
-            // Record the drawn card BEFORE `invoke_card_drawn_for_newly_drawn`
-            // runs — a Hellraiser auto-play rider can immediately remove it
-            // from the hand, but C#'s `CardPileCmd.Draw` still reports it to
-            // the caller (Pillage's attack-draw loop). Bead
-            // `sts2-rs-pillage-hellraiser`.
-            self.last_drawn_card = Some(uid);
-            if let Some(own) = own.as_deref_mut() {
-                own.cards.push(uid);
-            }
-            moved += 1;
-            remaining -= 1;
-            self.cards_drawn = self.cards_drawn.saturating_add(1);
-            if !from_hand_draw {
-                // C# `CardDrawnEntry` with `!FromHandDraw`: a card-effect draw.
-                // Counted here per-card so the suspend/resume loop (Stratagem /
-                // Hellraiser) tallies resumed cards too. Feeds Necrobinder
-                // DeathMarch's `CalculatedDamageVar` multiplier.
-                self.combat_log.cards_drawn_by_effect_this_turn = self
-                    .combat_log
-                    .cards_drawn_by_effect_this_turn
-                    .saturating_add(1);
-            }
-            // C# `Slither.AfterCardDrawn` fires on every draw-pile draw
-            // regardless of `fromHandDraw` (census v8 seeds
-            // 1003/1006/1042/1049); the rider walk below dispatches it.
-            self.invoke_card_drawn_for_newly_drawn(hand_len_before, from_hand_draw);
-            // `CardPileCmd.Draw` returns the card IT drew: a rider's nested
-            // draw (Hellraiser auto-playing Pommel Strike, which draws) must
-            // not change what this draw reports to Pillage / Escape Plan.
-            self.last_drawn_card = Some(uid);
-            // Bead `sts2-rs-hellraiser-draw-suspend` (DRAW_ORDER|end_turn seeds
-            // 1586/3453/4081 + PILE_COUNT seed 5754): an on-draw auto-play
-            // (HellraiserPower auto-playing a drawn Strike) whose OnPlay opens a
-            // SURFACING card-select (SeekerStrike's draw-pile pick) parks its
-            // post-dispatch tail on `pending_autoplay_resume` — the auto-played
-            // card is still on the Play pile and has NOT reached discard. C#'s
-            // `CardPileCmd.Draw` per-card loop `await`s the full
-            // `Hook.AfterCardDrawnEarly` → `CardCmd.AutoPlay` (including the
-            // OnPlay selector AND the card's move to its result pile) BEFORE
-            // drawing the next card. We must mirror that: suspend the draw HERE
-            // so the next draw/reshuffle does not run while the auto-played card
-            // is stranded on Play — otherwise a mid-draw reshuffle sees the
-            // discard pile one card short (cs reshuffles N, rs reshuffles N-1),
-            // cascading the whole turn's draw order + hand size. The resume in
-            // `apply(Action::ResolveChoice)` finishes the parked auto-play (card
-            // → discard) BEFORE continuing this draw via `pending_draw_resume`.
-            if self.pending_choice.is_some() {
-                if let Some(own) = own.as_deref_mut() {
-                    own.rest = remaining;
-                }
-                match self.pending_draw_resume.as_mut() {
-                    None => {
-                        self.pending_draw_resume = Some(PendingDrawResume {
-                            remaining,
-                            from_hand_draw,
-                            last_drawn: self.last_drawn_card,
-                            ..PendingDrawResume::default()
-                        });
-                    }
-                    // A rider's own draw (Pagestorm drawing on an Ethereal
-                    // card) suspended on a reshuffle's select and stored its
-                    // resume: this draw's remaining cards wait behind it, as
-                    // C#'s loop awaits the rider before its next card. Drawing
-                    // on here took them over the open select (loadout
-                    // Necrobinder v0.111.0 2028).
-                    Some(nested) => {
-                        nested.outer_draw = nested.outer_draw.plus(remaining, from_hand_draw);
-                    }
-                }
-                return moved;
+            match self.draw_loop_step(&mut remaining, &mut moved, from_hand_draw, own.as_deref_mut()) {
+                DrawStep::Next => {}
+                DrawStep::Stop => break,
+                DrawStep::Suspended => return moved,
             }
         }
         moved
+    }
+
+    /// One iteration of C# `CardPileCmd.Draw`'s per-card loop (plan §3.1.3:
+    /// one step function, two drivers). `remaining` counts this card; on
+    /// [`DrawStep::Suspended`] the owed remainder is already parked on
+    /// [`Self::pending_draw_resume`].
+    pub(crate) fn draw_loop_step(
+        &mut self,
+        remaining: &mut i32,
+        moved: &mut usize,
+        from_hand_draw: bool,
+        mut own: Option<&mut crate::cards::OwnDraw>,
+    ) -> DrawStep {
+        if crate::cards::is_hand_full(&self.player) {
+            return DrawStep::Stop;
+        }
+        // C# `CardPileCmd.Draw` re-checks `IsOverOrEnding` every iteration
+        // (CardPileCmd.cs:852 v0.107.1, :1042 v0.111.0): an on-draw
+        // auto-play (Hellraiser) that downs the last enemy stops the draw.
+        if crate::combat_loop::combat_is_ending(self) {
+            return DrawStep::Stop;
+        }
+        // C# `CardPileCmd.Shuffle` (`CardPileCmd.cs:806`) early-returns on
+        // `IsOverOrEnding`: when an on-draw auto-play (Hellraiser) downs the
+        // last enemy MID-DRAW, C# does NOT reshuffle the discard pile for
+        // the remaining requested cards. Rust defers the `is_over` flip to
+        // the turn-start tail (`finish_player_turn_setup` Step 10), so
+        // `is_over` is still false here even though the enemy just died —
+        // mirror C# with the pure `combat_is_ending` read so we skip the
+        // phantom reshuffle. Without it the over-read desyncs the run-level
+        // `shuffle` stream into every later combat (PARITY86 Ironclad: +12
+        // RNG in combat 1 round 5 → combat 2 opening-hand divergence). The
+        // empty draw pile then `break`s the loop below (matching C#, whose
+        // post-no-shuffle `drawPile.FirstOrDefault()` is null). Bead
+        // `sts2-rs-draw-end-reshuffle`.
+        if self.player.draw.is_empty() && !crate::combat_loop::combat_is_ending(self) {
+            let perfect_fit_order = self.perfect_fit_listener_order();
+            let shuffled = crate::cards::discard_pile_into_draw_pile_signaling_for(
+                &mut self.player,
+                &self.cards,
+                &mut self.run_rng.shuffle,
+                self.game_version,
+            );
+            if shuffled {
+                // C# `CardPileCmd.Shuffle` order: StableShuffle →
+                // `Hook.ModifyShuffleOrder` → cards land in pile →
+                // `Hook.AfterShuffle` (relics + powers).
+                let cards_snapshot: Vec<crate::cards::Card> = self.cards.to_vec();
+                let mut draw_buf: smallvec::SmallVec<[crate::CardUid; 32]> =
+                    self.player.draw.clone();
+                crate::enchantment_hooks::dispatch_modify_shuffle_order(
+                    &mut self.player,
+                    &mut draw_buf,
+                    false,
+                    &cards_snapshot,
+                    &perfect_fit_order,
+                );
+                self.player.draw = draw_buf;
+                self.fire_after_shuffle(true);
+                // In the enemy side's capture mode the grid resolves here,
+                // where C# awaits it (GH #1129).
+                // Not inside a kill's `AfterDeath` walk, though: that
+                // select does not block (see [`ParkedHookChoice`]).
+                if self.pending_choice.is_some()
+                    && self.enemy_side_capture.is_some()
+                    && !(self.combat_log.nonblocking_hook_depth > 0
+                        && parkable_hook_choice(self))
+                {
+                    crate::combat_loop::resolve_inline_auto_play_choices(self);
+                }
+                if self.pending_choice.is_some() {
+                    // Suspend: the current card has NOT been drawn.
+                    if let Some(own) = own.as_deref_mut() {
+                        own.rest = *remaining;
+                    }
+                    self.pending_draw_resume = Some(PendingDrawResume {
+                        remaining: *remaining,
+                        from_hand_draw,
+                        last_drawn: self.last_drawn_card,
+                        post_shuffle_take: true,
+                        ..PendingDrawResume::default()
+                    });
+                    return DrawStep::Suspended;
+                }
+            }
+        }
+        if self.player.draw.is_empty() {
+            return DrawStep::Stop;
+        }
+        // Bead `sts2-rs-09x5n` (F2): defers the random choice to here
+        // under `deferred_draw_order` (byte-identical `draw.remove(0)`
+        // otherwise) — keeps the Stratagem-suspend draw loop consistent
+        // with `cards::draw`/`cards::draw_signaling`.
+        let uid = crate::cards::pop_next_card(&mut self.player, &mut self.run_rng.shuffle);
+        crate::cards::unpin(&mut self.player, uid);
+        let hand_len_before = self.player.hand.len();
+        self.player.hand.push(uid);
+        // Record the drawn card BEFORE `invoke_card_drawn_for_newly_drawn`
+        // runs — a Hellraiser auto-play rider can immediately remove it
+        // from the hand, but C#'s `CardPileCmd.Draw` still reports it to
+        // the caller (Pillage's attack-draw loop). Bead
+        // `sts2-rs-pillage-hellraiser`.
+        self.last_drawn_card = Some(uid);
+        if let Some(own) = own.as_deref_mut() {
+            own.cards.push(uid);
+        }
+        *moved += 1;
+        *remaining -= 1;
+        self.cards_drawn = self.cards_drawn.saturating_add(1);
+        if !from_hand_draw {
+            // C# `CardDrawnEntry` with `!FromHandDraw`: a card-effect draw.
+            // Counted here per-card so the suspend/resume loop (Stratagem /
+            // Hellraiser) tallies resumed cards too. Feeds Necrobinder
+            // DeathMarch's `CalculatedDamageVar` multiplier.
+            self.combat_log.cards_drawn_by_effect_this_turn = self
+                .combat_log
+                .cards_drawn_by_effect_this_turn
+                .saturating_add(1);
+        }
+        // C# `Slither.AfterCardDrawn` fires on every draw-pile draw
+        // regardless of `fromHandDraw` (census v8 seeds
+        // 1003/1006/1042/1049); the rider walk below dispatches it.
+        self.invoke_card_drawn_for_newly_drawn(hand_len_before, from_hand_draw);
+        // `CardPileCmd.Draw` returns the card IT drew: a rider's nested
+        // draw (Hellraiser auto-playing Pommel Strike, which draws) must
+        // not change what this draw reports to Pillage / Escape Plan.
+        self.last_drawn_card = Some(uid);
+        // Bead `sts2-rs-hellraiser-draw-suspend` (DRAW_ORDER|end_turn seeds
+        // 1586/3453/4081 + PILE_COUNT seed 5754): an on-draw auto-play
+        // (HellraiserPower auto-playing a drawn Strike) whose OnPlay opens a
+        // SURFACING card-select (SeekerStrike's draw-pile pick) parks its
+        // post-dispatch tail on `pending_autoplay_resume` — the auto-played
+        // card is still on the Play pile and has NOT reached discard. C#'s
+        // `CardPileCmd.Draw` per-card loop `await`s the full
+        // `Hook.AfterCardDrawnEarly` → `CardCmd.AutoPlay` (including the
+        // OnPlay selector AND the card's move to its result pile) BEFORE
+        // drawing the next card. We must mirror that: suspend the draw HERE
+        // so the next draw/reshuffle does not run while the auto-played card
+        // is stranded on Play — otherwise a mid-draw reshuffle sees the
+        // discard pile one card short (cs reshuffles N, rs reshuffles N-1),
+        // cascading the whole turn's draw order + hand size. The resume in
+        // `apply(Action::ResolveChoice)` finishes the parked auto-play (card
+        // → discard) BEFORE continuing this draw via `pending_draw_resume`.
+        if self.pending_choice.is_some() {
+            if let Some(own) = own.as_deref_mut() {
+                own.rest = *remaining;
+            }
+            match self.pending_draw_resume.as_mut() {
+                None => {
+                    self.pending_draw_resume = Some(PendingDrawResume {
+                        remaining: *remaining,
+                        from_hand_draw,
+                        last_drawn: self.last_drawn_card,
+                        ..PendingDrawResume::default()
+                    });
+                }
+                // A rider's own draw (Pagestorm drawing on an Ethereal
+                // card) suspended on a reshuffle's select and stored its
+                // resume: this draw's remaining cards wait behind it, as
+                // C#'s loop awaits the rider before its next card. Drawing
+                // on here took them over the open select (loadout
+                // Necrobinder v0.111.0 2028).
+                Some(nested) => {
+                    nested.outer_draw = nested.outer_draw.plus(*remaining, from_hand_draw);
+                }
+            }
+            return DrawStep::Suspended;
+        }
+        DrawStep::Next
     }
 
     /// `DecisionsDecisions.OnPlay`'s tail after its draw
@@ -9790,6 +9877,12 @@ impl CombatState {
                     1,
                     1,
                     false,
+                    // `DecisionsDecisions.cs`: `FromHand(prefs(SelectionScreenPrompt, 1), filter, this)`.
+                    ChoiceOrigin::card(
+                        crate::cards::CardId::DecisionsDecisions,
+                        SelectMode::FromHand,
+                        PromptKey::Own,
+                    ),
                 );
             }
         }
@@ -9810,7 +9903,10 @@ impl CombatState {
     /// `CardSelectCmd.FromHand(1)` → put the pick on top of the draw pile. A
     /// hand of at most one card is auto-taken (`CardSelectCmd.cs:475-478`
     /// count <= MinSelect short-circuit), so no choice surfaces.
-    pub fn open_put_back_from_hand(&mut self) {
+    ///
+    /// `card` opened it: `FromHand(prefs(SelectionScreenPrompt, 1), source: this)`
+    /// in `ThinkingAhead.cs`, `Glimmer.cs` and `PhotonCut.cs`.
+    pub fn open_put_back_from_hand(&mut self, card: crate::cards::CardId) {
         // `FromHand` returns nothing once the combat is ending (v0.111.0
         // `CardSelectCmd.cs:824`), lone card included (GH #1623).
         if crate::combat_loop::combat_is_ending(self) {
@@ -9840,336 +9936,14 @@ impl CombatState {
                 }
             })
             .collect();
-        self.request_card_choice(ChoiceKind::PutBack, options, 1, 1, false);
-    }
-
-    pub(crate) fn resume_suspended_draw(&mut self, pdr: PendingDrawResume) -> Option<StepResult> {
-        self.last_drawn_card = pdr.last_drawn;
-        let mut scrape = pdr.then_scrape_discard;
-        // Resumed right after the reshuffle's select: C# takes
-        // `drawPile.FirstOrDefault()` with no second `ShuffleIfNecessary`, and
-        // an empty pile ends the draw (CardPileCmd.cs:857-866).
-        let remaining = if pdr.post_shuffle_take && self.player.draw.is_empty() {
-            scrape.drop_upcoming(pdr.remaining);
-            0
-        } else {
-            pdr.remaining
-        };
-        let mut own = crate::cards::OwnDraw::default();
-        let _ = self.draw_suspending_collecting(remaining, pdr.from_hand_draw, Some(&mut own));
-        // The card the resumed draw returned, for an Escape Plan waiting on it
-        // (a later outer draw or tail may draw more before its test runs).
-        let returned = self.last_drawn_card;
-        // The cards the waiting Scrape's draw returned: this draw's own cards,
-        // not a nested draw's (Iteration on a drawn Status, Defect v0.107.1
-        // 5679), nor the Stratagem pick.
-        scrape.take_from(&own.cards);
-        self.defer_scrape_behind_resuspension(&mut scrape, &own);
-        let pdr = PendingDrawResume {
-            then_scrape_discard: scrape,
-            ..pdr
-        };
-        if self.carry_into_resuspended_draw(&pdr) {
-            return Some(StepResult::PendingChoice);
-        }
-        // The listener's draw is done: the rest of the drawn card's
-        // `AfterCardDrawn` walk runs before the outer draw goes on. Its own
-        // later draw may suspend again; the rest waits behind that one.
-        let pdr = if let Some(uid) = pdr.then_after_drawn {
-            self.resume_after_card_drawn_walk(uid);
-            let rest = PendingDrawResume {
-                then_after_drawn: None,
-                ..pdr
-            };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-            rest
-        } else {
-            pdr
-        };
-        // The rider's draw is done: the outer draw it interrupted goes on.
-        let pdr = if pdr.outer_draw.remaining() > 0 {
-            let mut own = crate::cards::OwnDraw::default();
-            let _ = self.draw_suspending_collecting(
-                pdr.outer_draw.remaining(),
-                pdr.outer_draw.from_hand_draw(),
-                Some(&mut own),
-            );
-            let mut scrape = pdr.then_scrape_discard;
-            scrape.take_from(&own.cards);
-            self.defer_scrape_behind_resuspension(&mut scrape, &own);
-            let rest = PendingDrawResume {
-                outer_draw: OuterDraw::default(),
-                then_scrape_discard: scrape,
-                ..pdr
-            };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-            rest
-        } else {
-            pdr
-        };
-        // The draw is done: a Joss Paper whose draw this was reduces its
-        // counter now (JossPaper.cs:131-132, both builds).
-        crate::relic_effects::joss_paper::joss_paper_settle_after_draw(self);
-        // Scrape's discard follows its own draw's completion (Scrape.cs
-        // OnPlay); it was the play that owned this draw, so it comes before
-        // any later code parked on the same draw.
-        if pdr.then_scrape_discard.owed {
-            crate::card_effects::scrape_discard_drawn(self, &pdr.then_scrape_discard.cards());
-        }
-        if pdr.then_scrape_discard.retain {
-            for uid in pdr.then_scrape_discard.cards() {
-                if !self.player.retain_this_turn.contains(&uid) {
-                    self.player.retain_this_turn.push(uid);
-                }
-            }
-        }
-        // Discharged: a later step that re-suspends must not carry it on.
-        let pdr = PendingDrawResume {
-            then_scrape_discard: ScrapeDiscardOwed::default(),
-            ..pdr
-        };
-        // Likewise Escape Plan's Skill test reads the card its draw returned
-        // (`None` when the pick left nothing to draw).
-        if pdr.then_escape_plan_block > 0 {
-            let drawn_skill = returned.is_some_and(|uid| {
-                self.cards
-                    .get(uid.0.get() as usize - 1)
-                    .is_some_and(|c| c.card_type == crate::cards::CardType::Skill)
-            });
-            if drawn_skill {
-                crate::card_effects::gain_block_player(self, i32::from(pdr.then_escape_plan_block));
-            }
-        }
-        // The rest of the drawing card's `OnPlay` (Big Bang's stars, energy
-        // and Forge), awaited behind its draw. A tail behind an exhaust loop
-        // (Stoke, Fiend Fire) waits for that exhaust's walk below instead.
-        let pdr = if pdr.then_card_tail.follows_exhaust_walk() {
-            pdr
-        } else {
-            self.run_draw_then(pdr.then_card_tail);
-            // Ran: a later step that re-suspends must not carry it on.
-            PendingDrawResume {
-                then_card_tail: DrawThen::None,
-                ..pdr
-            }
-        };
-        // Likewise a `DiscardAndDraw`'s Sly auto-plays follow its draw.
-        if pdr.then_play_sly {
-            let sly = crate::card_effects::take_sly_owed_after_draw(self);
-            crate::card_effects::play_discarded_sly(self, &sly, None);
-            if self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        // The suspended draw is complete: run the awaited code that followed
-        // it in C#. A step whose own draw suspends hands the later steps on.
-        // First the rest of the exhaust walk whose Dark Embrace draw this was.
-        if pdr.then_block_unpowered > 0 {
-            crate::card_effects::gain_block_player_unpowered(self, pdr.then_block_unpowered);
-        }
-        if let Some(ctx) = pdr.then_relic_after_card_exhausted {
-            let _ = crate::relic_effects::dispatch_after_card_exhausted(self, &ctx);
-            crate::hooks::after_card_exhausted_card_listeners(
-                self,
-                Some(ctx.card_id),
-                ctx.card_uid,
-            );
-            let rest = PendingDrawResume {
-                then_block_unpowered: 0,
-                then_relic_after_card_exhausted: None,
-                ..pdr
-            };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        // Ran: a later step that re-suspends (Burning Pact's own draw) must
-        // not carry the walk's tail on, or it runs twice.
-        let pdr = PendingDrawResume {
-            then_block_unpowered: 0,
-            then_relic_after_card_exhausted: None,
-            ..pdr
-        };
-        // The exhausting card's own code after its exhaust loop (Fiend Fire's
-        // attack, FiendFire.cs:36-41; Stoke's cards): C# awaits every exhaust,
-        // the relic half above included, first (loadout Ironclad 6200
-        // v0.107.1: Fiend Fire killed before a parked Forgotten Soul rolled).
-        let pdr = if pdr.then_card_tail.follows_exhaust_walk() {
-            self.run_draw_then(pdr.then_card_tail);
-            // Ran: a later step that re-suspends must not carry it on.
-            let rest = PendingDrawResume {
-                then_card_tail: DrawThen::None,
-                ..pdr
-            };
-            // An owed exhaust suspended another draw and the tail parked on
-            // it again: everything after the card's `OnPlay` waits for it.
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-            rest
-        } else {
-            pdr
-        };
-        if pdr.then_gain_strength != 0 {
-            apply_post_choice_effect(
-                self,
-                Some(PostChoiceEffect::GainStrength(i32::from(
-                    pdr.then_gain_strength,
-                ))),
-            );
-        }
-        if pdr.then_pillage_loop {
-            self.pillage_draw_loop(true);
-            let rest = PendingDrawResume {
-                then_pillage_loop: false,
-                ..pdr
-            };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        if pdr.then_draw > 0 {
-            let _ = crate::cards::draw_via_state(self, pdr.then_draw);
-            let rest = PendingDrawResume {
-                then_pillage_loop: false,
-                then_draw: 0,
-                ..pdr
-            };
-            if self.carry_into_resuspended_draw(&rest) {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        if pdr.then_lose_max_hp_from_card > 0 {
-            if let Some(player_uid) = self.player.creature_uid {
-                let _ = self.creature_lose_max_hp_from(
-                    player_uid,
-                    i32::from(pdr.then_lose_max_hp_from_card),
-                    true,
-                );
-            }
-        }
-        if pdr.then_put_back_from_hand {
-            self.open_put_back_from_hand();
-            if self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        if pdr.then_auto_play_skill_from_hand {
-            self.open_auto_play_skill_from_hand();
-            if self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        if pdr.then_discard_from_hand > 0 {
-            crate::card_effects::request_discard_from_hand(
-                self,
-                usize::from(pdr.then_discard_from_hand),
-            );
-            if self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        // Thunderclap's later targets wait on the draw an earlier target's
-        // Vulnerable started (Vicious), the select inside it included.
-        if pdr.then_thunderclap_vulnerable != 0 {
-            self.thunderclap_vulnerable(pdr.then_thunderclap_vulnerable);
-            // Everything above has run; only the turn setup is still owed.
-            let rest = PendingDrawResume {
-                resume_turn_setup: pdr.resume_turn_setup,
-                turn_setup_side_fired: pdr.turn_setup_side_fired,
-                ..PendingDrawResume::default()
-            };
-            if self.carry_into_resuspended_draw(&rest) || self.pending_choice.is_some() {
-                return Some(StepResult::PendingChoice);
-            }
-        }
-        if pdr.resume_turn_setup {
-            // The suspended draw was the turn-start hand draw: run the
-            // remaining setup steps (after-energy hooks, side-turn-start, …).
-            return Some(crate::combat_loop::finish_player_turn_setup(
-                self,
-                pdr.turn_setup_side_fired,
-            ));
-        }
-        if self.pending_snecko_cost_randomize {
-            self.pending_snecko_cost_randomize = false;
-            self.snecko_randomize_hand_costs();
-        }
-        None
-    }
-
-    /// A resumed draw that took `own` suspended again: the cards it still owes
-    /// now come after whatever the new suspension draws first (a nested
-    /// draw's), so the waiting Scrape's cards move back by that much.
-    fn defer_scrape_behind_resuspension(
-        &self,
-        scrape: &mut ScrapeDiscardOwed,
-        own: &crate::cards::OwnDraw,
-    ) {
-        if let Some(again) = self.pending_draw_resume.as_ref() {
-            if scrape.waiting() {
-                scrape.defer_behind(again.remaining + again.outer_draw.remaining() - own.rest);
-            }
-        }
-    }
-
-    /// If the draw just driven suspended again (a fresh
-    /// [`Self::pending_draw_resume`]), hand it the continuations `pdr` still
-    /// owes and return `true`: they run once the new suspension resolves.
-    fn carry_into_resuspended_draw(&mut self, pdr: &PendingDrawResume) -> bool {
-        let Some(again) = self.pending_draw_resume.as_mut() else {
-            return false;
-        };
-        again.resume_turn_setup |= pdr.resume_turn_setup;
-        again.turn_setup_side_fired |= pdr.turn_setup_side_fired;
-        again.then_put_back_from_hand |= pdr.then_put_back_from_hand;
-        again.then_auto_play_skill_from_hand |= pdr.then_auto_play_skill_from_hand;
-        again.then_discard_from_hand = again.then_discard_from_hand.max(pdr.then_discard_from_hand);
-        again.then_draw += pdr.then_draw;
-        again.outer_draw = again
-            .outer_draw
-            .plus(pdr.outer_draw.remaining(), pdr.outer_draw.from_hand_draw());
-        again.then_pillage_loop |= pdr.then_pillage_loop;
-        again.then_lose_max_hp_from_card = again
-            .then_lose_max_hp_from_card
-            .saturating_add(pdr.then_lose_max_hp_from_card);
-        again.then_escape_plan_block = again
-            .then_escape_plan_block
-            .saturating_add(pdr.then_escape_plan_block);
-        again.then_gain_strength = again
-            .then_gain_strength
-            .saturating_add(pdr.then_gain_strength);
-        if pdr.then_scrape_discard.waiting() {
-            if !again.then_scrape_discard.waiting() {
-                again.then_scrape_discard.skip = pdr.then_scrape_discard.skip;
-                again.then_scrape_discard.take = pdr.then_scrape_discard.take;
-            }
-            let cards = pdr.then_scrape_discard.cards();
-            again.then_scrape_discard.push_cards(&cards);
-            again.then_scrape_discard.owed |= pdr.then_scrape_discard.owed;
-            again.then_scrape_discard.retain |= pdr.then_scrape_discard.retain;
-        }
-        again.then_play_sly |= pdr.then_play_sly;
-        // The exhaust-walk tail is not merged: a re-suspension carries it only
-        // when the draw that re-suspended is the one that still owes it.
-        if again.then_relic_after_card_exhausted.is_none() {
-            again.then_relic_after_card_exhausted = pdr.then_relic_after_card_exhausted;
-            again.then_block_unpowered += pdr.then_block_unpowered;
-        }
-        if again.then_after_drawn.is_none() {
-            again.then_after_drawn = pdr.then_after_drawn;
-        }
-        again.then_thunderclap_vulnerable |= pdr.then_thunderclap_vulnerable;
-        // The card that owns the tail awaits this whole draw, nested draws
-        // included; a nested draw carries no card tail of its own here.
-        if again.then_card_tail == DrawThen::None {
-            again.then_card_tail = pdr.then_card_tail;
-        }
-        true
+        self.request_card_choice(
+            ChoiceKind::PutBack,
+            options,
+            1,
+            1,
+            false,
+            ChoiceOrigin::card(card, SelectMode::FromHand, PromptKey::Own),
+        );
     }
 
     /// The arena-id bit mask of Thunderclap's Vulnerable targets: the living
@@ -12266,34 +12040,69 @@ fn drink_potion_capturing(
 /// `combat_loop::begin_action_capture`, or by an enemy-side replay rerunning
 /// it from its snapshot), then end the capture: a select a blocking listener
 /// draw opened inside the action becomes the state the player sees.
+///
+/// Under the frame drive the scope is a [`exec::Frame::ReplayScope`] (Phase
+/// 2.5, plan §3.1.4): the action is an unconverted body that runs whole in
+/// one step ([`captured_action_body`]), and the capture's end is the next
+/// ([`captured_action_finish`]).
 pub(crate) fn run_captured_action(state: &mut CombatState, action: &CapturedAction) -> StepResult {
+    if state.host.drive.frames() {
+        return exec::replay_scope_framed(state, action.clone());
+    }
+    let result = captured_action_body(state, action);
+    captured_action_finish(state, action, result)
+}
+
+/// The body of a captured action (`ReplayScope` stage `Body`): the action
+/// itself, its dormant capture armed.
+pub(crate) fn captured_action_body(state: &mut CombatState, action: &CapturedAction) -> StepResult {
     match action {
         CapturedAction::PlayCard { hand_index, target } => {
-            crate::combat_loop::play_card_captured(state, *hand_index, *target)
+            crate::combat_loop::play_card_captured_body(state, *hand_index, *target)
         }
         CapturedAction::DrinkPotion { potion_slot, target, ally } => {
-            let result = drink_potion(state, *potion_slot, *target, *ally);
-            crate::combat_loop::finish_action_capture(state, result)
+            drink_potion(state, *potion_slot, *target, *ally)
         }
         CapturedAction::ResolveChoice { selection, atomic: false } => {
             let result = resolve_choice_action(state, selection, /*flush_played=*/ true);
-            let result = end_combat_after_pick(state, result);
-            crate::combat_loop::finish_action_capture(state, result)
+            end_combat_after_pick(state, result)
         }
+        CapturedAction::EndTurn => crate::combat_loop::end_turn_player_side(state),
         CapturedAction::ResolveChoice { selection, atomic: true } => {
-            let result = match state.pending_choice.take() {
+            match state.pending_choice.take() {
                 Some(pc) => {
                     let result = resolve_choice_atomic(state, pc, selection, /*flush_played=*/ true);
                     end_combat_after_pick(state, result)
                 }
                 None => StepResult::Advanced,
-            };
+            }
+        }
+    }
+}
+
+/// The end of a captured action's scope (`ReplayScope` stage `Finish`): a
+/// select a listener draw opened inside the body becomes the state the
+/// player sees, then the play's or the atomic pick's surfacing.
+pub(crate) fn captured_action_finish(
+    state: &mut CombatState,
+    action: &CapturedAction,
+    result: StepResult,
+) -> StepResult {
+    match action {
+        CapturedAction::PlayCard { .. } => {
+            crate::combat_loop::play_card_captured_finish(state, result)
+        }
+        CapturedAction::DrinkPotion { .. } | CapturedAction::ResolveChoice { atomic: false, .. } => {
+            crate::combat_loop::finish_action_capture(state, result)
+        }
+        CapturedAction::ResolveChoice { atomic: true, .. } => {
             let result = crate::combat_loop::finish_action_capture(state, result);
             if surface_parked_hook_choice(state) {
                 return StepResult::PendingChoice;
             }
             result
         }
+        CapturedAction::EndTurn => crate::combat_loop::end_turn_player_side_finish(state, result),
     }
 }
 
@@ -12629,25 +12438,25 @@ fn resume_suspended_end_turn(state: &mut CombatState) -> Option<StepResult> {
         EndTurnResume::AfterBeforeTurnEnd => Some(
             crate::combat_loop::resume_end_turn_after_before_turn_end(state),
         ),
-        EndTurnResume::AfterTurnEndPowers => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_powers(state),
-        ),
-        EndTurnResume::AfterTurnEndRelics => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_relics(state),
-        ),
-        EndTurnResume::AfterTurnEndWalk => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_walk(state),
-        ),
-        EndTurnResume::AfterTurnEndLate => Some(
-            crate::combat_loop::resume_end_turn_after_turn_end_late(state),
-        ),
-        EndTurnResume::BeforeFlush => Some(crate::combat_loop::resume_end_turn_before_flush(state)),
-        EndTurnResume::TurnEndInHand { remaining } => Some(
-            crate::combat_loop::resume_end_turn_in_hand(state, remaining, None),
-        ),
-        EndTurnResume::QueuedTurnEndCards { current, remaining } => Some(
-            crate::combat_loop::resume_end_turn_in_hand(state, remaining, Some(current)),
-        ),
+        // Phase two's pause points: the rest of its body, then the chain on
+        // from the enemy side (`Frame::Turn { resume }` under the frame drive).
+        at @ (EndTurnResume::AfterTurnEndPowers
+        | EndTurnResume::AfterTurnEndRelics
+        | EndTurnResume::AfterTurnEndWalk
+        | EndTurnResume::AfterTurnEndLate
+        | EndTurnResume::BeforeFlush
+        | EndTurnResume::TurnEndInHand { .. }
+        | EndTurnResume::QueuedTurnEndCards { .. }) => {
+            Some(crate::combat_loop::resume_end_turn_phase_two(state, at))
+        }
+        // The turn start's pause points have their own slots and are never
+        // parked here; route them like those slots do.
+        at @ (EndTurnResume::TurnSetup
+        | EndTurnResume::HandDraw { .. }
+        | EndTurnResume::FinishSetup { .. }
+        | EndTurnResume::RelicHandDraw { .. }) => {
+            Some(crate::combat_loop::resume_player_turn_start(state, at))
+        }
     }
 }
 
@@ -13074,10 +12883,15 @@ fn resolve_choice_atomic(
                 state.pending_hand_draw_resume = Some((draw_count, deferred_arms, side_fired));
                 return StepResult::PendingChoice;
             }
-            if deferred_arms != 0 {
-                crate::hooks::dispatch_deferred_before_hand_draw_powers(state, deferred_arms);
-            }
-            return crate::combat_loop::resume_after_foregone_select(state, draw_count, side_fired);
+            // The rest of the turn start (`Frame::Turn` under the frame drive).
+            return crate::combat_loop::resume_player_turn_start(
+                state,
+                EndTurnResume::HandDraw {
+                    draw_count,
+                    deferred_arms,
+                    side_fired,
+                },
+            );
         }
         // GH #369: the same suspension one stage later — a relic's
         // `before_hand_draw` select (Toolbox). The chosen card has just been
@@ -13117,8 +12931,14 @@ fn resolve_choice_atomic(
                         }
                     }
                 }
-                return crate::combat_loop::resume_before_hand_draw_relics(
-                    state, draw_count, next_relic, side_fired,
+                // The rest of the turn start (`Frame::Turn` under the frame drive).
+                return crate::combat_loop::resume_player_turn_start(
+                    state,
+                    EndTurnResume::RelicHandDraw {
+                        draw_count,
+                        next_relic,
+                        side_fired,
+                    },
                 );
             }
         }
@@ -13210,7 +13030,7 @@ fn resolve_choice_atomic(
     // resolution.
     if state.pending_turn_setup_resume && state.pending_choice.is_none() {
         state.pending_turn_setup_resume = false;
-        return crate::combat_loop::continue_player_turn_setup(state);
+        return crate::combat_loop::resume_player_turn_start(state, EndTurnResume::TurnSetup);
     }
     // Deferred `Hook.AfterPotionUsed` (C# `PotionModel.OnUseWrapper`,
     // PotionModel.cs:291-342): the potion whose `OnUse` surfaced this choice
@@ -13303,11 +13123,21 @@ fn resolve_choice_atomic(
     // Catastrophe loop moves on. Resume it — and its deferred tail — before
     // the auto-play finish below (Regent full seed 2902, v0.111.0: the
     // Catastrophe pick and the Decisions exhaust ran ahead of Anointed).
+    // When the parked play holds its own suspended draw (`inner_draw`), the
+    // draw in the slot is not the auto-played card's but the one BEHIND it:
+    // a Thinking Ahead whose draw took a Pommel Strike that Hellraiser
+    // auto-played, the Pommel Strike's draw reshuffling into the pick. C#
+    // finishes the Pommel Strike (its draw, its move to discard) before
+    // Thinking Ahead's draw returns into its put-back (cs_repro track F2);
+    // the auto-play arm below resumes that outer draw after the play.
     if state.pending_choice.is_none()
-        && state.pending_autoplay_resume.is_some()
         && state
-            .pending_draw_resume
-            .is_some_and(|p| p.then_auto_play_skill_from_hand || p.then_put_back_from_hand)
+            .pending_autoplay_resume
+            .as_ref()
+            .is_some_and(|r| r.inner_draw.is_none())
+        && state.pending_draw_resume.is_some_and(|p| {
+            p.then_auto_play_skill_from_hand || p.then_put_back_from_hand.is_some()
+        })
     {
         let pdr = state
             .pending_draw_resume
@@ -13436,8 +13266,13 @@ fn resolve_choice_atomic(
                 if let Some((draw_count, next_relic, side_fired)) =
                     state.pending_relic_hand_draw_resume.take()
                 {
-                    return crate::combat_loop::resume_before_hand_draw_relics(
-                        state, draw_count, next_relic, side_fired,
+                    return crate::combat_loop::resume_player_turn_start(
+                        state,
+                        EndTurnResume::RelicHandDraw {
+                            draw_count,
+                            next_relic,
+                            side_fired,
+                        },
                     );
                 }
             }
@@ -19253,7 +19088,7 @@ mod tests {
             "default pending_wlp_retain_resume"
         );
         assert!(s.last_added_card.is_none(), "default last_added_card");
-        assert!(s.active_attack.is_none(), "default active_attack");
+        assert!(s.active_attack().is_none(), "default active_attack");
         assert!(s.master_deck.is_empty(), "default master_deck empty");
         assert!(s.allies.is_empty(), "default allies empty");
         assert!(s.enemy_uids.is_empty(), "default enemy_uids empty");
@@ -21924,6 +21759,7 @@ mod tests {
     ) -> PendingChoice {
         PendingChoice {
             kind,
+            origin: ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id,
                 upgraded: false,
@@ -22051,6 +21887,7 @@ mod tests {
             .collect();
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDiscardToHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options,
             min_select: min,
             max_select: max,
@@ -22465,6 +22302,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::ExhaustFromHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -22489,6 +22327,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::ExhaustFromHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -22513,6 +22352,7 @@ mod tests {
         let mut s = live_combat();
         let pc = PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::Wound,
                 upgraded: false,
@@ -23629,6 +23469,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::PutBack,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: vec![mk_opt(1), mk_opt(2), mk_opt(3)],
                 min_select: 1,
                 max_select: 1,
@@ -23674,6 +23515,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 2,
                 max_select: 2,
@@ -23701,6 +23543,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 1,
                 max_select: 3,
@@ -23724,6 +23567,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 0,
                 max_select: 2,
@@ -23752,6 +23596,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts.clone(),
                 min_select: 2,
                 max_select: 2,
@@ -23779,6 +23624,7 @@ mod tests {
         let s = CombatState {
             pending_choice: Some(PendingChoice {
                 kind: ChoiceKind::CardSelect,
+                origin: crate::ChoiceOrigin::LEGACY,
                 options: opts,
                 min_select: 1,
                 max_select: 3,
@@ -23820,6 +23666,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2), mk_opt(u3)],
             min_select: 1,
             max_select: 1,
@@ -23867,6 +23714,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -23901,6 +23749,7 @@ mod tests {
         };
         let mk_choice = |uid| PendingChoice {
             kind: ChoiceKind::AddFromDrawToHand,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(uid)],
             min_select: 1,
             max_select: 1,
@@ -23962,6 +23811,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24015,6 +23865,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::AddFromDrawByType,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24059,6 +23910,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::ForegoneConclusionFromDraw,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24108,6 +23960,7 @@ mod tests {
         };
         s.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![mk_opt(u1), mk_opt(u2)],
             min_select: 1,
             max_select: 1,
@@ -24887,17 +24740,15 @@ mod tests {
         let target_uid = CreatureUid::new(1).expect("non-zero");
         state.begin_attack(None, Some(target_uid));
         let attack = state.active_attack().expect("frame pushed");
-        assert_eq!(attack.target, Some(target_uid));
-        assert!(attack.results.is_empty());
+        assert_eq!(attack.results_len, 0);
 
-        // No-op while a frame exists but we record nothing yet —
-        // confirm the borrow above didn't drop.
         state.record_attack_hit(target_uid, 3, 2);
         let attack = state.active_attack().expect("frame still present");
-        assert_eq!(attack.results.len(), 1);
-        assert_eq!(attack.results[0].target, target_uid);
-        assert_eq!(attack.results[0].blocked, 3);
-        assert_eq!(attack.results[0].hp_loss, 2);
+        assert_eq!(attack.results_len, 1);
+        let r = attack.last_result.expect("one result");
+        assert_eq!(r.target, target_uid);
+        assert_eq!(r.blocked, 3);
+        assert_eq!(r.hp_loss, 2);
 
         state.end_attack();
         assert!(state.active_attack().is_none(), "frame cleared");
@@ -25781,7 +25632,14 @@ mod tests {
                 source_pile: None,
             })
             .collect();
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 1, 250, false);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            250,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         let pc = state.pending_choice.as_ref().expect("choice opened");
         assert_eq!(pc.options.len(), 255, "truncated to u8 index space");
         assert_eq!(
@@ -25807,7 +25665,14 @@ mod tests {
                 source_pile: None,
             })
             .collect();
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, true);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         let pc = state.pending_choice.as_ref().expect("choice opened");
         assert_eq!(pc.options.len(), 255);
         assert_eq!(pc.max_select, 1);
@@ -25846,7 +25711,14 @@ mod tests {
             card_uid: None,
             source_pile: None,
         }];
-        state.request_card_choice(ChoiceKind::CardSelect, opts, 0, 1, true);
+        state.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            0,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(
             state.pending_choice.is_none(),
             "no select may surface once combat is ending (C# IsEnding guard)"

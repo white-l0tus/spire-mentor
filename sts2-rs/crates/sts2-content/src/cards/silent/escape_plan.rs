@@ -27,18 +27,18 @@ pub(crate) fn play_escape_plan(state: &mut CombatState, _t: Option<CreatureUid>)
             return EffectResult::Resolved;
         }
     }
+    // The rest of `OnPlay` is the card-body segment the suspended draw's
+    // resume runs too. C# `cardModel.Type == CardType.Skill`: a drawn Quest
+    // card is `CardType.Quest` and grants nothing (act23 Silent:1017: drawing
+    // Byrdonis Egg granted block while Quest was folded into Skill).
     if let Some(drawn) = state.last_drawn_card {
-        let idx = drawn.0.get() as usize - 1;
-        // C# `cardModel.Type == CardType.Skill`: a drawn Quest card is
-        // `CardType.Quest` and grants nothing (act23 Silent:1017: drawing
-        // Byrdonis Egg granted block while Quest was folded into Skill).
-        let is_skill = state
-            .cards
-            .get(idx)
-            .is_some_and(|c| c.card_type == CardType::Skill);
-        if is_skill {
-            gain_block_player(state, current_card_block(state));
-        }
+        let returned = i32::try_from(drawn.0.get()).unwrap_or(0);
+        sts2_core::exec::card_body(
+            state,
+            sts2_core::exec::BodySeg::EscapePlanBlock,
+            sts2_core::exec::BodySeg::LIVE_BLOCK,
+            returned,
+        );
     }
     EffectResult::Resolved
 }

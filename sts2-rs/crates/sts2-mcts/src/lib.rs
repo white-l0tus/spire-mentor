@@ -8588,9 +8588,8 @@ mod tests {
                 pending_autoplay_resume: None,
                 autoplay_inline_resolve: false,
                 vakuu_selector: false,
-                interactive_turn_start_picks: false,
-                defer_side_turn_start_on_pick: false,
-                host_test_mode: false,
+                host: sts2_core::HostProfile::GAME,
+                exec: sts2_core::exec::ExecStack::new(),
                 pending_curse_choice: None,
                 pending_potion_hook_resume: None,
                 pending_enemy_exec_resume: None,
@@ -8616,13 +8615,14 @@ mod tests {
                 total_floor: 0,
                 game_mode: sts2_core::GameMode::Standard,
                 dominion: None,
-                active_attack: None,
+                attacks: Default::default(),
                 energy_wasted: 0,
                 cards_drawn: 0,
                 pending_run_gold_loss: 0,
                 last_drawn_card: None,
                 enemy_turn_end_last_participant: None,
                 ended_at_enemy_turn_end: false,
+                obs_shadow: Default::default(),
             };
             let r0 = start_combat(&mut state);
             assert_eq!(r0, StepResult::Advanced);
@@ -8883,9 +8883,8 @@ mod tests {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: sts2_core::HostProfile::GAME,
+            exec: sts2_core::exec::ExecStack::new(),
             pending_curse_choice: None,
             pending_potion_hook_resume: None,
             pending_enemy_exec_resume: None,
@@ -8911,13 +8910,14 @@ mod tests {
             total_floor: 0,
             game_mode: sts2_core::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: Default::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         assert_eq!(start_combat(&mut state), StepResult::Advanced);
         assert_eq!(start_player_turn(&mut state), StepResult::Advanced);
@@ -8934,6 +8934,7 @@ mod tests {
         };
         state.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::PutBack,
+            origin: sts2_core::ChoiceOrigin::LEGACY,
             options: vec![
                 mk_opt(strike_uid, CardId::StrikeIronclad),
                 mk_opt(curse_uid, CardId::AscendersBane),
@@ -9254,9 +9255,8 @@ mod tests {
                 pending_autoplay_resume: None,
                 autoplay_inline_resolve: false,
                 vakuu_selector: false,
-                interactive_turn_start_picks: false,
-                defer_side_turn_start_on_pick: false,
-                host_test_mode: false,
+                host: sts2_core::HostProfile::GAME,
+                exec: sts2_core::exec::ExecStack::new(),
                 pending_curse_choice: None,
                 pending_potion_hook_resume: None,
                 pending_enemy_exec_resume: None,
@@ -9282,13 +9282,14 @@ mod tests {
                 total_floor: 0,
                 game_mode: sts2_core::GameMode::Standard,
                 dominion: None,
-                active_attack: None,
+                attacks: Default::default(),
                 energy_wasted: 0,
                 cards_drawn: 0,
                 pending_run_gold_loss: 0,
                 last_drawn_card: None,
                 enemy_turn_end_last_participant: None,
                 ended_at_enemy_turn_end: false,
+                obs_shadow: Default::default(),
             };
             assert_eq!(start_combat(&mut state), StepResult::Advanced);
             assert_eq!(start_player_turn(&mut state), StepResult::Advanced);
@@ -9462,9 +9463,8 @@ mod tests {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: sts2_core::HostProfile::GAME,
+            exec: sts2_core::exec::ExecStack::new(),
             pending_curse_choice: None,
             pending_potion_hook_resume: None,
             pending_enemy_exec_resume: None,
@@ -9490,13 +9490,14 @@ mod tests {
             total_floor: 0,
             game_mode: sts2_core::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: Default::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         assert_eq!(start_combat(&mut state), StepResult::Advanced);
         assert_eq!(start_player_turn(&mut state), StepResult::Advanced);
@@ -9650,9 +9651,8 @@ mod tests {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: sts2_core::HostProfile::GAME,
+            exec: sts2_core::exec::ExecStack::new(),
             pending_curse_choice: None,
             pending_potion_hook_resume: None,
             pending_enemy_exec_resume: None,
@@ -9678,13 +9678,14 @@ mod tests {
             total_floor: 0,
             game_mode: sts2_core::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: Default::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         };
         let r0 = start_combat(&mut state);
         assert_eq!(r0, StepResult::Advanced);
@@ -11330,7 +11331,10 @@ mod tests {
             options,
             min_select: 1,
             max_select: 1,
-            ..PendingChoice::default()
+            origin: sts2_core::ChoiceOrigin::LEGACY,
+            can_skip: false,
+            post_effect: None,
+            picked: Default::default(),
         });
         let actions = (0..3u8)
             .map(|i| Action::ResolveChoice {
@@ -13484,9 +13488,8 @@ mod tests {
             pending_autoplay_resume: None,
             autoplay_inline_resolve: false,
             vakuu_selector: false,
-            interactive_turn_start_picks: false,
-            defer_side_turn_start_on_pick: false,
-            host_test_mode: false,
+            host: sts2_core::HostProfile::GAME,
+            exec: sts2_core::exec::ExecStack::new(),
             pending_curse_choice: None,
             pending_potion_hook_resume: None,
             pending_enemy_exec_resume: None,
@@ -13512,13 +13515,14 @@ mod tests {
             total_floor: 0,
             game_mode: sts2_core::GameMode::Standard,
             dominion: None,
-            active_attack: None,
+            attacks: Default::default(),
             energy_wasted: 0,
             cards_drawn: 0,
             pending_run_gold_loss: 0,
             last_drawn_card: None,
             enemy_turn_end_last_participant: None,
             ended_at_enemy_turn_end: false,
+            obs_shadow: Default::default(),
         }
     }
 

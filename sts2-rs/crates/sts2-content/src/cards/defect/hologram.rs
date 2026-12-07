@@ -59,6 +59,12 @@ pub(crate) fn play_hologram(state: &mut CombatState, _t: Option<CreatureUid>) ->
                 1,
                 1,
                 false,
+                // `Hologram.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Hologram,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

@@ -62,6 +62,12 @@ pub(crate) fn play_graveblast(
                 1,
                 1,
                 false,
+                // `Graveblast.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Graveblast,
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

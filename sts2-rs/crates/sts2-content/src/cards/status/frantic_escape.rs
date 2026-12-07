@@ -19,6 +19,7 @@ use super::prelude::*;
 /// instance is exact). Was a `sts2-rs-kqpz` marker; bodied under
 /// `sts2-rs-ytgbq` (coverage-sweep `encounter:THE_INSATIABLE_BOSS`
 /// powers[0].amount cs=4 rs=3 on the first FRANTIC_ESCAPE play).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_frantic_escape(
     state: &mut CombatState,
     _t: Option<CreatureUid>,

@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::hdr;
@@ -202,7 +201,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
             n += 1;
             if n.is_multiple_of(args.stride.max(1)) {
                 let c0 = rm.combat.clone().expect("fight");
-                let g = Globals::save();
                 let ctx =
                     json!({"seed": seed, "steps": steps, "floor": f.frame.header[hdr::FLOOR]});
                 for w in 0..args.walks {
@@ -216,7 +214,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model) -> Value {
                         &mut t,
                         &ctx,
                     );
-                    g.restore();
                 }
             }
         }

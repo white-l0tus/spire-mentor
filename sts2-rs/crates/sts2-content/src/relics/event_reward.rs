@@ -5579,7 +5579,14 @@ mod tests {
             card_uid: None,
             source_pile: None,
         }];
-        assert!(rs.request_card_choice(sts2_core::ChoiceKind::CardSelect, opts, 1, 1, false));
+        assert!(rs.request_card_choice(
+            sts2_core::ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            sts2_core::ChoiceOrigin::LEGACY,
+        ));
         // PaelsTooth resolver must not consume it.
         assert!(!rs.resolve_paels_tooth_stash(&[0]));
         assert!(rs.pending_choice.is_some(), "unrelated prompt left intact");

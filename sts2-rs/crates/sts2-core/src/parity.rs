@@ -488,6 +488,7 @@ mod tests {
     fn combat_state_to_bridge_state_short_circuits_on_pending_choice() {
         let pc = PendingChoice {
             kind: crate::ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![ChoiceOption {
                 card_id: crate::cards::CardId::StrikeIronclad,
                 upgraded: false,

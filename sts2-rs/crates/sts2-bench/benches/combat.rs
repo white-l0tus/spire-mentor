@@ -153,9 +153,8 @@ fn make_cultist_combat(seed: u64) -> CombatState {
         pending_autoplay_resume: None,
         autoplay_inline_resolve: false,
         vakuu_selector: false,
-        interactive_turn_start_picks: false,
-        defer_side_turn_start_on_pick: false,
-        host_test_mode: false,
+        host: sts2_core::HostProfile::GAME,
+        exec: sts2_core::exec::ExecStack::new(),
         pending_curse_choice: None,
         pending_potion_hook_resume: None,
         pending_enemy_exec_resume: None,
@@ -181,13 +180,14 @@ fn make_cultist_combat(seed: u64) -> CombatState {
         total_floor: 0,
         game_mode: sts2_core::GameMode::Standard,
         dominion: None,
-        active_attack: None,
+        attacks: Default::default(),
         energy_wasted: 0,
         cards_drawn: 0,
         pending_run_gold_loss: 0,
         last_drawn_card: None,
         enemy_turn_end_last_participant: None,
         ended_at_enemy_turn_end: false,
+        obs_shadow: Default::default(),
     };
 
     // Walk the setup → PlayerTurnStart → PlayerPlayPhase prologue once

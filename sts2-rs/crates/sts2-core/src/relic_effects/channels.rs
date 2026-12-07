@@ -1098,7 +1098,11 @@ relic_hook_channel!(
     lookup_modify_damage_multiplicative,
     listeners_modify_damage_multiplicative,
     is_empty_modify_damage_multiplicative,
-    fn(&CombatState, ctx: &crate::hooks::DamageCtx) -> crate::hooks::DamageMul
+    fn(
+        &CombatState,
+        ctx: &crate::hooks::DamageCtx,
+        src: crate::calc::CardSource,
+    ) -> crate::hooks::DamageMul
 );
 
 relic_hook_channel!(
@@ -1869,6 +1873,7 @@ pub(crate) fn relic_guarded_channel_live(state: &CombatState, channel: GuardedCh
 /// path, a guard declared on the wrong kind and a gate on the wrong channel
 /// included.
 #[inline]
+#[cfg_attr(feature = "hook-trace", track_caller)]
 pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
     state: &mut CombatState,
     live: bool,
@@ -1876,6 +1881,11 @@ pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
     dispatch: impl FnOnce(&mut CombatState) -> R,
 ) -> R {
     if live {
+        #[cfg(feature = "hook-trace")]
+        let _trace = {
+            let at = std::panic::Location::caller();
+            crate::hook_trace::enter("relic", || format!("{}:{}", at.file(), at.line()))
+        };
         return dispatch(state);
     }
     #[cfg(debug_assertions)]
@@ -1906,6 +1916,7 @@ pub(crate) fn dispatch_if_live<R: PartialEq + std::fmt::Debug>(
 /// [`dispatch_if_live`] for read-only dispatches (the folds). Debug builds
 /// run a skipped `dispatch` and assert it answers `identity`.
 #[inline]
+#[cfg_attr(feature = "hook-trace", track_caller)]
 pub(crate) fn fold_if_live<R: PartialEq + std::fmt::Debug>(
     state: &CombatState,
     live: bool,
@@ -1913,6 +1924,11 @@ pub(crate) fn fold_if_live<R: PartialEq + std::fmt::Debug>(
     dispatch: impl FnOnce(&CombatState) -> R,
 ) -> R {
     if live {
+        #[cfg(feature = "hook-trace")]
+        let _trace = {
+            let at = std::panic::Location::caller();
+            crate::hook_trace::enter("relic", || format!("{}:{}", at.file(), at.line()))
+        };
         return dispatch(state);
     }
     #[cfg(debug_assertions)]
@@ -3801,6 +3817,17 @@ pub fn dispatch_modify_damage_multiplicative(
     state: &CombatState,
     ctx: &crate::hooks::DamageCtx,
 ) -> crate::hooks::DamageMul {
+    dispatch_modify_damage_multiplicative_src(state, ctx, crate::calc::CardSource::Resolving)
+}
+
+/// [`dispatch_modify_damage_multiplicative`] with the hit's card source `src`
+/// handed to every listener (Pen Nib reads it). The calc kernel's damage fold
+/// calls this; the source-less form above is the legacy implicit source.
+pub fn dispatch_modify_damage_multiplicative_src(
+    state: &CombatState,
+    ctx: &crate::hooks::DamageCtx,
+    src: crate::calc::CardSource,
+) -> crate::hooks::DamageMul {
     if is_empty_modify_damage_multiplicative() {
         return crate::hooks::DamageMul::ONE;
     }
@@ -3816,7 +3843,7 @@ pub fn dispatch_modify_damage_multiplicative(
         OwnedChannel::ModifyDamageMultiplicative,
         state,
     ) {
-        acc = acc.compose(f(state, ctx));
+        acc = acc.compose(f(state, ctx, src));
     }
     acc
 }

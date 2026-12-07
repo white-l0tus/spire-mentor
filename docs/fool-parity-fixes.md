@@ -906,6 +906,32 @@ C# 행동과 해당 프레임의 관측값은 어댑터의 `tests/data/vast_v160
 
 이름 대조 허용 목록은 51개에서 36개로 줄었다. 남은 이름 중 소환 카드 8장과 강령의 극의는 C# `V22`(형식 22·28·29) 경로에서만 쓰여 형식 27과 무관하다. 난타·화력 증폭·파괴, 반사, 포석, 종이 베기, 고동치는 잔여물, 악마의 혓바닥, 공격성, 어둠의 포옹, 백년퍼즐은 `V29` 전용이다. 종이 핰과 쇠락은 엔진 피해 훅이 계산하고, 다리 걸기는 일반 `WeakPower` 경로로 계산해 값이 같다.
 
+## 2026-12-06 · 패턴 H 선택 출처 4건 (코드 대조로 발견, 관측 프레임 0)
+
+Phase 1.8에서 `PendingChoice::origin`(C# 호스트의 `SelectInfo`)을 필수화하면서, 어댑터가 추론하던 선택 출처를 C# v0.114.0 디컴파일의 `CardSelectCmd` 호출과 대조했다. 직전 커밋(`feat(core): require ChoiceOrigin on every PendingChoice`)은 옛 추론 값을 그대로 남겼고, 이 수정이 C# 값으로 바꾼다. **재현 시드는 없다.** 코드 대조로만 찾았고, 어댑터 테스트(선택 프롬프트 4,576개), 골든 10런 7871프레임, 무작위 플레이 6,000런(276,273스텝, 선택 프롬프트 1,755개)의 신구 대조에서 이 경우는 한 번도 나오지 않아 관측된 프레임 차이는 0이다. 선택 설명 레코드(`SelectPrompt`)의 ID와 특징 0–6·12–15만 바뀐다.
+
+| 대상 | 수정 전 (옛 추론) | 수정 후 (C# 근거) |
+| --- | --- | --- |
+| 정화 | 손패 선택(특징 12), `TO_EXHAUST`, ID 정화 | `FromCombatPile`(특징 13), `TO_EXHAUST`, 출처 인자 없음이라 ID는 사용 중인 포션 또는 0 (`Cleanse.cs:33`) |
+| 강령회 | 자기 안내(특징 6), ID 강령회 | `TO_TRANSFORM`(특징 0), 출처 인자 없음 (`Seance.cs:28`) |
+| 선조의 망치 | 생성 카드 화면(특징 15), 안내 없음, ID는 포션 또는 0 | `FromHand`(특징 12), 자기 안내(특징 6), ID 선조의 망치 (`HeirloomHammer.cs:33`) |
+| 따뜻한 장갑(독재와 동시 보유) | ID 독재 | ID 따뜻한 장갑 (`ToastyMittens.cs:38`, `source: this`) |
+
+수정 위치는 `sts2-content`의 `cards/necrobinder/cleanse.rs`, `cards/necrobinder/seance.rs`, `cards/regent/heirloom_hammer.rs`, `relics/shop_event.rs`(따뜻한 장갑)와, 턴 시작 훅 선택을 주입하는 `sts2-alphadefect/src/backend.rs`다. 정책 선택이 바뀌는지는 측정하지 않았다. 앞의 세 장은 풀 카드가 아니고, 네 번째는 두 효과를 함께 가질 때만 생긴다. 시드 증거가 나오면 이 절에 덧붙인다.
+
+## 2026-12-07 · C# 재현 트랙 (실엔진 차분 하네스)
+
+Phase 3 완료 감사가 C# 대조로 넘긴 항목을 **C# v0.114.0 실엔진**(`AlphaDefect-Public/engine/Sts2Headless` + `sts2.dll`, AlphaDefect 호스트)으로 직접 돌려 확정했다. 게임 시드가 아니라 같은 시나리오 JSON(손패·뽑을 카드 더미·버린 카드 더미·파워·유물·구체, `RunRngSet.MockRng`로 고정한 `Shuffle`·`CombatCardSelection`·`CombatTargets` 시드, 카드 태그 기준 선택 정책)을 C#과 Rust에 넣어 선택 순서와 최종 상태를 비교했다. C# 쪽은 `Sts2Headless`의 스크래치 사본에 `repro` 모드를 더한 것이고, Rust 쪽은 같은 형식을 읽는 임시 테스트다(둘 다 저장소에 넣지 않았다). 무작위 시나리오 대조 결과와 하네스는 `experiments/parity/cs_repro_track_20261207.md`에 있다.
+
+| ID | 재현 입력 (첫 분기) | C# 값 / 수정 전 Rust | 수정 위치 | 수정 후 확인 |
+| --- | --- | --- | --- | --- |
+| CR-1 | 사일런트, 손패 탈출구, 뽑을 카드 더미 [멍함], 버린 카드 더미 [타격, 수비], 책략·순회. 탈출구의 드로우가 멍함을 뽑고 순회 드로우가 재셔플로 책략 선택을 연다(타격 선택) | C# 방어도 0(`CardPileCmd.Draw`가 멍함을 반환) / Rust 3(재개된 순회 드로우의 수비로 판정) | `draw_resume.rs` `AfterCardDrawnWalk`·`OuterDraw` 단계: 기다리는 드로우의 반환 카드 복원 | `cs_repro_track.rs` `escape_plan_tests_its_own_card_behind_a_listener_draw` |
+| CR-2 | 사일런트, 손패 미래 예지·타격, 뽑을 카드 더미 [수비, 폼멜 타격], 버린 카드 더미 [무력화, 탈출구], 책략·지옥검무. 미래 예지 드로우의 폼멜 타격을 지옥검무가 자동 사용하고 그 드로우가 책략 선택을 연다(무력화 선택) | C# 폼멜 타격이 탈출구를 뽑고 버린 더미로 간 뒤 되돌리기 선택(선택지 4장) / Rust 되돌리기 선택을 먼저 열어 선택지 3장, 탈출구는 그 뒤 | `lib.rs` 선택 응답: 자동 사용 재개가 자기 드로우(`inner_draw`)를 가진 경우 슬롯의 드로우 재개를 자동 사용보다 먼저 돌리지 않음 | `a_hellraiser_play_inside_a_draw_finishes_before_the_drawing_cards_tail` |
+| CR-3 | 사일런트, 손패 갈취, 뽑을 카드 더미 [타격, 멍함], 버린 카드 더미 [언터처블, 예비, 플릭플랙], 책략·순회. 순회 드로우가 재셔플(예비 선택) 후 플릭플랙을 뽑음 | C# 갈취가 멍함에서 반복 종료, 언터처블은 뽑을 카드 더미에 남음 / Rust 플릭플랙(공격)으로 판정해 언터처블까지 뽑음 | CR-1과 같은 위치(갈취는 재개 후 `last_drawn_card`를 읽는다) | `pillage_stops_on_its_own_card_behind_a_listener_draw` |
+| CR-4 | 디펙트, 깨작이 2마리(체력 3), 번개 구체 1, 그렘린 뿔, 책략, 손패 [멍함], 버린 카드 더미 [멍함, 타격]. 턴 종료 번개 패시브가 처치하고 그렘린 뿔 드로우가 책략 선택을 연다 | C# 선택이 `DoTurnEnd` 안에서 열림(손패 멍함, 쓰러진 적 잔류, 에너지 1), 이후 멍함 2장 모두 소멸 / Rust 턴 종료 단계를 마친 뒤 선택이 열려 휘발성 소멸이 지나감(소멸 1장, 멍함 1장이 다음 턴 손패) | `combat_loop.rs` `end_turn_dispatch`: 행동 포획을 `CapturedAction::EndTurn`(턴 종료 1·2단계)에도 적용. 감사 A-1 4번(턴 종료 구간 처치)의 해소. 처치만 포획하고 턴 종료 피격의 백년퍼즐 드로우는 기존 경로 유지(오라클 003166 · 569 보존) | `a_turn_end_kill_opens_gremlin_horns_grid_in_place`, Z-1 `ia3_uncaptured_action_select` 6 → 0 |
+
+C#과 같아 바꾸지 않은 것: 드로우 재개 표의 `Stop::DropRest`(뒤 꼬리 버림)와 `CARRIED_AGAIN`(재승계)는 v0.114.0 카드로 도달하지 않는다(실카드 무작위 탐색 20만 회와 C# 대조 1만 9천 시나리오에서 0회). 서류 폭풍·순회 리스너 드로우와 책략이 겹친 동시 꼬리 순서, 1단계 재개(쇄도) 뒤 적 턴의 백년퍼즐 재셔플 선택은 C#과 같았다. 남은 차이(교활 자동 사용의 4단 중첩 1건, 적 턴·턴 시작 처치의 그렘린 뿔 선택 보류, 그렘린 뿔이 뽑은 카드의 리스너 재셔플)는 트랙 문서 5절에 기록했다.
+
 ## Maintaining the ledger
 
 Give each new mismatch a stable ID and append it in the patch that addresses it. Record the engine revisions or binary digests, model digest and policy mode, ruleset, character, ascension, game seed, separate combat seed or saved RNG cursors, fixture path, and the first differing step. Include the previous action, expected and actual values, fix location and exact reproduction command. For an observation change, identify whether it changed the selected action. For a harness change, name the harness.

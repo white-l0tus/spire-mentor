@@ -34,8 +34,11 @@ pub(crate) fn play_brightest_flame(
             return EffectResult::Resolved;
         }
     }
-    if let Some(player_uid) = state.player.creature_uid {
-        let _ = state.creature_lose_max_hp_from(player_uid, max_hp_loss, true);
-    }
+    sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::BrightestFlameMaxHp,
+        max_hp_loss,
+        0,
+    );
     EffectResult::Resolved
 }

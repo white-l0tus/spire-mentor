@@ -311,6 +311,7 @@ fn believe_then_pick(
             .collect();
         state.open_hand_choice(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::ExhaustFromHand,
+            origin: sts2_core::ChoiceOrigin::LEGACY,
             options,
             min_select: 1,
             max_select: 1,

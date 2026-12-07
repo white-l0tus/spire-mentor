@@ -12,6 +12,7 @@ use super::prelude::*;
 /// enchantment additive (`IsPoweredAttack`) applies. The sole enchantment in
 /// play today is [`EnchantmentId::Inky`] (every Blade-of-Ink Shiv — C#
 /// `BladeOfInk.cs:36`), which adds `+2` damage and applies `1` Weak.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_shiv(state: &mut CombatState, target: Option<CreatureUid>) -> EffectResult {
     use crate::enchantments::apply_enchantment_on_play;
 

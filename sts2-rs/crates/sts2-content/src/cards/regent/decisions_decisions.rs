@@ -41,7 +41,9 @@ pub(crate) fn play_decisions_decisions(
         pdr.then_auto_play_skill_from_hand = true;
         return EffectResult::Resolved;
     }
-    state.open_auto_play_skill_from_hand();
+    // The same segment the suspended draw's resume runs (Phase 3 slice 6).
+    let _ =
+        sts2_core::exec::card_body(state, sts2_core::exec::BodySeg::AutoPlaySkillFromHand, 0, 0);
     EffectResult::Resolved
 }
 

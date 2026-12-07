@@ -140,6 +140,7 @@ fn run_fixture(path: &Path, synthetic: bool) {
 
     let pc = PendingChoice {
         kind: parse_kind(pc_json["kind"].as_str().expect("kind is string")),
+        origin: sts2_core::ChoiceOrigin::LEGACY,
         options,
         min_select: pc_json["min_select"].as_u64().unwrap_or(1) as u8,
         max_select: pc_json["max_select"].as_u64().unwrap_or(1) as u8,

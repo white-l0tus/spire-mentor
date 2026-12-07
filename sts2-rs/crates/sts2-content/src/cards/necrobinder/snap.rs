@@ -111,6 +111,12 @@ pub(crate) fn play_snap(state: &mut CombatState, target: Option<CreatureUid>) ->
                 1,
                 1,
                 false,
+                // `Snap.cs`: `FromHand(prefs(SelectionScreenPrompt), source: this)`.
+                sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Snap,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
             );
         }
     }

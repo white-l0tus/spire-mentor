@@ -484,6 +484,7 @@ pub fn apply_damage(
 /// when the proximate source isn't the top-of-`Play` card (e.g. a relic
 /// listener that passes an explicit `card_id`). Bead `sts2-rs-nwz1n`.
 #[inline]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn originating_card_uid(state: &CombatState, card: Option<CardId>) -> Option<crate::CardUid> {
     let card_id = card?;
     let uid = crate::card_effects::resolving_card_uid(state)?;
@@ -525,7 +526,7 @@ fn originating_card_uid(state: &CombatState, card: Option<CardId>) -> Option<cra
 /// Bead `sts2-rs-67yqf` / `sts2-rs-6cnok`: Fisticuffs gains Block equal to
 /// `total_damage + overkill` (incl. block-absorbed and overkill), which
 /// [`apply_damage`]'s clamped HP-loss scalar cannot express.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DamageOutcome {
     pub hp_loss: i32,
     pub blocked: i32,
@@ -664,6 +665,25 @@ pub fn flash_damage_amount_modifiers(
     base_after_relic_additive: i32,
     props: ValueProps,
 ) {
+    flash_damage_amount_modifiers_src(
+        state,
+        dealer,
+        target,
+        base_after_relic_additive,
+        props,
+        crate::calc::CardSource::Resolving,
+    );
+}
+
+/// [`flash_damage_amount_modifiers`] with the hit's card source stated.
+pub fn flash_damage_amount_modifiers_src(
+    state: &mut CombatState,
+    dealer: CreatureRef,
+    target: CreatureRef,
+    base_after_relic_additive: i32,
+    props: ValueProps,
+    src: crate::calc::CardSource,
+) {
     if !crate::event_log::armed(state) {
         return;
     }
@@ -672,7 +692,7 @@ pub fn flash_damage_amount_modifiers(
         target,
         props,
     };
-    for (owner, kind) in hooks::damage_amount_flashes(state, base_after_relic_additive, &ctx) {
+    for (owner, kind) in hooks::damage_amount_flashes_src(state, base_after_relic_additive, &ctx, src) {
         match owner {
             CreatureRef::Player => crate::event_log::flash_player_power(state, kind),
             CreatureRef::Enemy(uid) => crate::event_log::flash_power(state, uid, kind),
@@ -693,6 +713,7 @@ pub fn flash_damage_amount_modifiers(
 /// up-front (see that fn's note on C# loop-then-Kill ordering);
 /// [`apply_damage_full`] composes the two for the single-hit path. Bead
 /// `sts2-rs-8gzvn`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn apply_damage_with_final(
     state: &mut CombatState,
     dealer: CreatureRef,
@@ -741,6 +762,99 @@ fn describe_dealer(state: &CombatState, dealer: CreatureRef) -> String {
     }
 }
 
+/// A creature-target `CreatureCmd.Damage` hit in flight (Phase 2.5, plan
+/// §3.1.2 `Damage`): its arguments, and what one stage hands the next. The
+/// inline drive keeps it on the native stack; the frame drive keeps it in the
+/// `ExecStack` damage table, under a [`crate::exec::Frame::Damage`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DamageRec {
+    dealer: CreatureRef,
+    target: CreatureUid,
+    final_damage: i32,
+    props: ValueProps,
+    bypass_hp_loss_cap: bool,
+    source: Option<crate::CardUid>,
+    /// The enclosing multi-target call's tail batch, held aside from the
+    /// `Hit` stage to the end of `Apply`.
+    tail_batch: Option<Box<smallvec::SmallVec<[HitTail; 4]>>>,
+    /// This hit's after-hit tail, when it runs here (not batched).
+    tail: Option<HitTail>,
+    /// `CombatLog::player_attack_hit_open` before the tail set it.
+    outer_hit_open: Option<bool>,
+    /// The call's result.
+    pub(crate) outcome: DamageOutcome,
+}
+
+pub(crate) const NO_DAMAGE: DamageOutcome = DamageOutcome {
+    hp_loss: 0,
+    blocked: 0,
+    overkill: 0,
+    total_damage: 0,
+    was_target_killed: false,
+};
+
+impl DamageRec {
+    /// The tail `Apply` handed back (`Damage` stage `Tail`).
+    #[inline]
+    pub(crate) fn owed_tail(&self) -> HitTail {
+        self.tail.expect("Damage Tail stage without its tail")
+    }
+
+    #[inline]
+    pub(crate) fn set_tail(&mut self, tail: HitTail) {
+        self.tail = Some(tail);
+    }
+
+    #[inline]
+    pub(crate) const fn outer_hit_open(&self) -> Option<bool> {
+        self.outer_hit_open
+    }
+
+    #[inline]
+    pub(crate) fn set_outer_hit_open(&mut self, outer: Option<bool>) {
+        self.outer_hit_open = outer;
+    }
+
+    #[inline]
+    fn new(
+        dealer: CreatureRef,
+        target: CreatureUid,
+        final_damage: i32,
+        props: ValueProps,
+        bypass_hp_loss_cap: bool,
+        source: Option<crate::CardUid>,
+    ) -> Self {
+        Self {
+            dealer,
+            target,
+            final_damage,
+            props,
+            bypass_hp_loss_cap,
+            source,
+            tail_batch: None,
+            tail: None,
+            outer_hit_open: None,
+            outcome: NO_DAMAGE,
+        }
+    }
+}
+
+/// The stages of one creature-target hit (Phase 2.5 `Damage` frame). Both
+/// drives run the same stage functions in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DamageStage {
+    /// The dead-target / fault guard and `BeforeDamageReceived`
+    /// ([`damage_hit`]).
+    Hit,
+    /// Block, `ModifyHpLost`, the HP write and its records ([`damage_apply`]).
+    Apply,
+    /// The after-hit hooks ([`hit_tail_hooks`]); a kill pushes its `Kill`.
+    Tail,
+    /// After the kill: restore the attack-hit flag ([`hit_tail_close`]).
+    Close,
+}
+
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn apply_damage_with_final_impl(
     state: &mut CombatState,
     dealer: CreatureRef,
@@ -750,13 +864,33 @@ fn apply_damage_with_final_impl(
     bypass_hp_loss_cap: bool,
     source: Option<crate::CardUid>,
 ) -> DamageOutcome {
+    let mut rec = DamageRec::new(dealer, target, final_damage, props, bypass_hp_loss_cap, source);
+    if state.host.drive.frames() {
+        return crate::exec::damage_framed(state, rec);
+    }
+    // The inline drive: the stages in order on the native stack.
+    if damage_hit(state, &mut rec) {
+        if let Some(tail) = damage_apply(state, &mut rec) {
+            finish_hit_tail(state, &tail);
+        }
+    }
+    rec.outcome
+}
+
+/// `Damage` stage `Hit`: the guard, then `BeforeDamageReceived`. `false`
+/// when the hit does nothing (`rec.outcome` stays zero).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
+#[inline]
+pub(crate) fn damage_hit(state: &mut CombatState, rec: &mut DamageRec) -> bool {
+    let DamageRec {
+        dealer,
+        target,
+        props,
+        bypass_hp_loss_cap,
+        ..
+    } = *rec;
     let target_ref = CreatureRef::Enemy(target);
     let ctx = DamageCtx {
-        dealer,
-        target: target_ref,
-        props,
-    };
-    let hp_lost_ctx = HpLostCtx {
         dealer,
         target: target_ref,
         props,
@@ -776,20 +910,15 @@ fn apply_damage_with_final_impl(
         || (!bypass_hp_loss_cap
             && state.creatures[creature_index_for(state, target)].current_hp <= 0)
     {
-        return DamageOutcome {
-            hp_loss: 0,
-            blocked: 0,
-            overkill: 0,
-            total_damage: 0,
-            was_target_killed: false,
-        };
+        rec.outcome = NO_DAMAGE;
+        return false;
     }
 
     // Inside a multi-target `CreatureCmd.Damage` this hit's after-hit hooks
     // wait for every target's HP loss (see `with_deferred_enemy_deaths`).
     // The batch is held aside while this hit's first stage runs, so damage a
     // hook deals in between (a Thorns reflect) resolves whole, inline.
-    let tail_batch = state.combat_log.deferred_hit_tails.take();
+    rec.tail_batch = state.combat_log.deferred_hit_tails.take();
 
     // Step 2: before-damage-received event hook. Bead sts2-rs-3to (P2-2b)
     // promoted the dispatcher to `(state: &mut CombatState, ...)`: listeners
@@ -797,6 +926,30 @@ fn apply_damage_with_final_impl(
     // `Effect::DealHpLoss` to dealer) which the dispatcher drains internally
     // after the read-only walk via `apply_effects(state, &effects)`.
     hooks::dispatch_before_damage_received(state, &ctx);
+    true
+}
+
+/// `Damage` stage `Apply`: block absorption, `ModifyHpLost`, the HP write and
+/// its records, then the hit's tail is batched or handed back to run.
+/// Sets `rec.outcome`; returns the tail this call runs itself.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
+#[inline]
+pub(crate) fn damage_apply(state: &mut CombatState, rec: &mut DamageRec) -> Option<HitTail> {
+    let DamageRec {
+        dealer,
+        target,
+        final_damage,
+        props,
+        bypass_hp_loss_cap,
+        source,
+        ..
+    } = *rec;
+    let target_ref = CreatureRef::Enemy(target);
+    let hp_lost_ctx = HpLostCtx {
+        dealer,
+        target: target_ref,
+        props,
+    };
 
     // Step 3-5: block absorption → modify_hp_lost pipeline → HP write. The
     // mutable creature borrow has to come AFTER the read-only
@@ -937,6 +1090,14 @@ fn apply_damage_with_final_impl(
             i32::from(state.round),
         );
     }
+    #[cfg(feature = "hook-trace")]
+    crate::hook_trace::record(|| crate::hook_trace::Event::Cmd {
+        kind: "damage",
+        label: describe_dealer(state, dealer),
+        a: i64::from(target.0.get()),
+        b: i64::from(final_damage),
+        c: i64::from(hp_loss),
+    });
     // Game-style event log (C# `DamageReceivedEntry`), recorded at the same
     // pin and for the same reason: this row is THIS hit, before any death
     // teardown or AfterDeath sibling reaction appends its own.
@@ -1157,12 +1318,13 @@ fn apply_damage_with_final_impl(
     // C# `CreatureCmd.Damage` runs every target's HP loss first, then the
     // after-hit hooks per result (CreatureCmd.cs:394-430; v0.107.1 :359-408).
     // Inside a multi-target call the tail waits for the batch flush.
-    state.combat_log.deferred_hit_tails = tail_batch;
-    if let Some(q) = state.combat_log.deferred_hit_tails.as_mut() {
+    state.combat_log.deferred_hit_tails = rec.tail_batch.take();
+    let owed = if let Some(q) = state.combat_log.deferred_hit_tails.as_mut() {
         q.push(tail);
+        None
     } else {
-        finish_hit_tail(state, &tail);
-    }
+        Some(tail)
+    };
 
     // C# `DamageResult` split (`DamageResult.cs`): `UnblockedDamage` is the
     // clamped HP loss, `OverkillDamage` is the residual beyond it on a lethal
@@ -1185,7 +1347,7 @@ fn apply_damage_with_final_impl(
     } else {
         0
     };
-    DamageOutcome {
+    rec.outcome = DamageOutcome {
         hp_loss,
         blocked,
         overkill,
@@ -1196,7 +1358,8 @@ fn apply_damage_with_final_impl(
         // is the same `CurrentHp > 0 && amount >= CurrentHp` predicate, read
         // at the HP write, before any death interrupt revives the target.
         was_target_killed: just_died,
-    }
+    };
+    owed
 }
 
 /// The after-hit stage of one `CreatureCmd.Damage` result (C# loop 2,
@@ -1204,7 +1367,7 @@ fn apply_damage_with_final_impl(
 /// received/given hooks, then (outside a batch) the kill's relic `AfterDeath`
 /// walk and death-power tail. A multi-target call runs every target's HP loss
 /// before any of these (see [`with_deferred_enemy_deaths`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HitTail {
     source: Option<crate::CardUid>,
     dealer: CreatureRef,
@@ -1223,21 +1386,51 @@ pub struct HitTail {
 }
 
 fn finish_hit_tail(state: &mut CombatState, tail: &HitTail) {
-    // A player's attack hit: its reactions run inside the `AttackCommand`,
-    // before `Hook.AfterAttack` grants Skittish (see
-    // `CombatLog::player_attack_hit_open`).
-    if tail.dealer == CreatureRef::Player && tail.props.contains(ValueProps::MOVE) {
-        let outer = std::mem::replace(&mut state.combat_log.player_attack_hit_open, true);
-        finish_hit_tail_body(state, tail);
-        state.combat_log.player_attack_hit_open = outer;
-    } else {
-        finish_hit_tail_body(state, tail);
+    let outer = hit_tail_open(state, tail);
+    hit_tail_hooks(state, tail);
+    if tail.run_kill {
+        run_kill(state, tail.target, tail.dead_side, tail.source);
+    }
+    hit_tail_close(state, outer);
+}
+
+impl HitTail {
+    /// Whether the hit killed its target outside a deferred-death batch, so
+    /// its `Kill` follows the after-hit hooks.
+    #[inline]
+    pub(crate) const fn runs_kill(&self) -> bool {
+        self.run_kill
+    }
+
+    /// The kill this tail owes (`runs_kill`).
+    #[inline]
+    pub(crate) const fn kill(&self) -> KillCursor {
+        KillCursor::new(self.target, self.dead_side, self.source)
     }
 }
 
-fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
+/// Open a hit's tail: a player's attack hit runs its reactions inside the
+/// `AttackCommand`, before `Hook.AfterAttack` grants Skittish (see
+/// `CombatLog::player_attack_hit_open`). Returns the flag to restore.
+#[inline]
+pub(crate) fn hit_tail_open(state: &mut CombatState, tail: &HitTail) -> Option<bool> {
+    (tail.dealer == CreatureRef::Player && tail.props.contains(ValueProps::MOVE))
+        .then(|| std::mem::replace(&mut state.combat_log.player_attack_hit_open, true))
+}
+
+/// Close a hit's tail ([`hit_tail_open`]).
+#[inline]
+pub(crate) fn hit_tail_close(state: &mut CombatState, outer: Option<bool>) {
+    if let Some(outer) = outer {
+        state.combat_log.player_attack_hit_open = outer;
+    }
+}
+
+/// The after-hit hooks of one result, up to its `Kill`
+/// ([`HitTail::runs_kill`]).
+pub(crate) fn hit_tail_hooks(state: &mut CombatState, tail: &HitTail) {
     let HitTail {
-        source,
+        source: _,
         dealer,
         target,
         props,
@@ -1247,8 +1440,8 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
         hp_loss,
         was_block_broken,
         was_fully_blocked,
-        run_kill,
-        dead_side,
+        run_kill: _,
+        dead_side: _,
     } = *tail;
     let target_ref = CreatureRef::Enemy(target);
     let ctx = DamageCtx {
@@ -1375,42 +1568,114 @@ fn finish_hit_tail_body(state: &mut CombatState, tail: &HitTail) {
     // `Hook.AfterDamageReceived`, CreatureCmd.cs:388-393). A hit nested in
     // them (ReaperForm Doom -> SleightOfFlesh) is capped before this hit counts.
     hooks::tally_hardened_shell_damage(state, target_ref, hp_loss);
+    // The whole `Kill` ([`run_kill`]) follows this hit's AfterDamageGiven
+    // hooks (CreatureCmd.cs:388-409), its BeforeDeath and power teardown
+    // included — the same order the deferred multi-target path keeps
+    // (`with_deferred_enemy_deaths`). A dying Illusion's Debuffs are
+    // stripped only then, so a killing Osty hit on a SicEm-marked
+    // Parafright still summons (SicEmPower.AfterDamageGiven; loadout
+    // Necrobinder 1148: Osty 10 in C#, 7 in Rust).
+}
 
-    // Bead `sts2-rs-rmrzx`: relic-side `AfterDeath` bus. C# fires
-    // `RelicModel.AfterDeath` from `CreatureCmd.Kill` (`CreatureCmd.cs:285`),
-    // i.e. AFTER `AfterDamageGiven`/`AfterDamageReceived` for the lethal hit —
-    // so this is placed after the damage-given dispatches, not at the early
-    // power-side chokepoint above. Gated on `just_died` so it fires exactly
-    // once per death (GremlinHorn: enemy death → +1 energy + draw 1).
-    // Co-op: C# walks every player's relics, so each teammate's hear it too,
-    // seated (a teammate's Gremlin Horn draws them a card, GH #989).
-    // The death power whose `AfterDeath` handler fires here; its kill tail
-    // (`enemy_death_effects::finish_kill`) follows.
-    let mut death_power_fired: Option<crate::PowerKind> = None;
-    if run_kill {
-        // The whole `Kill` follows this hit's AfterDamageGiven hooks
-        // (CreatureCmd.cs:388-409), its BeforeDeath and power teardown
-        // included — the same order the deferred multi-target path keeps
-        // (`with_deferred_enemy_deaths`). A dying Illusion's Debuffs are
-        // stripped only then, so a killing Osty hit on a SicEm-marked
-        // Parafright still summons (SicEmPower.AfterDamageGiven; loadout
-        // Necrobinder 1148: Osty 10 in C#, 7 in Rust).
-        kill_before_death(state, target);
-        dispatch_kill_listeners(state, target, dead_side);
-        death_power_fired = kill_dying_enemy_after_death(state, target, dead_side, source);
-    }
+/// Where a `Kill` stands (Phase 2.5 `Kill` frame): C# `CreatureCmd.Kill`
+/// for one felled creature, one stage per step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KillStage {
+    /// `Hook.BeforeDeath` ([`kill_before_death`]).
+    BeforeDeath,
+    /// The power teardown and the player side's `AfterDeath`: relics, cards,
+    /// player powers ([`dispatch_kill_listeners`]).
+    Listeners,
+    /// The enemy half of the `AfterDeath` walk
+    /// ([`kill_dying_enemy_after_death`]).
+    EnemyAfterDeath,
+    /// The fired death power's kill tail
+    /// (`enemy_death_effects::finish_kill`).
+    Finish,
+}
 
-    // The kill's tail, after this hit's AfterDamageGiven hooks and the relic
-    // AfterDeath bus. C# `CreatureCmd.Damage` runs `Hook.AfterDamageGiven`
-    // for the killing result (`CreatureCmd.cs:388-391`) BEFORE `Kill`
-    // (`:409`), whose `KillWithoutCheckingWinCondition` strips the corpse with
-    // `RemoveAllPowersAfterDeath` (`:533`) only after `Hook.AfterDeath`
-    // (`:519`). The handler fired early above, so a power one of those hooks
-    // put on the dying creature (Envenom's Poison, `EnvenomPower.cs:20-26`) is
-    // still there to be stripped (the Waterfall Giant's revive, #830).
-    if let Some(kind) = death_power_fired {
-        crate::enemy_death_effects::finish_kill(state, target, kind);
+/// A `Kill` in flight: the frame's whole state. `Copy`, 12 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KillCursor {
+    pub target: CreatureUid,
+    source: Option<crate::CardUid>,
+    side: crate::Side,
+    pub stage: KillStage,
+    /// The death power whose `AfterDeath` handler fired, its kill tail owed.
+    fired: Option<crate::PowerKind>,
+}
+
+impl KillCursor {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        target: CreatureUid,
+        side: crate::Side,
+        source: Option<crate::CardUid>,
+    ) -> Self {
+        Self {
+            target,
+            source,
+            side,
+            stage: KillStage::BeforeDeath,
+            fired: None,
+        }
     }
+}
+
+/// Run one `Kill` stage; `false` once the kill is done. Both drives run a
+/// kill through this function.
+///
+/// The relic-side `AfterDeath` bus (bead `sts2-rs-rmrzx`) fires from
+/// `CreatureCmd.Kill` (`CreatureCmd.cs:285`), after the lethal hit's
+/// `AfterDamageGiven` / `AfterDamageReceived`, exactly once per death
+/// (GremlinHorn: enemy death → +1 energy + draw 1); co-op teammates' relics
+/// hear it seated (GH #989). The death power's tail comes last: C#
+/// `KillWithoutCheckingWinCondition` strips the corpse with
+/// `RemoveAllPowersAfterDeath` (`:533`) only after `Hook.AfterDeath`
+/// (`:519`), so a power a hook put on the dying creature (Envenom's Poison,
+/// `EnvenomPower.cs:20-26`) is still there to be stripped (the Waterfall
+/// Giant's revive, #830).
+pub(crate) fn kill_step(state: &mut CombatState, k: &mut KillCursor) -> bool {
+    match k.stage {
+        KillStage::BeforeDeath => {
+            kill_before_death(state, k.target);
+            k.stage = KillStage::Listeners;
+            true
+        }
+        KillStage::Listeners => {
+            dispatch_kill_listeners(state, k.target, k.side);
+            k.stage = KillStage::EnemyAfterDeath;
+            true
+        }
+        KillStage::EnemyAfterDeath => {
+            k.fired = kill_dying_enemy_after_death(state, k.target, k.side, k.source);
+            k.stage = KillStage::Finish;
+            k.fired.is_some()
+        }
+        KillStage::Finish => {
+            if let Some(kind) = k.fired {
+                crate::enemy_death_effects::finish_kill(state, k.target, kind);
+            }
+            false
+        }
+    }
+}
+
+/// Kill `target` (C# `CreatureCmd.Kill`): inline, or as a
+/// [`crate::exec::Frame::Kill`] under the frame drive.
+fn run_kill(
+    state: &mut CombatState,
+    target: CreatureUid,
+    side: crate::Side,
+    source: Option<crate::CardUid>,
+) {
+    let mut k = KillCursor::new(target, side, source);
+    if state.host.drive.frames() {
+        crate::exec::kill_framed(state, k);
+        return;
+    }
+    while kill_step(state, &mut k) {}
 }
 
 /// The `BeforeDeath` reactions of a killed creature (C# `Hook.BeforeDeath`,
@@ -1426,11 +1691,14 @@ fn kill_before_death(state: &mut CombatState, target: CreatureUid) {
 
 fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
     // A player action's kill (a hand play, a potion, or a card or parked
-    // Lost Lute walk resumed by an answer) that reshuffles during Gremlin
-    // Horn's draw can expose the dying target before its powers and move are
-    // retired (audit A-1).
+    // Lost Lute walk resumed by an answer) that reshuffles during an ON_KILL
+    // draw listener's draw (Gremlin Horn) can expose the dying target before
+    // its powers and move are retired (audit A-1).
     if state.combat_log.card_death_capture.is_some()
-        && state.relics.owns(crate::RelicKind::GremlinHorn)
+        && state
+            .relics
+            .owned_kinds()
+            .intersects(&crate::suspend_potential::ON_KILL_CONDUCTOR_RELICS)
         && state.player.draw.is_empty()
         && !state.player.discard.is_empty()
     {
@@ -1444,6 +1712,15 @@ fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_si
         state.combat_log.card_death_capture = state.enemy_side_capture.take();
         kill_after_death_powers(state, target, dead_side);
     } else {
+        if state.player.draw.is_empty()
+            && !state.player.discard.is_empty()
+            && state
+                .relics
+                .owned_kinds()
+                .intersects(&crate::suspend_potential::ON_KILL_CONDUCTOR_RELICS)
+        {
+            crate::combat_loop::audit_uncaptured_action_draw(state);
+        }
         kill_after_death_powers(state, target, dead_side);
         kill_relic_after_death(state, target, dead_side);
     }
@@ -1655,12 +1932,7 @@ pub fn with_deferred_enemy_deaths<R>(
                 state.combat_log.removed_in_damage_scope |= 1 << bit;
             }
         }
-        kill_before_death(state, target);
-        dispatch_kill_listeners(state, target, crate::Side::Enemy);
-        let fired = kill_dying_enemy_after_death(state, target, crate::Side::Enemy, source);
-        if let Some(kind) = fired {
-            crate::enemy_death_effects::finish_kill(state, target, kind);
-        }
+        run_kill(state, target, crate::Side::Enemy, source);
     }
     end_damage_scope(state, nested);
     out
@@ -2462,8 +2734,8 @@ mod tests {
         let frame = state
             .active_attack()
             .expect("frame still in flight after one hit");
-        assert_eq!(frame.results.len(), 1);
-        let r = frame.results[0];
+        assert_eq!(frame.results_len, 1);
+        let r = frame.last_result.expect("one result");
         assert_eq!(r.target, cultist_uid());
         assert_eq!(r.blocked, 8, "8 absorbed by block before HP");
         assert_eq!(r.hp_loss, 2);

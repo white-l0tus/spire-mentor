@@ -15,6 +15,7 @@ use super::prelude::*;
 /// the original spec value until that retuning path lands. Beads
 /// `sts2-rs-dtrv` (docs) + `sts2-rs-luk2` (body) + `sts2-rs-w719`
 /// (this comment refresh).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_apotheosis(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
     // Mirrors `sts2-rl-agent@01c094d:sts2_env/cards/status.py::apotheosis_effect`:
     // for every card in the player's combat collection except the Apotheosis

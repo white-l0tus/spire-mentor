@@ -41,6 +41,12 @@ pub(crate) fn drink_ashwater(state: &mut CombatState, _target: Option<u8>) -> Ef
         0,
         max,
         true,
+        // `Ashwater.cs`: `FromHand(prefs(SelectionScreenPrompt), source: this)`.
+        sts2_core::ChoiceOrigin::potion(
+            sts2_core::potions::PotionKind::Ashwater,
+            sts2_core::SelectMode::FromHand,
+            sts2_core::PromptKey::Own,
+        ),
     );
     EffectResult::Resolved
 }

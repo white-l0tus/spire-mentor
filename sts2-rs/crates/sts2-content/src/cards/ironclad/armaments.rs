@@ -95,6 +95,12 @@ pub(crate) fn play_armaments(state: &mut CombatState, _t: Option<CreatureUid>) -
             .collect();
         state.pending_choice = Some(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::UpgradeInHand,
+            // `Armaments.cs`: `FromHandForUpgrade(…, this)` (no prefs).
+            origin: sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::Armaments,
+                sts2_core::SelectMode::FromHandForUpgrade,
+                sts2_core::PromptKey::None,
+            ),
             options,
             min_select: 1,
             max_select: 1,

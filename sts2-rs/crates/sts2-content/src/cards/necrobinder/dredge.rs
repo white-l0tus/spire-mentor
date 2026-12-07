@@ -81,6 +81,12 @@ pub(crate) fn play_dredge(state: &mut CombatState, _target: Option<CreatureUid>)
             n,
             n,
             false,
+            // `Dredge.cs`: `FromCombatPile(Discard, prefs(SelectionScreenPrompt))`.
+            sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::Dredge,
+                sts2_core::SelectMode::FromCombatPile,
+                sts2_core::PromptKey::Own,
+            ),
         );
     }
     EffectResult::Resolved

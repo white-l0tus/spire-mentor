@@ -52,6 +52,9 @@ pub(crate) fn on_after_damage_received_centennial_puzzle(
         }
     };
     if reshuffle_possible {
+        if state.combat_log.card_death_capture.is_none() {
+            crate::combat_loop::audit_uncaptured_action_draw(state);
+        }
         crate::combat_loop::with_action_capture_active(state, draws);
     } else {
         draws(state);

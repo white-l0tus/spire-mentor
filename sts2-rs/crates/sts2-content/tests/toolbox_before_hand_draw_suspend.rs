@@ -125,6 +125,53 @@ fn toolbox_suspends_the_natural_draw_until_its_pick_resolves() {
     );
 }
 
+/// Phase 3 slice 5: the Toolbox resume (`pending_relic_hand_draw_resume`)
+/// re-enters as `Frame::Turn { PlayerTurnStart, Some(RelicHandDraw) }` under
+/// the frame drive and through `turn_resume_step` inline. A relic equipped
+/// after Toolbox (Ninja Scroll) proves the walk re-enters past Toolbox: both
+/// drives reach the same state with the frame stack idle.
+#[test]
+fn the_toolbox_resume_is_the_same_under_both_drives() {
+    use sts2_core::exec::fuzz::set_drive;
+    use sts2_core::ExecDrive;
+    let mut state = state_with_toolbox(10);
+    state.relics.push(Relic {
+        id: NonZeroU32::new(2).expect("nz"),
+        kind: RelicKind::NinjaScroll,
+        counter: 0,
+        is_wax: false,
+        is_melted: false,
+    });
+    assert_eq!(
+        combat_loop::start_player_turn(&mut state),
+        StepResult::PendingChoice
+    );
+    assert_eq!(
+        state
+            .pending_relic_hand_draw_resume
+            .map(|(_, next, _)| next),
+        Some(1),
+        "the walk parks at the relic after Toolbox"
+    );
+    let mut framed = state.clone();
+    set_drive(&mut framed, ExecDrive::Frames);
+    let mut inline = state;
+    set_drive(&mut inline, ExecDrive::Inline);
+    let pick = Action::ResolveChoice {
+        selection: smallvec::smallvec![0],
+    };
+    let rf = sts2_core::apply(&mut framed, pick.clone());
+    let ri = sts2_core::apply(&mut inline, pick);
+    assert_eq!(rf, ri);
+    assert_ne!(rf, StepResult::PendingChoice);
+    assert!(framed.exec.is_idle() && inline.exec.is_idle());
+    assert!(framed.pending_relic_hand_draw_resume.is_none());
+    set_drive(&mut inline, ExecDrive::Frames);
+    assert!(framed == inline, "the two drives diverged after the resume");
+    // The grant, Ninja Scroll's three Shivs, then the natural draw of 5.
+    assert_eq!(framed.player.hand.len(), 9);
+}
+
 /// Ordering has an observable consequence at the hand cap: because the grant
 /// precedes the draw, it is the DRAW that gets squeezed, not the grant. Before
 /// the fix the draw ran first and the grant was the card that fell off.

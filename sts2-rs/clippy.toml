@@ -6,4 +6,10 @@ msrv = "1.99"
 disallowed-methods = [
   { path = "std::collections::HashMap::new", reason = "Use SmallVec or BTreeMap unless cardinality is genuinely unbounded; allow per call site." },
   { path = "std::collections::HashMap::with_capacity", reason = "Same as ::new — allow per call site only with rationale." },
+  # Phase 1.7 (parity-safe refactoring plan §3.2.1, I-D1): the implicit card
+  # source. New code states it (CardCx in card bodies, calc::Src elsewhere);
+  # existing call sites carry #[allow(deprecated, clippy::disallowed_methods)].
+  { path = "sts2_core::card_effects::resolving_card_uid", reason = "Infers the card source from play.last() (I-D1). Use CardCx::card_uid in a card body, or state the source (calc::Src / CardSource::Card)." },
+  { path = "sts2_core::card_effects::resolving_card_inst", reason = "Reads resolving_card_uid's play.last() fallback (I-D1). Use CardCx::card, or CardSource::inst on a stated source." },
+  { path = "sts2_core::calc::Src::legacy_resolving", reason = "The implicit play.last()-inferred source (I-D1). State it: Src::play / preview / power / relic / monster / forwarded." },
 ]

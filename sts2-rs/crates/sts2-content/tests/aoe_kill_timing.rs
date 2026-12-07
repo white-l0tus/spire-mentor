@@ -248,7 +248,7 @@ fn rolling_boulder_kills_each_enemy_before_it_reaches_the_next() {
 fn a_test_mode_host_rolls_the_boulder_over_every_enemy_at_once() {
     for v in BOTH {
         let mut state = fresh(v, 60);
-        state.host_test_mode = true;
+        state.host.test_mode = true;
         state.phase = CombatPhase::PlayerTurnStart;
         state.round = 2;
         let crusher = add_crab(&mut state, MonsterKind::Crusher, 5);

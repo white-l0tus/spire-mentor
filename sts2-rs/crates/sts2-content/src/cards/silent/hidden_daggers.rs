@@ -18,6 +18,7 @@ use super::prelude::*;
 /// auto-discard without a prompt (FirstOrDefault precedent). The
 /// start-of-turn Shiv listener is the `PowerKind::InfiniteBlades` arm in
 /// `hooks.rs` (bead `sts2-rs-m4kb`).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_hidden_daggers(
     state: &mut CombatState,
     _t: Option<CreatureUid>,
@@ -81,6 +82,12 @@ pub(crate) fn play_hidden_daggers(
         let n = u8::try_from(discard_count).expect("min(2, _) fits u8");
         state.open_hand_choice(sts2_core::PendingChoice {
             kind: sts2_core::ChoiceKind::DiscardFromHand,
+            // `HiddenDaggers.cs`: `FromHandForDiscard(prefs(DiscardSelectionPrompt), source: this)`.
+            origin: sts2_core::ChoiceOrigin::card(
+                sts2_core::cards::CardId::HiddenDaggers,
+                sts2_core::SelectMode::FromHandForDiscard,
+                sts2_core::PromptKey::ToDiscard,
+            ),
             options,
             min_select: n,
             max_select: n,

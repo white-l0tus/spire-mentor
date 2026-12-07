@@ -96,6 +96,12 @@ pub(crate) fn play_nightmare(state: &mut CombatState, _t: Option<CreatureUid>) -
                 .collect();
             state.open_hand_choice(sts2_core::PendingChoice {
                 kind: sts2_core::ChoiceKind::CloneChosenCardNextTurn,
+                // `Nightmare.cs`: `FromHand(prefs(SelectionScreenPrompt), source: this)`.
+                origin: sts2_core::ChoiceOrigin::card(
+                    sts2_core::cards::CardId::Nightmare,
+                    sts2_core::SelectMode::FromHand,
+                    sts2_core::PromptKey::Own,
+                ),
                 options,
                 min_select: 1,
                 max_select: 1,

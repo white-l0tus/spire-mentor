@@ -8,6 +8,7 @@ use super::prelude::*;
 ///
 /// `GetTeammatesOf` includes the owner (`CombatState.cs:656-659`): one clone
 /// into the discard pile of every living player, the owner's included.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_outrage(state: &mut CombatState, target: Option<CreatureUid>) -> EffectResult {
     let t = target.expect("Outrage: Enemy-targeted");
     let _ = deal_damage_player_to_enemy(state, t, current_damage(state));

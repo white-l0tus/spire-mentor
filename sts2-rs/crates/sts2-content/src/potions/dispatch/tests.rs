@@ -3177,6 +3177,7 @@ fn free_generated_pick_is_free_before_it_enters_combat() {
         1,
         1,
         true,
+        sts2_core::ChoiceOrigin::LEGACY,
     );
 
     resolve_choice_pick(&mut state, 0);

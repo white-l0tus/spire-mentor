@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::{base64, Globals};
+use fool_alphadefect_adapter::obs::base64;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{first_index, frame_keys, hdr, merged_prior};
@@ -291,21 +291,18 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                 "turn": c.turn_number(), "hp": c.player.current_hp, "mhp": c.player.max_hp, "nc": nc,
                 "select": c.pending_choice.is_some()});
             let wseed = (splitmix64(key ^ 0x5EED) as u32) & 0x3FFF_FFFF;
-            let g = Globals::save();
             // States: many-world labels at the state.
             let pst = if first_dec { args.p_first } else { args.p_state };
             if unit(key ^ 0xA) < pst {
                 let root = predict(model, net, &f, &rm);
                 let mut outs = Vec::with_capacity(args.worlds);
                 for w in 0..args.worlds {
-                    g.restore();
                     let mut r = rm.clone();
                     reseed(&mut r, wseed.wrapping_add(w as u32));
                     let e = to_end(model, net, host.clone(), r, false, false, args.cap);
                     n_err += usize::from(e.err);
                     outs.push(e.out);
                 }
-                g.restore();
                 let mut v = base.clone();
                 v["kind"] = json!("state");
                 v["first"] = json!(first_dec);
@@ -339,7 +336,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                             let mut outs = Vec::with_capacity(args.worlds);
                             let mut preds = Vec::new();
                             for w in 0..args.worlds {
-                                g.restore();
                                 let mut h = host.clone();
                                 let mut r = rm.clone();
                                 reseed(&mut r, wseed.wrapping_add(w as u32));
@@ -357,7 +353,6 @@ fn play(seed: &str, idx: usize, args: &Args, model: &Model, net: &Net, out: &mut
                             moves.push(json!({"prior": prior[&fk[oi].0], "greedy": keys[p.greedy] == fk[oi].0,
                                 "picked": keys[p.act] == fk[oi].0, "pred": preds, "out": outs}));
                         }
-                        g.restore();
                         let mut v = base;
                         v["kind"] = json!("sib");
                         v["nkeys"] = json!(fk.len());

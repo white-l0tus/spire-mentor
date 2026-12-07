@@ -253,6 +253,7 @@ fn forge_for(
 /// a sentinel for legacy fixtures that bypass `init_player_creature`)
 /// and forwards the resolving card's uid as the source. Bead
 /// `sts2-rs-5o9w`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn forge_from_card(state: &mut CombatState, amount: i32) -> usize {
     let forger = state.player.creature_uid.unwrap_or_else(|| {
         // Legacy fallback — combat_forge accepts any uid when no player

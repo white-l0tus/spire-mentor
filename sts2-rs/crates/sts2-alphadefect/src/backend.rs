@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::{configure, Host};
 use serde_json::{json, Map, Value};
 use sts2_advisor::graft::{self, GraftError};
@@ -91,12 +90,11 @@ struct RunTrack {
 }
 
 /// The fight a `combat_action` read: the grafted run as the host observed
-/// it, the host, the encoder's latches then, and the mod's board.
+/// it, the host (with the encoder's latches then), and the mod's board.
 #[derive(Clone)]
 struct FightSnap {
     rm: RunManager,
     host: Host,
-    globals: Globals,
     floor: i64,
     board: Value,
 }
@@ -353,21 +351,22 @@ impl RunTrack {
         self.fight = Some(FightSnap {
             rm: rm.clone(),
             host: self.host.clone(),
-            globals: Globals::save(),
             floor: get(state, "floor").as_i64().unwrap_or(-1),
             board: state.clone(),
         });
         self.select_plan = None;
     }
 
-    /// Start over: a fresh host and fresh encoder latches.
+    /// Start over: a fresh host, its encoder latches reset for a new run
+    /// (the won-combat count carries over, as across the reference host's
+    /// resets).
     fn restart(&mut self, key: Option<(Value, String)>) {
+        let carry = std::mem::take(&mut self.host).into_obs_state();
         *self = Self {
             key,
+            host: Host::fresh_after(carry),
             ..Self::default()
         };
-        fool_alphadefect_adapter::obs::reset_run_globals();
-        fool_alphadefect_adapter::obs::run::note_reset();
     }
 }
 
@@ -680,7 +679,6 @@ const MAX_SELECT_STEPS: usize = 8;
 /// back after). An out-of-fight deck select it opens (Smith's upgrade, a
 /// removal) is played through with the model's greedy picks first.
 fn next_value(model: &Model, host: &Host, rm: &RunManager, i: usize) -> Option<(f32, String)> {
-    let saved = Globals::save();
     let mut h = host.clone();
     let mut sim = rm.clone();
     let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<(f32, String), String> {
@@ -702,7 +700,6 @@ fn next_value(model: &Model, host: &Host, rm: &RunManager, i: usize) -> Option<(
             steps += 1;
         }
     }));
-    saved.restore();
     got.ok().and_then(Result::ok)
 }
 
@@ -720,18 +717,16 @@ impl Evaluator for AdEvaluator<'_> {
         if let Some(after) = &self.after_first {
             // A later position of the same request (a route hop): read on a
             // copy, leaving the run's host and latches as the first left them.
-            let saved = Globals::save();
             let mut h = after.clone();
             let got = (|| {
                 let f = h.observe(rm, true)?;
                 let out = self.model.eval(&f.frame)?;
                 pick_of(&h, &f.kind, &out, t0.elapsed().as_secs_f64() * 1000.0)
             })();
-            saved.restore();
             return got;
         }
         if let Some(b) = &self.block {
-            b.apply_run(rm);
+            b.apply_run(rm, self.host.obs_state_mut());
         }
         let mut f = self.host.observe(rm, self.stepped)?;
         if let Some(b) = &self.block {
@@ -2216,7 +2211,6 @@ pub fn plan_rollout_forced(
     }
     let lone = first_step(best, state);
     let alone = || lone.clone().into_iter().collect::<Vec<_>>();
-    let saved = Globals::save();
     let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<PlanOut, String> {
         let mut walk = PlanWalk::new(wire, state);
         let mut trace = Vec::new();
@@ -2385,7 +2379,6 @@ pub fn plan_rollout_forced(
             line,
         })
     }));
-    saved.restore();
     got.unwrap_or_else(|_| Err("the plan's rollout panicked".into()))
 }
 
@@ -2435,8 +2428,6 @@ struct Opened {
     map: Vec<usize>,
     /// What opened it (`card:ID` / `potion:ID`, `hook:ID`).
     opener: String,
-    /// The encoder's latches the choice is encoded with.
-    globals: Globals,
     /// The board the opener was replayed from (the host as it observed it)
     /// and the opener as a move: what the fewest-actions check starts from
     /// ([`crate::rule_noop_select`]). `None` for a turn hook's choice.
@@ -2507,7 +2498,7 @@ impl AlphaDefect {
         let opened = match source.as_deref().and_then(turn_start_choice) {
             // A turn's hook opened it: no move to replay; the fight as the
             // select shows it, on the hook's choice.
-            Some(kind) => self.inject_select(t, state, &want, kind, fight)?,
+            Some((kind, origin)) => self.inject_select(t, state, &want, kind, origin, fight)?,
             None => Self::replay_select(t, state, &want, source.as_deref(), floor)?,
         };
         let Opened {
@@ -2515,23 +2506,20 @@ impl AlphaDefect {
             mut rm,
             map,
             opener,
-            globals,
             from,
         } = opened;
         // The choice's frame, as the host encodes it (the step counters move:
         // the opener was a decision of the run).
-        globals.restore();
         // The block describes the game at the choice (its fight counts).
         let block = crate::overrides::Block::of(state);
         if let Some(b) = &block {
-            b.apply_run(&mut rm);
+            b.apply_run(&mut rm, host.obs_state_mut());
         }
         let mut f = host.observe(&mut rm, true).map_err(unavailable)?;
         if let Some(b) = &block {
             b.apply_frame(&mut f.frame);
         }
         if f.kind != "CardSelect" {
-            globals.restore();
             return Err(unavailable(trf(
                 "the rebuilt run stands at {dtype}, not this screen",
                 &[("dtype", &decision_type(&f.kind))],
@@ -2558,7 +2546,7 @@ impl AlphaDefect {
             ms_model,
             ms_lookahead: 0.0,
         };
-        let after_first = (host.clone(), Globals::save());
+        let after_first = host.clone();
         // The rest of the set: the model's greedy picks on the host.
         let first_action = actions[out.argmax()];
         let mut picks: Vec<usize> = Vec::new();
@@ -2596,7 +2584,6 @@ impl AlphaDefect {
         let mut noop = None;
         if let (Some(moves), Some((h0, rm0, opener_move))) = (&taken, &from) {
             if let Some(cfg) = crate::rule_noop_select::Cfg::live() {
-                globals.restore();
                 let ctx = crate::dominance::Ctx::with_model(model, h0, rm0);
                 let mut unit = vec![*opener_move];
                 unit.extend(moves.iter().copied());
@@ -2613,8 +2600,7 @@ impl AlphaDefect {
         }
         // The run's host and latches stand on the choice, as after a frame
         // the run encoded.
-        after_first.1.restore();
-        t.host = after_first.0;
+        t.host = after_first;
         t.observed = true;
         let picked: Vec<usize> = picks.iter().filter_map(|&o| map.get(o).copied()).collect();
         let probs = &pick.probs;
@@ -2755,6 +2741,7 @@ impl AlphaDefect {
         state: &Value,
         want: &[Ident],
         kind: sts2_core::ChoiceKind,
+        origin: sts2_core::ChoiceOrigin,
         fight: Option<sts2_core::CombatState>,
     ) -> Result<Opened, InstinctError> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
@@ -2814,11 +2801,13 @@ impl AlphaDefect {
         let min_select = count("min_select", 1).min(max_select);
         fight.pending_choice = Some(sts2_core::PendingChoice {
             kind,
+            origin,
             options,
             min_select: u8::try_from(min_select).unwrap_or(u8::MAX),
             max_select: u8::try_from(max_select).unwrap_or(u8::MAX),
             can_skip: min_select == 0,
-            ..Default::default()
+            post_effect: None,
+            picked: smallvec::SmallVec::new(),
         });
         let room = room_kind(&board);
         enter_live_combat(&mut rm, fight, &board, room);
@@ -2833,7 +2822,6 @@ impl AlphaDefect {
             rm,
             map,
             opener: format!("hook:{kind:?}"),
-            globals: Globals::save(),
             from: None,
         })
     }
@@ -2943,7 +2931,6 @@ impl AlphaDefect {
             if source.is_some_and(|s| source_norm(id) != s) {
                 continue;
             }
-            snap.globals.restore();
             let mut host = snap.host.clone();
             let mut rm = snap.rm.clone();
             let stepped = std::panic::catch_unwind(AssertUnwindSafe(|| host.step(&mut rm, i)));
@@ -2969,7 +2956,6 @@ impl AlphaDefect {
                         rm,
                         map,
                         opener,
-                        globals: snap.globals.clone(),
                         from,
                     };
                 }
@@ -2980,11 +2966,9 @@ impl AlphaDefect {
                 rm,
                 map,
                 opener,
-                globals: snap.globals.clone(),
                 from,
             });
         }
-        snap.globals.restore();
         match found.len() {
             0 => Err(unavailable(tr(
                 "no move of the fight's last board opens this choice",
@@ -2999,14 +2983,53 @@ impl AlphaDefect {
 
 /// The choice a turn's hook opens, by the select's `source_model`
 /// ([`source_norm`]ed): the hand selects the engine's turn-start hooks park
-/// (`card_select::TURN_START_*_SOURCES`, the encoder's `add_select_prompt`).
-fn turn_start_choice(source: &str) -> Option<sts2_core::ChoiceKind> {
-    use sts2_core::ChoiceKind as K;
+/// (`card_select::TURN_START_*_SOURCES`), with the origin the engine's own
+/// hook states for it (the C# command and prompt of that hook).
+fn turn_start_choice(source: &str) -> Option<(sts2_core::ChoiceKind, sts2_core::ChoiceOrigin)> {
+    use sts2_core::{
+        ChoiceKind as K, ChoiceOrigin as O, PowerKind, PromptKey, RelicKind, SelectMode,
+    };
     Some(match source {
-        "TOASTYMITTENS" | "TYRANNY" | "TYRANNYPOWER" => K::ExhaustFromHand,
-        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => K::DiscardFromHand,
-        "GAMBLINGCHIP" => K::DiscardFromHandAndDraw,
-        "ENTROPY" | "ENTROPYPOWER" => K::EntropyTransformInHand,
+        "TOASTYMITTENS" => (
+            K::ExhaustFromHand,
+            O::relic(
+                RelicKind::ToastyMittens,
+                SelectMode::FromHand,
+                PromptKey::ToExhaust,
+            ),
+        ),
+        "TYRANNY" | "TYRANNYPOWER" => (
+            K::ExhaustFromHand,
+            O::power(
+                PowerKind::Tyranny,
+                SelectMode::FromHand,
+                PromptKey::ToExhaust,
+            ),
+        ),
+        "TOOLSOFTHETRADE" | "TOOLSOFTHETRADEPOWER" => (
+            K::DiscardFromHand,
+            O::power(
+                PowerKind::ToolsOfTheTrade,
+                SelectMode::FromHandForDiscard,
+                PromptKey::ToDiscard,
+            ),
+        ),
+        "GAMBLINGCHIP" => (
+            K::DiscardFromHandAndDraw,
+            O::relic(
+                RelicKind::GamblingChip,
+                SelectMode::FromHandForDiscard,
+                PromptKey::Own,
+            ),
+        ),
+        "ENTROPY" | "ENTROPYPOWER" => (
+            K::EntropyTransformInHand,
+            O::power(
+                PowerKind::Entropy,
+                SelectMode::FromHand,
+                PromptKey::ToTransform,
+            ),
+        ),
         _ => return None,
     })
 }
@@ -3124,6 +3147,7 @@ mod tests {
         sts2_core::CombatState {
             pending_choice: Some(sts2_core::PendingChoice {
                 kind: sts2_core::ChoiceKind::CardSelect,
+                origin: sts2_core::ChoiceOrigin::LEGACY,
                 options: options
                     .iter()
                     .enumerate()
@@ -3139,7 +3163,8 @@ mod tests {
                 min_select: 1,
                 max_select: 1,
                 can_skip: false,
-                ..Default::default()
+                post_effect: None,
+                picked: smallvec::SmallVec::new(),
             }),
             ..Default::default()
         }

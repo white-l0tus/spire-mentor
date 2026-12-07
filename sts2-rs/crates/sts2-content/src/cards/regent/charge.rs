@@ -100,6 +100,11 @@ pub(crate) fn play_charge(state: &mut CombatState, _t: Option<CreatureUid>) -> E
         2,
         2,
         false,
+        // `Charge.cs`: `FromCombatPile(Draw, prefs(TransformSelectionPrompt))`, no source.
+        sts2_core::ChoiceOrigin::unsourced(
+            sts2_core::SelectMode::FromCombatPile,
+            sts2_core::PromptKey::ToTransform,
+        ),
     );
     EffectResult::Resolved
 }

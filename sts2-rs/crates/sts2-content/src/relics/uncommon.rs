@@ -953,7 +953,11 @@ fn listener_eternal_feather(rs: &mut RunState, room_type: RoomType) -> EffectRes
 /// no card in flight the no-mark branch is the hand-card preview
 /// (`Pile != Play`), which keeps the `×2` on the 9th count.
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn listener_pen_nib_modify_damage(state: &CombatState, ctx: &hooks::DamageCtx) -> hooks::DamageMul {
+fn listener_pen_nib_modify_damage(
+    state: &CombatState,
+    ctx: &hooks::DamageCtx,
+    src: sts2_core::calc::CardSource,
+) -> hooks::DamageMul {
     use hooks::DamageMul;
     let Some(relic) = state
         .relics
@@ -973,7 +977,9 @@ fn listener_pen_nib_modify_damage(state: &CombatState, ctx: &hooks::DamageCtx) -
     if !is_player_or_osty {
         return DamageMul::ONE;
     }
-    let source = sts2_core::card_effects::resolving_card_uid(state);
+    // The hit's card source (the resolving card on the legacy path, the
+    // previewed card for a `calc::Src::preview` query).
+    let source = src.uid(state);
     if pen_nib_doubles(state, relic.counter, source, source_in_play(state, source)) {
         DamageMul::new(2, 1)
     } else {
@@ -1012,6 +1018,7 @@ fn pen_nib_doubles(
 /// carries no card, so the listener saw Thrash. As the 9th attack the fold is
 /// x2 in C# and x1 in the listener; as the marked 10th it is the other way
 /// round. `(1, 1)` without a live Pen Nib.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn pen_nib_fold_rescale(
     state: &CombatState,
     fold_source: sts2_core::CardUid,
@@ -1428,24 +1435,32 @@ mod tests {
         };
 
         // counter=0 → next attack is #1, not divisible by 10 → ×1.
-        assert_eq!(listener(&state, &ctx), DamageMul::ONE, "1st attack: ×1");
+        assert_eq!(
+            listener(&state, &ctx, sts2_core::calc::CardSource::Resolving),
+            DamageMul::ONE,
+            "1st attack: ×1"
+        );
 
         // counter=9 → next attack is #10, threshold hit → ×2.
         set_counter(&mut state, 9);
         assert_eq!(
-            listener(&state, &ctx),
+            listener(&state, &ctx, sts2_core::calc::CardSource::Resolving),
             DamageMul::new(2, 1),
             "10th attack: ×2"
         );
 
         // counter=10 → next attack is #11, not divisible → ×1.
         set_counter(&mut state, 10);
-        assert_eq!(listener(&state, &ctx), DamageMul::ONE, "11th attack: ×1");
+        assert_eq!(
+            listener(&state, &ctx, sts2_core::calc::CardSource::Resolving),
+            DamageMul::ONE,
+            "11th attack: ×1"
+        );
 
         // counter=19 → next attack is #20, divisible → ×2 again.
         set_counter(&mut state, 19);
         assert_eq!(
-            listener(&state, &ctx),
+            listener(&state, &ctx, sts2_core::calc::CardSource::Resolving),
             DamageMul::new(2, 1),
             "20th attack: ×2"
         );
@@ -1458,7 +1473,7 @@ mod tests {
             props: ValueProps::MOVE.union(ValueProps::UNPOWERED),
         };
         assert_eq!(
-            listener(&state, &unpowered),
+            listener(&state, &unpowered, sts2_core::calc::CardSource::Resolving),
             DamageMul::ONE,
             "unpowered attack: ×1 even on the 10th"
         );
@@ -1572,25 +1587,101 @@ mod tests {
         state.player.play.push(tenth);
         let _ = dispatch_before_card_played(&mut state, &ctx_for(tenth));
         assert_eq!(counter(&state), 0);
-        assert_eq!(listener(&state, &hit), DamageMul::new(2, 1), "10th: ×2");
+        assert_eq!(
+            listener(&state, &hit, sts2_core::calc::CardSource::Resolving),
+            DamageMul::new(2, 1),
+            "10th: ×2"
+        );
 
         // It auto-plays another Attack: the 11th, not doubled.
         state.player.play.push(nested);
         let _ = dispatch_before_card_played(&mut state, &ctx_for(nested));
         assert_eq!(counter(&state), 1);
-        assert_eq!(listener(&state, &hit), DamageMul::ONE, "nested 11th: ×1");
+        assert_eq!(
+            listener(&state, &hit, sts2_core::calc::CardSource::Resolving),
+            DamageMul::ONE,
+            "nested 11th: ×1"
+        );
         let _ = dispatch_after_card_played(&mut state, &ctx_for(nested));
         state.player.play.pop();
 
         // Back in the 10th: still doubled, until its own play finishes.
         assert_eq!(
-            listener(&state, &hit),
+            listener(&state, &hit, sts2_core::calc::CardSource::Resolving),
             DamageMul::new(2, 1),
             "10th again: ×2"
         );
         let _ = dispatch_after_card_played(&mut state, &ctx_for(tenth));
         assert_eq!(state.combat_log.pen_nib_attack_to_double, None);
-        assert_eq!(listener(&state, &hit), DamageMul::ONE, "mark cleared");
+        assert_eq!(
+            listener(&state, &hit, sts2_core::calc::CardSource::Resolving),
+            DamageMul::ONE,
+            "mark cleared"
+        );
+    }
+
+    /// The calc kernel's `Src::preview` hands Pen Nib the previewed card as the
+    /// hit's source: the same answer as the observation encoder's old scratch
+    /// clone with `resolving_card` set to that card (still in hand, so not in
+    /// Play), without the clone.
+    #[test]
+    fn pen_nib_preview_source_equals_the_resolving_clone() {
+        use std::num::NonZeroU32;
+        use sts2_core::hooks::{CreatureRef, DamageCtx, DamageMul, ValueProps};
+        use sts2_core::relics::RelicId as CoreRelicId;
+        use sts2_core::{Relic, RelicKind as CoreRelicKind};
+
+        crate::relics::dispatch::ensure_installed();
+        let mut state = CombatState::default();
+        state.player.current_hp = 80;
+        state.player.max_hp = 80;
+        state.init_player_creature();
+        state.sync_player_creature();
+        state.relics.push(Relic {
+            id: NonZeroU32::new(202).expect("non-zero"),
+            kind: CoreRelicKind::PenNib,
+            counter: 9,
+            is_wax: false,
+            is_melted: false,
+        });
+        let mut card = sts2_core::cards::Card::pod_defaults();
+        card.uid = sts2_core::CardUid::new(1).expect("non-zero");
+        card.card_type = sts2_core::cards::CardType::Attack;
+        state.cards.push(card);
+        let listener =
+            sts2_core::relic_effects::lookup_modify_damage_multiplicative(CoreRelicId::PenNib)
+                .expect("PenNib multiplicative listener registered");
+        let hit = DamageCtx {
+            dealer: CreatureRef::Player,
+            target: CreatureRef::Player,
+            props: ValueProps::MOVE,
+        };
+        for counter in 0..12 {
+            state.relics[0].counter = counter;
+            for mark in [None, Some(card.uid)] {
+                state.combat_log.pen_nib_attack_to_double = mark;
+                let mut scratch = state.clone();
+                scratch.resolving_card = Some(card.uid);
+                let want = listener(&scratch, &hit, sts2_core::calc::CardSource::Resolving);
+                let src = sts2_core::calc::CardSource::Card {
+                    uid: card.uid,
+                    energy_spent: None,
+                };
+                assert_eq!(
+                    listener(&state, &hit, src),
+                    want,
+                    "counter {counter} mark {mark:?}"
+                );
+            }
+        }
+        // The 9th count with no mark doubles the previewed hand card.
+        state.relics[0].counter = 9;
+        state.combat_log.pen_nib_attack_to_double = None;
+        let src = sts2_core::calc::CardSource::Card {
+            uid: card.uid,
+            energy_spent: None,
+        };
+        assert_eq!(listener(&state, &hit, src), DamageMul::new(2, 1));
     }
 
     // --- Spec-pin tests — A–K wave (bead `sts2-rs-6ynt.5.5`) -------------

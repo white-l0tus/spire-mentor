@@ -310,8 +310,7 @@ fn play(
     dump: &mut Frames,
     out: &mut impl std::io::Write,
 ) -> Value {
-    // The adapter counts wins across runs in this process. Isolate each training seed.
-    fool_alphadefect_adapter::obs::COMBATS_WON.store(0, std::sync::atomic::Ordering::Relaxed);
+    // Isolate each training seed: a fresh host counts its wins from 0.
     let (mut host, mut rm) = match Host::new_run(&RunConfig {
         seed: seed.to_string(),
         ascension: 10,

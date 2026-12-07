@@ -1089,6 +1089,7 @@ pub fn install_personal_hive_handlers() {
 /// sets the CurlUp `counter` to 1 (latch); the grant + self-remove run in the
 /// core `dispatch_after_card_played` CurlUp arm. Bead
 /// `sts2-rs-curlup-after-card`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn curl_up_after_damage(
     state: &mut CombatState,
     owner: CreatureUid,

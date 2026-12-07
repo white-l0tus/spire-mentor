@@ -229,8 +229,9 @@ impl Block {
         Some(out)
     }
 
-    /// Put the run-level values on a rebuilt run (before it is encoded).
-    pub fn apply_run(&self, rm: &mut RunManager) {
+    /// Put the run-level values on a rebuilt run (before it is encoded), and
+    /// the reward set's card rewards on the latches of the host that encodes it.
+    pub fn apply_run(&self, rm: &mut RunManager, lat: &mut fool_alphadefect_adapter::obs::ObsState) {
         if let (Some((slots, pending)), sts2_core::run_manager::Phase::CardReward) =
             (&self.rewards, rm.phase())
         {
@@ -243,7 +244,7 @@ impl Block {
                 })
                 .collect();
             rm.debug_set_reward_screen(entries);
-            fool_alphadefect_adapter::obs::run::seed_card_rewards(slots);
+            lat.seed_card_rewards(slots);
         }
         let rs = &mut rm.run_state;
         if let Some(p) = self.potion_odds {
@@ -306,9 +307,15 @@ pub fn sent_features(sub: i32) -> &'static [usize] {
 }
 
 /// The block a reference frame and run would carry (the fidelity check's
-/// stand-in for the mod: the host's own values, through the same path).
+/// stand-in for the mod: the host's own values, through the same path;
+/// `lat` the reference host's encoder latches).
 #[must_use]
-pub fn from_reference(f: &Frame, rm: &RunManager, in_fight: bool) -> Value {
+pub fn from_reference(
+    f: &Frame,
+    rm: &RunManager,
+    lat: &fool_alphadefect_adapter::obs::ObsState,
+    in_fight: bool,
+) -> Value {
     use serde_json::{json, Map};
     let mut cs: Map<String, Value> = Map::new();
     let mut stars = Map::new();
@@ -383,7 +390,7 @@ pub fn from_reference(f: &Frame, rm: &RunManager, in_fight: bool) -> Value {
                     Some(v)
                 })
                 .collect();
-            json!({"card_slots": fool_alphadefect_adapter::obs::run::card_reward_indices(),
+            json!({"card_slots": lat.card_reward_indices(),
                    "pending": pending})
         });
     let mut block = json!({

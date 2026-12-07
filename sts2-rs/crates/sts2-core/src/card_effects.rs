@@ -588,6 +588,7 @@ pub fn pick_random_alive_enemy(state: &mut CombatState) -> Option<CreatureUid> {
 /// [`deal_damage_to_all_alive_enemies`] that the single-target
 /// [`deal_damage_player_to_enemy`] derives internally.
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn originating_card_id(state: &CombatState) -> Option<CardId> {
     resolving_card_inst(state).map(|c| c.card_id)
 }
@@ -611,24 +612,32 @@ pub fn gain_block_player(state: &mut CombatState, base: i32) -> i32 {
 /// next-turn block must carry Dexterity/Frail too (`Glitterstream.cs:33-39`).
 #[must_use]
 pub fn modify_player_block_move(state: &CombatState, base: i32) -> i32 {
-    let ctx = BlockCtx {
+    crate::calc::block(state, base, &player_block_move_query())
+}
+
+/// The [`crate::calc::BlockQuery`] behind [`modify_player_block_move`]: the
+/// player's powered (`Move`) block with the resolving card as its source.
+#[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
+pub fn player_block_move_query() -> crate::calc::BlockQuery {
+    crate::calc::BlockQuery {
+        src: crate::calc::Src::legacy_resolving(CreatureRef::Player),
         target: CreatureRef::Player,
         props: ValueProps::MOVE,
-        card_source: resolving_card_uid(state),
-    };
-    hooks::modify_block(state, base, &ctx)
+        mode: crate::calc::CalcMode::Exec,
+    }
 }
 
 /// [`hooks::modify_block_is_positive`] for the player's powered card block,
 /// with the same ctx as [`modify_player_block_move`].
 #[must_use]
 pub fn player_block_move_is_positive(state: &CombatState, base: i32) -> bool {
-    let ctx = BlockCtx {
-        target: CreatureRef::Player,
-        props: ValueProps::MOVE,
-        card_source: resolving_card_uid(state),
-    };
-    hooks::modify_block_is_positive(state, base, &ctx)
+    crate::calc::block_parts(
+        state,
+        &player_block_move_query(),
+        &crate::calc::Overrides::NONE,
+    )
+    .is_positive(base)
 }
 
 /// C# `PowerCmd.Apply` with a decimal amount in (0, 1): non-zero, so it
@@ -677,6 +686,7 @@ pub fn apply_truncated_zero_power_to_player(state: &mut CombatState, kind: Power
 /// target, so the player's Dexterity applies (the card is theirs) and the
 /// player's own Frail does not. The teammate's powers are not simulated, so
 /// their Frail is not either. Returns the block gained.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn gain_block_ally(state: &mut CombatState, ally: u8, base: i32) -> i32 {
     let ctx = BlockCtx {
         target: CreatureRef::Ally(ally),
@@ -703,6 +713,7 @@ pub fn gain_block_player_unpowered(state: &mut CombatState, base: i32) -> i32 {
 
 /// Shared body for player block gain. `props` selects whether the block is
 /// `Move` (powered → Frail's 0.75× applies) or `Unpowered` (Frail-exempt).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn gain_block_player_with_props(state: &mut CombatState, base: i32, props: ValueProps) -> i32 {
     // q6bix F-N: thread the originating card (top of the play pile during
     // a card's dispatch) into the block ctx so tag-predicated additive
@@ -1969,6 +1980,7 @@ fn pipe_power_amount_through_modify_chain(
 /// named UnsettlingLamp, but both production sites built via
 /// `PowerAmountCtx::new`, which hardcodes `None` — so the field was dead and
 /// every gate reading it silently passed.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 fn resolving_card(state: &CombatState) -> Option<CardUid> {
     resolving_card_uid(state)
 }
@@ -2634,7 +2646,14 @@ where
 /// its OnPlay effect runs (`combat_loop::play_card` moves Hand→Play before
 /// dispatch), so it is correctly excluded. No-op when `count == 0` or the
 /// hand is empty, and when a pending choice is already open (defensive).
-pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
+///
+/// `card` is the playing card (`FromHandForDiscard(…, source: this)` with
+/// `DiscardSelectionPrompt`): the choice's [`crate::ChoiceOrigin`].
+pub fn request_discard_from_hand(
+    state: &mut CombatState,
+    count: usize,
+    card: crate::cards::CardId,
+) {
     // The card's own draw suspended on a Stratagem reshuffle select: C#
     // awaits the whole `CardPileCmd.Draw` before `FromHandForDiscard`
     // (Prepared.cs:23-24, Acrobatics.cs:23-24, DaggerThrow.cs:33-34), so the discard
@@ -2644,6 +2663,7 @@ pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
     if count > 0 && state.pending_choice.is_some() {
         if let Some(pdr) = state.pending_draw_resume.as_mut() {
             pdr.then_discard_from_hand = u8::try_from(count).unwrap_or(u8::MAX);
+            pdr.then_discard_card = Some(card);
             return;
         }
     }
@@ -2683,7 +2703,18 @@ pub fn request_discard_from_hand(state: &mut CombatState, count: usize) {
         })
         .collect();
     let n = u8::try_from(count).unwrap_or(u8::MAX);
-    state.request_card_choice(crate::ChoiceKind::DiscardFromHand, options, n, n, false);
+    state.request_card_choice(
+        crate::ChoiceKind::DiscardFromHand,
+        options,
+        n,
+        n,
+        false,
+        crate::ChoiceOrigin::card(
+            card,
+            crate::SelectMode::FromHandForDiscard,
+            crate::PromptKey::ToDiscard,
+        ),
+    );
 }
 
 /// Discard a concrete list of hand cards with full C# `CardCmd.DiscardAndDraw`
@@ -4974,6 +5005,14 @@ pub fn dispatch_for_card(
     target: Option<CreatureUid>,
 ) -> EffectResult {
     let prev = state.resolving_card.replace(card_uid);
+    #[cfg(feature = "hook-trace")]
+    crate::hook_trace::record(|| crate::hook_trace::Event::Cmd {
+        kind: "play",
+        label: format!("{card_id:?}"),
+        a: i64::from(card_uid.0.get()),
+        b: target.map_or(-1, |t| i64::from(t.0.get())),
+        c: 0,
+    });
     let out = dispatch(state, card_id, target);
     state.resolving_card = prev;
     out
@@ -5010,10 +5049,21 @@ pub fn dispatch_for_auto_played_card(
 /// `None` on the non-card surfaces C# passes a `null` card for: potions,
 /// power ticks, relic effects, enemy moves.
 #[must_use]
+#[deprecated(
+    note = "infers the card source from play.last() when none is stated (I-D1, plan §5.1); \
+            in a card body use CardCx::card_uid, elsewhere state it (calc::Src / CardSource::Card)"
+)]
 pub fn resolving_card_uid(state: &CombatState) -> Option<CardUid> {
-    state
-        .resolving_card
-        .or_else(|| state.player.play.last().copied())
+    state.resolving_card.or_else(|| {
+        let inferred = state.player.play.last().copied();
+        if inferred.is_some() {
+            // I-D1 (plan §5.1): the source was inferred, not stated.
+            crate::parity_counters::bump(crate::parity_counters::Counter::SrcFallbackPlayLast);
+            #[cfg(feature = "src-fallback-trace")]
+            crate::parity_counters::fallback_callers::record();
+        }
+        inferred
+    })
 }
 
 /// The [`crate::cards::Card`] instance currently being played — the arena
@@ -5021,6 +5071,11 @@ pub fn resolving_card_uid(state: &CombatState) -> Option<CardUid> {
 /// when the uid is not in the arena, which cannot happen in a well-formed
 /// state).
 #[must_use]
+#[deprecated(
+    note = "reads resolving_card_uid's play.last() fallback (I-D1); in a card body use \
+            CardCx::card, elsewhere CardSource::inst on a stated source"
+)]
+#[allow(deprecated, clippy::disallowed_methods)]
 pub fn resolving_card_inst(state: &CombatState) -> Option<&crate::cards::Card> {
     let uid = resolving_card_uid(state)?;
     state.cards.get(uid.0.get() as usize - 1)
@@ -5031,6 +5086,7 @@ pub fn resolving_card_inst(state: &CombatState) -> Option<&crate::cards::Card> {
 /// `modify_x_value` chain (ChemicalX +2) — C# `CardModel.ResolveEnergyXValue`,
 /// which every v0.107.1 X-cost card reads. 0 when nothing is resolving.
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn resolving_card_x_value(state: &CombatState) -> i32 {
     let captured = resolving_card_inst(state).map_or(0, |c| c.energy_spent);
     crate::relic_effects::dispatch_modify_x_value(state, captured)
@@ -5056,6 +5112,7 @@ pub fn modify_attack_hit_count(
 /// Call it once per C# `AttackCommand`, on the count C# passes to
 /// `WithHitCount` (after X / `CalculatedHits` resolution).
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn resolving_card_attack_hits(state: &CombatState, hits: i32) -> i32 {
     let card_type = resolving_card_inst(state).map(|c| c.card_type);
     modify_attack_hit_count(state, card_type, hits)
@@ -5072,6 +5129,7 @@ pub fn resolving_card_attack_hits_u32(state: &CombatState, hits: u32) -> u32 {
 /// `base_damage` of the card currently being played, or 0 when nothing is
 /// resolving. C# `DamageVar.BaseValue` off the `CardPlay`'s own card.
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn resolving_card_base_damage(state: &CombatState) -> i32 {
     resolving_card_inst(state).map_or(0, |c| c.base_damage)
 }
@@ -5079,6 +5137,7 @@ pub fn resolving_card_base_damage(state: &CombatState) -> i32 {
 /// `base_block` of the card currently being played, or 0 when nothing is
 /// resolving. C# `BlockVar.BaseValue` off the `CardPlay`'s own card.
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn resolving_card_base_block(state: &CombatState) -> i32 {
     resolving_card_inst(state).map_or(0, |c| c.base_block)
 }
@@ -5086,6 +5145,7 @@ pub fn resolving_card_base_block(state: &CombatState) -> i32 {
 /// Whether the card currently being played is upgraded (`false` when nothing
 /// is resolving). C# `CurrentUpgradeLevel > 0` off the `CardPlay`'s own card.
 #[must_use]
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn resolving_card_upgraded(state: &CombatState) -> bool {
     resolving_card_inst(state).is_some_and(|c| c.upgraded)
 }

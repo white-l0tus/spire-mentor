@@ -15,7 +15,13 @@ pub(crate) fn play_acrobatics(state: &mut CombatState, _t: Option<CreatureUid>) 
     // UpgradeValueBy(1m)` → draw 3 base / draw 4 upgraded.
     let draws = if current_card_upgraded(state) { 4 } else { 3 };
     let _ = sts2_core::cards::draw_via_state(state, draws);
-    request_discard_from_hand(state, 1);
+    // The same segment the suspended draw's resume runs (Phase 3 slice 6).
+    let _ = sts2_core::exec::card_body(
+        state,
+        sts2_core::exec::BodySeg::DiscardFromHand,
+        1,
+        sts2_core::exec::BodySeg::card_operand(sts2_core::cards::CardId::Acrobatics),
+    );
     EffectResult::Resolved
 }
 

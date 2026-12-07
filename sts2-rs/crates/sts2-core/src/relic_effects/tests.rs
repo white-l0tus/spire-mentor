@@ -1321,6 +1321,7 @@ fn modify_block_multiplicative_register_and_dispatch_roundtrip() {
 fn h_modify_damage_multiplicative_half(
     state: &CombatState,
     _ctx: &crate::hooks::DamageCtx,
+    _src: crate::calc::CardSource,
 ) -> crate::hooks::DamageMul {
     if !player_owns_relic(state, crate::RelicKind::PaperPhrog) {
         return crate::hooks::DamageMul::ONE;
@@ -1331,6 +1332,7 @@ fn h_modify_damage_multiplicative_half(
 fn h_modify_damage_multiplicative_double(
     state: &CombatState,
     _ctx: &crate::hooks::DamageCtx,
+    _src: crate::calc::CardSource,
 ) -> crate::hooks::DamageMul {
     if !player_owns_relic(state, crate::RelicKind::VitruvianMinion) {
         return crate::hooks::DamageMul::ONE;
@@ -1352,6 +1354,7 @@ static RE_REGISTER_DOUBLE_CALLS: AtomicUsize = AtomicUsize::new(0);
 fn h_re_register_half(
     state: &CombatState,
     _ctx: &crate::hooks::DamageCtx,
+    _src: crate::calc::CardSource,
 ) -> crate::hooks::DamageMul {
     RE_REGISTER_HALF_CALLS.fetch_add(1, Ordering::SeqCst);
     if !player_owns_relic(state, crate::RelicKind::AmethystAubergine) {
@@ -1363,6 +1366,7 @@ fn h_re_register_half(
 fn h_re_register_double(
     state: &CombatState,
     _ctx: &crate::hooks::DamageCtx,
+    _src: crate::calc::CardSource,
 ) -> crate::hooks::DamageMul {
     RE_REGISTER_DOUBLE_CALLS.fetch_add(1, Ordering::SeqCst);
     if !player_owns_relic(state, crate::RelicKind::AmethystAubergine) {
@@ -1400,7 +1404,11 @@ fn register_modify_damage_multiplicative_replaces_on_same_relic_id() {
 
     // Direct fn-pointer call (avoids the registry walk picking up
     // other tests' listeners). The resolved handler must be double.
-    let _ = resolved(&CombatState::default(), &crate::hooks::DamageCtx::default());
+    let _ = resolved(
+        &CombatState::default(),
+        &crate::hooks::DamageCtx::default(),
+        crate::calc::CardSource::Resolving,
+    );
 
     assert_eq!(
         RE_REGISTER_HALF_CALLS.load(Ordering::SeqCst),
@@ -9229,6 +9237,7 @@ fn discard_from_hand_and_draw_duplicate_selection_draws_per_actual_discard() {
         0,
         5,
         true,
+        crate::ChoiceOrigin::LEGACY,
     );
 
     // The corpus selection verbatim: options 1, 3, 0, 0 (duplicate), 2 —

@@ -2061,16 +2061,21 @@ pub struct RunState {
     /// like [`Self::ooc_potion_actions`], off unless the host's policy can
     /// score the action.
     pub card_reward_reroll_actions: bool,
-    /// Combats copy it to `CombatState::defer_side_turn_start_on_pick`: the
-    /// AlphaDefect host's turn-start order around a setup pick. Off by default.
-    pub host_defers_side_turn_start: bool,
-    /// The host's deck selects return the picked cards in the order they
-    /// were picked (the AlphaDefect host's `CardSelectDecision` resolves
-    /// `_selected` as clicked), not in offer order. Off by default.
-    pub host_selections_in_pick_order: bool,
-    /// Combats copy it to `CombatState::host_test_mode`: the AlphaDefect host
-    /// runs the game with `TestMode.IsOn`. Off by default.
-    pub host_test_mode: bool,
+    /// The host semantics this run is simulated under: turn-start pick
+    /// timing, deck-select pick order, `TestMode` (see
+    /// [`crate::HostProfile`]). [`HostProfile::GAME`](crate::HostProfile::GAME)
+    /// by default (the parity mode); the AlphaDefect host sets
+    /// [`HostProfile::ALPHADEFECT_HOST`](crate::HostProfile::ALPHADEFECT_HOST).
+    /// Combats copy it once through [`Self::combat_host_profile`], which
+    /// re-derives `interactive_turn_start_picks` from
+    /// [`Self::has_agent_decisions`] (the value stored here is ignored).
+    /// Replaces the former `host_defers_side_turn_start`,
+    /// `host_selections_in_pick_order` and `host_test_mode` bools.
+    pub host: crate::HostProfile,
+    /// Engine-owned display state that outlives a combat (plan §3.5.3,
+    /// Phase 2.6): what C# model objects still show after the fight. Not
+    /// hashed ([`crate::hashing::run_hash`] walks named fields).
+    pub obs_shadow: crate::obs_shadow::RunObsShadow,
     /// Crystal Sphere's event Rng after its rewards were rolled: its card
     /// rewards carry it as their `CardCreationOptions` Rng override, so
     /// Driftwood's re-roll draws on from here (`CrystalSphereCardReward.
@@ -2662,9 +2667,8 @@ impl Default for RunState {
             withhold_abandon_run_options: false,
             ooc_potion_actions: false,
             card_reward_reroll_actions: false,
-            host_defers_side_turn_start: false,
-            host_selections_in_pick_order: false,
-            host_test_mode: false,
+            host: crate::HostProfile::GAME,
+            obs_shadow: crate::obs_shadow::RunObsShadow::default(),
             crystal_sphere_reward_rng: None,
             deck_select_screens: false,
             deck_select_picked: Vec::new(),
@@ -2808,6 +2812,17 @@ impl RunState {
             && self.direct_event_relic_grant
             && self.crystal_sphere_digger
             && self.withhold_abandon_run_options
+    }
+
+    /// The [`crate::HostProfile`] a combat entered from this run runs under:
+    /// [`Self::host`] with `interactive_turn_start_picks` derived from
+    /// [`Self::has_agent_decisions`] (a run with agent decisions gets real
+    /// turn-start pick screens; the parity mode auto-takes them).
+    #[inline]
+    #[must_use]
+    pub fn combat_host_profile(&self) -> crate::HostProfile {
+        self.host
+            .with_interactive_turn_start_picks(self.has_agent_decisions())
     }
 
     /// Whether every flag [`Self::set_agent_decisions`] sets is off (the
@@ -3393,6 +3408,9 @@ impl RunState {
     /// Bead `sts2-rs-6ynt.4.1` (P7 events framework).
     pub fn enter_event_room(&mut self, event_id: crate::events::EventId) {
         self.bind_event(event_id);
+        // No gold snapshot on this path, as before Phase 2.8 slice 5 (see
+        // `RoomEntrySnap`: ledger candidate).
+        self.event_state.entry.gold = None;
         self.enter_current_event_room();
     }
 
@@ -3408,7 +3426,7 @@ impl RunState {
         // Fresh event → fresh multi-page scratch (page 0, no RNG, no
         // slots). Single-page events never read it. Bead `sts2-rs-2guyj`.
         self.event_state = crate::events::MultiPageEventState::default();
-        self.event_state.initial_hp = Some(self.current_hp);
+        self.event_state.entry = crate::events::RoomEntrySnap::capture(self);
         // A Combat-layout event builds its fight's creatures on entry, rolling
         // each one's HP off `Rng.Niche` before `AfterRoomEntered`
         // (EventRoom.cs:70-72 → EventModel.cs:383-402), even if the player
@@ -4342,8 +4360,18 @@ impl RunState {
                         source_pile: None,
                     })
                     .collect();
-                let opened =
-                    self.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false);
+                // `SmithRestSiteOption.cs`: `FromDeckForUpgrade(prefs(UpgradeSelectionPrompt, 1))`.
+                let opened = self.request_card_choice(
+                    crate::ChoiceKind::CardSelect,
+                    options,
+                    1,
+                    1,
+                    false,
+                    crate::ChoiceOrigin::unsourced(
+                        crate::SelectMode::FromDeckForUpgrade,
+                        crate::PromptKey::ToUpgrade,
+                    ),
+                );
                 if opened {
                     RestSiteActionOutcome::SmithAwaitingChoice
                 } else {
@@ -4669,6 +4697,7 @@ impl RunState {
         min_select: u8,
         max_select: u8,
         can_skip: bool,
+        origin: crate::ChoiceOrigin,
     ) -> bool {
         if options.is_empty() {
             return false;
@@ -4689,6 +4718,7 @@ impl RunState {
         let min_clamped = min_select.min(max_clamped);
         self.pending_choice = Some(crate::PendingChoice {
             kind,
+            origin,
             options,
             min_select: min_clamped,
             max_select: max_clamped,
@@ -4745,6 +4775,11 @@ impl RunState {
             max_count,
             max_count,
             false,
+            // `PaelsTooth.cs`: `FromDeckForRemoval(prefs(RemoveSelectionPrompt, Cards))`.
+            crate::ChoiceOrigin::unsourced(
+                crate::SelectMode::FromDeckForRemoval,
+                crate::PromptKey::ToRemove,
+            ),
         )
     }
 
@@ -6864,6 +6899,11 @@ impl RunState {
             count_u8,
             count_u8,
             false,
+            // `NewLeaf.cs`: `FromDeckForTransformation(prefs(TransformSelectionPrompt, Cards))`.
+            crate::ChoiceOrigin::unsourced(
+                crate::SelectMode::FromDeckForTransformation,
+                crate::PromptKey::ToTransform,
+            ),
         )
     }
 
@@ -8089,7 +8129,14 @@ mod tests {
                 source_pile: None,
             },
         ];
-        let opened = rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false);
+        let opened = rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(opened);
         let pc = rs.pending_choice.as_ref().expect("slot opened");
         assert_eq!(pc.options.len(), 3);
@@ -8105,7 +8152,14 @@ mod tests {
         use crate::cards::CardId;
         use crate::{ChoiceKind, ChoiceOption};
         let mut rs = RunState::default();
-        assert!(!rs.request_card_choice(ChoiceKind::CardSelect, vec![], 1, 1, false));
+        assert!(!rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            vec![],
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert!(rs.pending_choice.is_none());
 
         let opts = vec![ChoiceOption {
@@ -8114,9 +8168,23 @@ mod tests {
             card_uid: None,
             source_pile: None,
         }];
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts.clone(), 1, 1, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts.clone(),
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         // Second open is rejected.
-        assert!(!rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false));
+        assert!(!rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
     }
 
     /// Bead `sts2-rs-70anj.3.13`: `resolve_pending_card_choice` returns
@@ -8148,7 +8216,14 @@ mod tests {
                 source_pile: None,
             },
         ];
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
 
         // Out-of-range → None, slot still open.
         assert!(rs.resolve_pending_card_choice(&[7]).is_none());
@@ -8180,7 +8255,14 @@ mod tests {
                 })
                 .collect();
         // min=2, max=3.
-        assert!(rs.request_card_choice(ChoiceKind::CardSelect, opts, 2, 3, false));
+        assert!(rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            2,
+            3,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
 
         // Count below min.
         assert!(rs.resolve_pending_card_choice(&[0]).is_none());
@@ -8213,13 +8295,27 @@ mod tests {
         }];
 
         // can_skip = false → skip returns false, slot intact.
-        rs.request_card_choice(ChoiceKind::CardSelect, opts.clone(), 1, 1, false);
+        rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts.clone(),
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(!rs.skip_pending_card_choice());
         assert!(rs.pending_choice.is_some());
 
         // Resolve to clear, then re-open with can_skip = true.
         let _ = rs.resolve_pending_card_choice(&[0]);
-        rs.request_card_choice(ChoiceKind::CardSelect, opts, 1, 1, true);
+        rs.request_card_choice(
+            ChoiceKind::CardSelect,
+            opts,
+            1,
+            1,
+            true,
+            crate::ChoiceOrigin::LEGACY,
+        );
         assert!(rs.skip_pending_card_choice());
         assert!(rs.pending_choice.is_none());
     }
@@ -10944,12 +11040,26 @@ mod tests {
         rs.master_deck.extend([anger_up, anger, strike]);
 
         let options: Vec<_> = rs.upgradable_deck_cards().into_iter().map(opt).collect();
-        assert!(rs.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false));
+        assert!(rs.request_card_choice(
+            crate::ChoiceKind::CardSelect,
+            options,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert_eq!(rs.card_select_option_deck_indices(), vec![Some(1), Some(2)]);
 
         rs.pending_choice = None;
         let options = vec![opt(CardId::StrikeIronclad)];
-        assert!(rs.request_card_choice(crate::ChoiceKind::CardSelect, options, 1, 1, false));
+        assert!(rs.request_card_choice(
+            crate::ChoiceKind::CardSelect,
+            options,
+            1,
+            1,
+            false,
+            crate::ChoiceOrigin::LEGACY,
+        ));
         assert_eq!(rs.card_select_option_deck_indices(), vec![None]);
     }
 

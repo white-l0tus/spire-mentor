@@ -7,7 +7,11 @@ use super::prelude::*;
 /// same shape as [`play_secret_technique`] but filtered to
 /// `CardType::Attack`. Bead `sts2-rs-1xmxp`.
 pub(crate) fn play_secret_weapon(state: &mut CombatState, _t: Option<CreatureUid>) -> EffectResult {
-    move_card_from_draw_to_hand_by_type(state, sts2_core::cards::CardType::Attack);
+    move_card_from_draw_to_hand_by_type(
+        state,
+        sts2_core::cards::CardType::Attack,
+        sts2_core::cards::CardId::SecretWeapon,
+    );
     EffectResult::Resolved
 }
 

@@ -26,6 +26,7 @@ use crate::cards::spec_index::card_pod_from_id;
 /// cards are cloned fresh into each combat and never reset on the run side).
 /// A MadScience obtained any other way (default-constructed) is still
 /// Attack / no rider → 12 damage.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_mad_science(
     state: &mut CombatState,
     target: Option<CreatureUid>,

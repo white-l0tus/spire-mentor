@@ -11,7 +11,6 @@
 //! (the host's own per-run records included).
 
 use fool_alphadefect_adapter::host::HostFrame;
-use fool_alphadefect_adapter::obs::Globals;
 use fool_alphadefect_adapter::Host;
 use sts2_core::run_manager::{RunAction, RunManager};
 use sts2_core::{Action, CombatState};
@@ -55,8 +54,8 @@ pub fn host_index(host: &Host, a: &Action) -> Option<usize> {
 }
 
 /// `line` played from the host's current decision on copies of `host` and
-/// `rm`: the copies after it and the frame they stand on. The encoder's
-/// process-wide latches are put back as they were.
+/// `rm`: the copies after it and the frame they stand on (the copied host
+/// carries its own encoder latches; `host` is left as it was).
 ///
 /// # Errors
 ///
@@ -67,7 +66,6 @@ pub fn replay(
     rm: &RunManager,
     line: &[Action],
 ) -> Result<(Host, RunManager, Option<HostFrame>), String> {
-    let g = Globals::save();
     let out = (|| {
         let mut h = host.clone();
         let mut r = rm.clone();
@@ -80,7 +78,6 @@ pub fn replay(
         }
         Ok((h, r, last))
     })();
-    g.restore();
     out
 }
 
@@ -1366,7 +1363,6 @@ fn greedy_line(
     eval: &impl Eval,
     ctx: &FrontCtx,
 ) -> Result<Leaf, String> {
-    let g = Globals::save();
     let out = (|| {
         let mut h = host.clone();
         let mut r = rm.clone();
@@ -1438,7 +1434,6 @@ fn greedy_line(
         }
         Err("greedy: line too long".into())
     })();
-    g.restore();
     out
 }
 
@@ -1468,7 +1463,6 @@ fn play_line(
     root: &Frame,
     ctx: &FightCtx,
 ) -> Result<(Option<Frame>, f64), String> {
-    let g = Globals::save();
     let out = (|| {
         let mut h = host.clone();
         let mut r = rm.clone();
@@ -1501,7 +1495,6 @@ fn play_line(
         }
         Ok((f.map(|o| o.frame), acc.acc))
     })();
-    g.restore();
     out
 }
 
@@ -1860,14 +1853,13 @@ pub struct NetStats {
 /// Values fight states with the fight net, straight from engine states: a
 /// state is put into a scratch copy of the run and observed by a copy of the
 /// host (no replay of the line), its fight tokens read by the net through a
-/// token cache. The encoder's process-wide latches are those of the root.
+/// token cache. Each copy of the host starts from the root's encoder latches.
 pub struct LeafEval<'a> {
     pub host: &'a Host,
     pub rm: &'a RunManager,
     scratch: RunManager,
     pub net: &'a Net,
     pub cache: Cache,
-    g: Globals,
     toks: Vec<Tok>,
     acc: Vec<f32>,
     /// Observe leaf frames as after a step (the host notes a step).
@@ -1924,7 +1916,6 @@ impl<'a> LeafEval<'a> {
             scratch: rm.clone(),
             net,
             cache: Cache::new(1 << 18),
-            g: Globals::save(),
             toks: Vec::new(),
             acc: vec![0.0; net.acc_len()],
             stepped: false,
@@ -1970,11 +1961,9 @@ impl<'a> LeafEval<'a> {
     ///
     /// The host fails to observe it.
     pub fn frame_of(&mut self, st: &CombatState) -> Result<HostFrame, String> {
-        self.g.restore();
         self.scratch.combat = Some(st.clone());
         let mut h = self.host.clone();
         let f = h.observe(&mut self.scratch, self.stepped);
-        self.g.restore();
         self.frames += 1;
         f
     }
@@ -2031,7 +2020,6 @@ impl<'a> LeafEval<'a> {
         if !st.player_won || st.player.current_hp <= 0 {
             return self.settled(false, 0, 1, mask) - spent;
         }
-        self.g.restore();
         let mut r = self.rm.clone();
         r.combat = Some(st.clone());
         let mut h = self.host.clone();
@@ -2044,7 +2032,6 @@ impl<'a> LeafEval<'a> {
                 break;
             }
         }
-        self.g.restore();
         let rs = &r.run_state;
         self.settled(rs.current_hp > 0, rs.current_hp, rs.max_hp, mask) - spent
     }
@@ -2097,7 +2084,6 @@ impl<'a> LeafEval<'a> {
     /// A move is not a host candidate, or the host refuses it.
     pub fn replay(&mut self, line: &[Move], seed: u64) -> Result<f64, String> {
         self.replays += 1;
-        self.g.restore();
         let out = (|| {
             let (mut h, mut r, fr, _) = replay_endpoint(self.host, self.rm, line, seed as u32)?;
             let live = r.phase() == RunPhase::Combat && r.combat.as_ref().is_some_and(|c| !c.is_over);
@@ -2121,7 +2107,6 @@ impl<'a> LeafEval<'a> {
             let alive = !(rs.current_hp <= 0 || (rs.is_over && !rs.player_won));
             Ok(self.settled(alive, rs.current_hp, rs.max_hp, mask) - spent)
         })();
-        self.g.restore();
         out
     }
 }
@@ -2129,7 +2114,7 @@ impl<'a> LeafEval<'a> {
 use sts2_core::run_manager::Phase as RunPhase;
 
 /// Replay a segment through forced moves to the exact host frame used by
-/// LeafEval::replay. The caller owns the encoder latches and must restore them.
+/// LeafEval::replay, on copies of the host and run (with their own encoder latches).
 pub fn replay_endpoint(host: &Host, rm: &RunManager, line: &[Move], seed: u32)
     -> Result<(Host, RunManager, HostFrame, u32), String> {
     let mut h = host.clone();
@@ -2522,7 +2507,13 @@ pub(crate) mod tests {
         s.combat_log.music_box_card_being_played = Some(u);
         assert!(!exchangeable(&s, u));
         s.combat_log.music_box_card_being_played = None;
-        sts2_core::fool::fool_mut(&mut s).aim_source = Some(u);
+        let _ = sts2_core::fool::fool_mut(&mut s);
+        let latches = sts2_core::attack::AttackLatches {
+            aim: None,
+            aim_source: Some(u),
+            quietus: false,
+        };
+        s.attacks.restore(0, latches, None);
         assert!(!exchangeable(&s, u) && exchangeable(&s, other));
     }
 

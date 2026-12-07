@@ -108,6 +108,11 @@ pub(crate) fn play_seance(state: &mut CombatState, _target: Option<CreatureUid>)
                 1,
                 1,
                 false,
+                // `Seance.cs`: `FromCombatPile(Draw, prefs(TransformSelectionPrompt))`, no source.
+                sts2_core::ChoiceOrigin::unsourced(
+                    sts2_core::SelectMode::FromCombatPile,
+                    sts2_core::PromptKey::ToTransform,
+                ),
             );
         }
     }

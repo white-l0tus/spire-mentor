@@ -179,7 +179,9 @@ mod tests {
             min_select: u8::from(!can_skip),
             max_select: 1,
             can_skip,
-            ..Default::default()
+            origin: sts2_core::ChoiceOrigin::LEGACY,
+            post_effect: None,
+            picked: Default::default(),
         }
     }
 

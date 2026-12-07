@@ -1,7 +1,7 @@
 //! AD search's worlds on the engine: a reseed keeps what the player sees
 //! and redraws what they do not.
 
-use fool_alphadefect_adapter::obs::{Frame, Globals};
+use fool_alphadefect_adapter::obs::Frame;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use sts2_alphadefect::ad_search::{hdr, Worlds};
 use sts2_alphadefect::ad_world::{reseed, EngineWorlds};
@@ -36,11 +36,9 @@ fn first_fight(seed: &str) -> (Host, RunManager) {
 }
 
 fn observe(host: &Host, rm: &RunManager) -> Frame {
-    let g = Globals::save();
     let mut h = host.clone();
     let mut r = rm.clone();
     let f = h.observe(&mut r, false).expect("observe").frame;
-    g.restore();
     f
 }
 

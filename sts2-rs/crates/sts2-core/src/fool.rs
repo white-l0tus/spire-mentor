@@ -69,7 +69,7 @@ impl ArrowSlot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MelodyTurn {
     /// `(player turn number, side == Player)` the tallies belong to; `None` = empty.
-    pub stamp: Option<(u16, bool)>,
+    pub stamp: Option<(crate::TurnStamp, bool)>,
     /// Finished plays this turn per note, index [`note_index`].
     pub finished: [u8; 3],
     /// Finished plays this turn carrying any note.
@@ -95,13 +95,11 @@ pub struct FoolState {
     pub play_seq: u32,
     /// Open plays, innermost last: `(seq, card)`.
     pub open_plays: SmallVec<[(u32, CardUid); 4]>,
-    /// `AimPower` latch: the Aim amount when the latched arrow attack began
-    /// (`amountWhenAttackStarted`); `None` = no attack latched.
-    pub aim_latch: Option<i32>,
-    /// The latched attack command's `ModelSource`: the card resolving when
-    /// [`Self::aim_latch`] was taken (`None` = a cardless command). Arrow
-    /// damage from any other card gets no Aim while the latch stands.
-    pub aim_source: Option<CardUid>,
+    // Phase 1.7: the attack-command latches `aim_latch` (`AimPower`
+    // `amountWhenAttackStarted`), `aim_source` (the latched command's
+    // `ModelSource`), `quietus_latched` and `arrow_attack_depth` moved to the
+    // attack record's latch table, `CombatState::attacks`
+    // (`crate::attack::AttackLatches`).
     /// An `AimPower` instance that outlived its latched attack (Aim gained
     /// during it): `(power id, the attack's card, amountWhenAttackStarted)`.
     /// C# never clears `Data.commandToModify`, so that instance latches no
@@ -109,10 +107,6 @@ pub struct FoolState {
     /// (`AimPower.cs` `BeforeAttack` / `ModifyDamageAdditive`). Stale once the
     /// instance is gone (LS08367).
     pub aim_spent: Option<(core::num::NonZeroU32, Option<CardUid>, i32)>,
-    /// `QuietusPower` latch: an arrow attack is boosted and will spend it.
-    pub quietus_latched: bool,
-    /// Nesting depth of open arrow attack commands.
-    pub arrow_attack_depth: u8,
     /// `StretchPower` latch: `(card, amountWhenCardStarted, gaveBonusBlock)`
     /// for the block card whose play it boosts.
     pub stretch_latch: Option<(CardUid, i32, bool)>,
@@ -127,17 +121,10 @@ pub struct FoolState {
     /// `AfterCardPlayed` listeners see.
     pub last_finished_seq: u32,
     /// `LullabyPower.ProccdThisTurn`, as the player turn it fired in.
-    pub lullaby_round: Option<u16>,
+    pub lullaby_turn: Option<crate::TurnStamp>,
     /// The card whose current play has begun an arrow attack command (see
     /// [`attack_skipped`]); cleared at every play start.
     pub attacked_card: Option<CardUid>,
-    /// `AfterCardPlayed` powers still owed to plays whose Lost Lute auto-play
-    /// surfaced a select, innermost last: the powers after the Lost Lute in
-    /// walk order ([`walk_defers`]), the card's tags, its play sequence and
-    /// whether it is an Attack. C# awaits the auto-play inside
-    /// `LostLutePower.AfterCardPlayed`, so the listeners after it (Motif's
-    /// draw, Calamity's card) run once the select is answered.
-    pub deferred_walks: SmallVec<[DeferredWalk; 1]>,
 }
 
 /// Index of a melody note in the per-note arrays.
@@ -249,7 +236,7 @@ pub fn arrows_in(state: &CombatState, creature: CreatureUid) -> usize {
         .map_or(0, |(_, a)| a.len())
 }
 
-fn is_alive(state: &CombatState, creature: CreatureUid) -> bool {
+pub(crate) fn is_alive(state: &CombatState, creature: CreatureUid) -> bool {
     crate::creature_by_id(&state.creatures, creature.0).is_some_and(|c| c.current_hp > 0)
 }
 
@@ -273,8 +260,32 @@ pub fn try_shoot_arrow(state: &mut CombatState, from_card: bool) -> Option<usize
 /// to `target` with `Move | FromArrow`, wrapped in the Aim / Quietus
 /// `BeforeAttack` latch and `AfterAttack` spend. Returns the total HP loss.
 pub fn arrow_attack(state: &mut CombatState, target: CreatureUid, base: i32, hits: u32) -> i32 {
-    begin_arrow_attack(state);
-    let card = crate::card_effects::originating_card_id(state);
+    arrow_attack_from(state, target, base, hits, crate::calc::CardSource::Resolving)
+}
+
+/// [`arrow_attack`] for a command whose card source is stated (`src`).
+pub fn arrow_attack_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    base: i32,
+    hits: u32,
+    src: crate::calc::CardSource,
+) -> i32 {
+    begin_arrow_attack_from(state, src);
+    let card = src.inst(state).map(|c| c.card_id);
+    // Frame drive (Phase 2.5): the hits through `Frame::Attack`.
+    if state.host.drive.frames() {
+        let atk = crate::attack::Attack::single(target)
+            .per_hit(base)
+            .hits(hits)
+            .arrow();
+        if let Some(total) =
+            crate::exec::attack_framed(state, atk, crate::exec::HitCard::Fixed(card))
+        {
+            end_arrow_attack(state);
+            return total;
+        }
+    }
     let mut total = 0;
     for _ in 0..hits {
         if !is_alive(state, target) {
@@ -299,22 +310,32 @@ pub fn arrow_attack(state: &mut CombatState, target: CreatureUid, base: i32, hit
 /// [`shoot_arrow_at_target`] (BlossomShot, RainShot, ...) bracket their
 /// damage with this pair too.
 pub fn begin_arrow_attack(state: &mut CombatState) {
+    begin_arrow_attack_from(state, crate::calc::CardSource::Resolving);
+}
+
+/// [`begin_arrow_attack`] for a command whose card source is stated
+/// (`src`; a card body's [`crate::card_cx::CardCx`]). Opens the command's
+/// [`crate::attack::AttackRec`] (or joins the open one as a nested command)
+/// and takes its latches: Aim's start amount and source when no command is
+/// latched and no spent Aim instance stands, and Quietus.
+pub fn begin_arrow_attack_from(state: &mut CombatState, src: crate::calc::CardSource) {
     let aim = player_power_amount(state, PowerKind::Aim);
     let quietus = player_power_amount(state, PowerKind::Quietus) > 0;
-    let card = crate::card_effects::resolving_card_uid(state);
+    let card = src.uid(state);
     let spent_live = live_aim_spent(state);
     let f = fool_mut(state);
     if card.is_some() {
         f.attacked_card = card;
     }
-    f.arrow_attack_depth = f.arrow_attack_depth.saturating_add(1);
-    if f.aim_latch.is_none() && aim > 0 && spent_live.is_none() {
-        f.aim_latch = Some(aim);
-        f.aim_source = card;
+    let t = &mut state.attacks;
+    let _ = t.open(card);
+    if t.latches().aim.is_none() && aim > 0 && spent_live.is_none() {
+        t.latch_aim(aim, card);
     }
     if quietus {
-        f.quietus_latched = true;
+        t.latch_quietus();
     }
+    t.begin_hits();
 }
 
 /// The resolving Attack card's play issues no `AttackCommand` after all
@@ -325,7 +346,12 @@ pub fn begin_arrow_attack(state: &mut CombatState) {
 /// unspent — unless this play already began an arrow attack, whose latch
 /// stands.
 pub fn attack_skipped(state: &mut CombatState) {
-    let Some(card) = crate::card_effects::resolving_card_uid(state) else {
+    attack_skipped_from(state, crate::calc::CardSource::Resolving);
+}
+
+/// [`attack_skipped`] for a play whose card source is stated (`src`).
+pub fn attack_skipped_from(state: &mut CombatState, src: crate::calc::CardSource) {
+    let Some(card) = src.uid(state) else {
         return;
     };
     if fool(state).is_some_and(|f| f.attacked_card == Some(card)) {
@@ -367,20 +393,28 @@ pub fn attack_skipped(state: &mut CombatState) {
 /// cardSource != null && cardSource != commandToModify.ModelSource`).
 #[must_use]
 pub fn aim_blocked_for_source(state: &CombatState) -> bool {
-    let Some(f) = fool(state) else {
+    aim_blocked_for_card_source(state, crate::calc::CardSource::Resolving)
+}
+
+/// [`aim_blocked_for_source`] for an explicit card source `src` (the damage
+/// fold's [`crate::calc::CardSource`]); the source is read at the same points.
+#[must_use]
+pub fn aim_blocked_for_card_source(state: &CombatState, src: crate::calc::CardSource) -> bool {
+    if fool(state).is_none() {
         return false;
-    };
+    }
     if let Some((_, source, _)) = live_aim_spent(state) {
-        return match crate::card_effects::resolving_card_uid(state) {
+        return match src.uid(state) {
             Some(card) => source != Some(card),
             None => false,
         };
     }
-    if f.aim_latch.is_none() {
+    let latch = state.attacks.latches();
+    if latch.aim.is_none() {
         return false;
     }
-    match crate::card_effects::resolving_card_uid(state) {
-        Some(source) => f.aim_source != Some(source),
+    match src.uid(state) {
+        Some(source) => latch.aim_source != Some(source),
         None => false,
     }
 }
@@ -411,15 +445,14 @@ pub fn live_aim_spent(
 /// `AimPower.AfterAttack` (spend the latched start amount) and
 /// `QuietusPower.AfterAttack` (remove itself) for the latched command.
 pub fn end_arrow_attack(state: &mut CombatState) {
-    let f = fool_mut(state);
-    f.arrow_attack_depth = f.arrow_attack_depth.saturating_sub(1);
-    if f.arrow_attack_depth > 0 {
+    let _ = fool_mut(state);
+    // The outermost command retires its record and hands the latches out.
+    let Some(latches) = state.attacks.close() else {
         return;
-    }
-    let aim = f.aim_latch.take();
-    let source = f.aim_source.take();
-    let quietus = std::mem::take(&mut f.quietus_latched);
-    if let Some(spent) = aim {
+    };
+    let source = latches.aim_source;
+    let quietus = latches.quietus;
+    if let Some(spent) = latches.aim {
         let id = aim_power_id(state);
         reduce_player_power(state, PowerKind::Aim, spent);
         // Aim gained during the attack keeps the instance alive with its
@@ -443,9 +476,24 @@ pub fn shoot_arrow_at_target(
     base: i32,
     hits: u32,
 ) -> bool {
-    shoot_arrow_at_target_with(state, target, |state| {
-        arrow_attack(state, target, base, hits);
-    })
+    shoot_arrow_at_target_from(state, target, base, hits, crate::calc::CardSource::Resolving)
+}
+
+/// [`shoot_arrow_at_target`] for a shot whose card source is stated (`src`).
+pub fn shoot_arrow_at_target_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    base: i32,
+    hits: u32,
+    src: crate::calc::CardSource,
+) -> bool {
+    let Some(slot) = try_shoot_at_living_target_from(state, target, src) else {
+        return false;
+    };
+    arrow_attack_from(state, target, base, hits, src);
+    crate::hooks::grant_latched_skittish(state);
+    impale(state, target, slot);
+    true
 }
 
 /// `ArrowCmd.ShootArrowAtTarget(target, player, ctx, card, actionToPerform)`:
@@ -470,14 +518,23 @@ pub fn shoot_arrow_at_target_with(
 
 /// Start a targeted shot and record a skipped attack when no shot can be made.
 pub fn try_shoot_at_living_target(state: &mut CombatState, target: CreatureUid) -> Option<usize> {
+    try_shoot_at_living_target_from(state, target, crate::calc::CardSource::Resolving)
+}
+
+/// [`try_shoot_at_living_target`] for a shot whose card source is stated.
+pub fn try_shoot_at_living_target_from(
+    state: &mut CombatState,
+    target: CreatureUid,
+    src: crate::calc::CardSource,
+) -> Option<usize> {
     if !enabled(state) || !is_alive(state, target) {
-        attack_skipped(state);
+        attack_skipped_from(state, src);
         return None;
     }
-    let from_card = crate::card_effects::resolving_card_uid(state).is_some();
+    let from_card = src.uid(state).is_some();
     let slot = try_shoot_arrow(state, from_card);
     if slot.is_none() {
-        attack_skipped(state);
+        attack_skipped_from(state, src);
     }
     slot
 }
@@ -562,6 +619,7 @@ fn remove_impaled_if_no_arrows(state: &mut CombatState, target: CreatureUid) {
 /// stuck in `target`. A `DestroyAfterImpaled` arrow is destroyed silently;
 /// otherwise `Hook.AfterArrowDislodged` runs and the arrow is retrieved.
 /// Does NOT remove an emptied `ImpaledPower` (callers do, as in C#).
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn dislodge_first(state: &mut CombatState, target: CreatureUid) {
     dislodge_first_from(state, target, crate::card_effects::resolving_card_uid(state));
 }
@@ -599,6 +657,7 @@ pub fn dislodge_arrow(state: &mut CombatState, target: CreatureUid) {
 }
 
 /// `ImpaledPower.DislodgeAllArrows` + `PowerCmd.Remove`.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn dislodge_all(state: &mut CombatState, target: CreatureUid) {
     dislodge_all_from(state, target, crate::card_effects::resolving_card_uid(state));
 }
@@ -615,6 +674,7 @@ fn dislodge_all_from(state: &mut CombatState, target: CreatureUid, source: Optio
 /// `ImpaledPower.AfterDamageReceived`: a powered attack hit from the
 /// applier (the player) on the impaled creature ticks `HitCounter`; at 0 it
 /// resets to 3, dislodges one arrow and drops an emptied power.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub fn on_damage_received(
     state: &mut CombatState,
     target: CreatureUid,
@@ -790,8 +850,8 @@ fn after_arrow_dislodged(state: &mut CombatState, source: Option<CardUid>) {
 
 // ───────────────────────────── melody ─────────────────────────────
 
-fn turn_stamp(state: &CombatState) -> (u16, bool) {
-    (state.turn_number(), state.side == Side::Player)
+fn turn_stamp(state: &CombatState) -> (crate::TurnStamp, bool) {
+    (state.turn_stamp(), state.side == Side::Player)
 }
 
 fn melody_now(state: &CombatState) -> Option<&MelodyTurn> {
@@ -1035,12 +1095,21 @@ pub fn apply_to_player(state: &mut CombatState, kind: PowerKind, amount: i32) {
 /// only when the state exists, so non-Fool hashes are unchanged. The play
 /// sequence numbers are bookkeeping, not game state, and are left out
 /// (only whether a note's first play happened is folded).
-pub fn hash_into<H: core::hash::Hasher>(f: &FoolState, h: &mut H) {
-    hash_play_state(f, h, false);
+///
+/// `latches` is the attack record's latch table
+/// ([`crate::attack::AttackTable::latches`]), folded where the `FoolState`
+/// fields it replaced were, so hashes are unchanged.
+pub fn hash_into<H: core::hash::Hasher>(
+    f: &FoolState,
+    latches: crate::attack::AttackLatches,
+    h: &mut H,
+) {
+    hash_play_state(f, latches, h, false);
 }
 
 pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     f: &FoolState,
+    latches: crate::attack::AttackLatches,
     h: &mut H,
     normalize_closed: bool,
 ) {
@@ -1053,13 +1122,13 @@ pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     m.melody_cards_finished.hash(h);
     m.started.hash(h);
     m.first_started_seq.map(|s| s != 0).hash(h);
-    f.aim_latch.hash(h);
-    f.aim_source.hash(h);
+    latches.aim.hash(h);
+    latches.aim_source.hash(h);
     f.aim_spent.hash(h);
-    f.quietus_latched.hash(h);
+    latches.quietus.hash(h);
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);
-    f.lullaby_round.hash(h);
+    f.lullaby_turn.hash(h);
     (if normalize_closed && f.open_plays.is_empty() {
         None
     } else {
@@ -1222,31 +1291,6 @@ pub const AFTER_CARD_PLAYED_KINDS: [PowerKind; 6] = [
     PowerKind::Tune,
 ];
 
-/// A parked `AfterCardPlayed` walk (see [`FoolState::deferred_walks`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DeferredWalk {
-    /// The power listeners after the Lost Lute, in walk order.
-    pub uids: SmallVec<[std::num::NonZeroU32; 4]>,
-    /// The played card's tags.
-    pub tags: CardTags,
-    /// The play's sequence number: the innermost (largest) play resumes first.
-    pub seq: u32,
-    /// Whether the played card is an Attack (Calamity).
-    pub is_attack: bool,
-    /// The played card (Stretch's latch).
-    pub card: Option<CardUid>,
-    /// The played card's type: Storm / Subroutine fire for a Power, Master
-    /// Planner for a Skill.
-    pub card_type: Option<crate::cards::CardType>,
-    /// Whether the played card is a Soul (Haunt, Devour Life).
-    pub is_soul: bool,
-    /// The per-play amounts the deferred listeners own, taken from their
-    /// arming when the walk parked ([`take_walk_snapshots`]). C# keys these
-    /// by card (`amountsForPlayedCards`), so the auto-played card that
-    /// surfaced the select re-arms and spends its own entry first.
-    pub snapshots: SmallVec<[(std::num::NonZeroU32, i32); 2]>,
-}
-
 /// The listeners a surfaced Lost Lute / Motif select holds back. C#
 /// `Hook.AfterCardPlayed` awaits each listener in `IterateHookListeners`
 /// order, so every seated-player power after the one that opened the select
@@ -1343,81 +1387,166 @@ pub fn walk_suspended(state: &CombatState, kind: PowerKind, surfaced_before: boo
     }
 }
 
+/// The `AfterCardPlayed` kinds C# v0.114.0 overrides on a power
+/// (`sts2-wiki/decompiled/v0.114.0`, every `*Power.cs` with
+/// `override Task AfterCardPlayed(`, test-only `MockCloneCardsOnPlayPower`
+/// excluded). A parked walk holds back only those of them that
+/// [`walk_defers`] lists; the rest run in their lanes before the select is
+/// answered (audit A-3, ledger candidate). [`count_walk_defer_gap`] counts
+/// them.
+pub const CS_AFTER_CARD_PLAYED_KINDS: [PowerKind; 39] = [
+    PowerKind::Afterimage,
+    PowerKind::BlackHole,
+    PowerKind::Calamity,
+    PowerKind::CurlUp,
+    PowerKind::DevourLifePower,
+    PowerKind::EchoForm,
+    PowerKind::Encore,
+    PowerKind::Enrage,
+    PowerKind::Ensemble,
+    PowerKind::Galvanic,
+    PowerKind::Gravity,
+    PowerKind::Haunt,
+    PowerKind::ImitationLearning,
+    PowerKind::Juggling,
+    PowerKind::LostLute,
+    PowerKind::Lullaby,
+    PowerKind::MasterPlanner,
+    PowerKind::Monologue,
+    PowerKind::Motif,
+    PowerKind::Oblivion,
+    PowerKind::PaleBlueDot,
+    PowerKind::Panache,
+    PowerKind::Rage,
+    PowerKind::Rupture,
+    PowerKind::SerpentForm,
+    PowerKind::Slow,
+    PowerKind::Smoggy,
+    PowerKind::Sneaky,
+    PowerKind::SongPath,
+    PowerKind::Storm,
+    PowerKind::Strangle,
+    PowerKind::Stretch,
+    PowerKind::Subroutine,
+    PowerKind::Tender,
+    PowerKind::Tune,
+    PowerKind::ViolentChord,
+    PowerKind::VitalSpark,
+    PowerKind::VoidForm,
+    PowerKind::WitheringPresence,
+];
+
+/// Count the walk-order listeners `after` a surfaced select that C# would
+/// hold back (a [`CS_AFTER_CARD_PLAYED_KINDS`] power) but this walk does not
+/// park (outside [`walk_defers`], or a lane kind when lanes do not defer).
+/// A meter for the ledger candidate (Phase 2.2); it changes nothing.
+pub fn count_walk_defer_gap(
+    state: &CombatState,
+    after: &[std::num::NonZeroU32],
+    defer_lanes: bool,
+) {
+    for &uid in after {
+        let Some(kind) = state.powers.get_by_id(uid).map(|p| p.kind) else {
+            continue;
+        };
+        let parked = walk_defers(kind) && (defer_lanes || !lane_defers(kind));
+        if !parked && CS_AFTER_CARD_PLAYED_KINDS.contains(&kind) {
+            crate::parity_counters::bump(crate::parity_counters::Counter::WalkDeferGap);
+        }
+    }
+}
+
+/// Park an `AfterCardPlayed` walk with listener snapshot `slots` on the exec
+/// stack ([`crate::exec::ExecStack::park_walk`]). Before Phase 2.2 the walk
+/// lived on `FoolState::deferred_walks`; the Fool state is still created
+/// here, as that push did.
+pub fn park_after_card_played(
+    state: &mut CombatState,
+    ev: crate::exec::CardPlayEv,
+    slots: &[crate::exec::ListenerRef],
+) {
+    let _ = fool_mut(state);
+    state
+        .exec
+        .park_walk(crate::exec::HookId::AfterCardPlayed, ev, slots);
+}
+
 /// Run the Fool `AfterCardPlayed` walks a surfaced Lost Lute auto-play
 /// deferred, innermost first. Returns `true` when one surfaced again (the
 /// rest stays owed).
 pub fn run_deferred_walks(state: &mut CombatState) -> bool {
-    loop {
-        // Innermost play first: a nested auto-play's walk can park before
-        // the play that auto-played it, so the order is by play sequence.
-        let Some(frame) = state.player.fool.as_mut().and_then(|f| {
-            let i = (0..f.deferred_walks.len()).max_by_key(|&i| f.deferred_walks[i].seq)?;
-            Some(f.deferred_walks.remove(i))
-        }) else {
-            return false;
-        };
-        if run_walk_frame(state, frame) {
+    // Innermost play first: a nested auto-play's walk can park before the
+    // play that auto-played it, so the order is by play sequence.
+    while let Some((walk, slots)) = state.exec.take_innermost_walk() {
+        if run_walk(state, walk, &slots) {
             return true;
         }
     }
+    false
 }
 
 /// Run the parked walk of the play with sequence `seq`, if any: an
 /// auto-played card's tail resuming (`TailResume::AfterPlayedWalk`). Returns
 /// `true` when it surfaced again.
 pub fn run_deferred_walk_of(state: &mut CombatState, seq: u32) -> bool {
-    let frame = state.player.fool.as_mut().and_then(|f| {
-        let i = f.deferred_walks.iter().position(|w| w.seq == seq)?;
-        Some(f.deferred_walks.remove(i))
-    });
-    frame.is_some_and(|frame| run_walk_frame(state, frame))
+    state
+        .exec
+        .take_walk_of(seq)
+        .is_some_and(|(walk, slots)| run_walk(state, walk, &slots))
 }
 
-fn run_walk_frame(state: &mut CombatState, frame: DeferredWalk) -> bool {
-    let DeferredWalk {
-        uids,
-        tags,
-        seq,
-        is_attack,
-        card,
-        card_type,
-        is_soul,
-        snapshots,
-    } = frame;
-    let owned = |uid| snapshots.iter().find(|(u, _)| *u == uid).map_or(0, |(_, v)| *v);
-    for (i, &uid) in uids.iter().enumerate() {
-        let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
-            continue;
-        };
-        let before = state.pending_choice.is_some();
-        match kind {
-            PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, is_attack),
-            PowerKind::Stretch => release_stretch(state, card),
-            PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
-            PowerKind::Panache => crate::hooks::panache_after_card_played(state, uid),
-            k if walk_defers_extra(k) || lane_defers(k) => crate::hooks::deferred_after_card_played(
-                state,
-                crate::hooks::DeferredListener { uid, kind: k, amount, owned: owned(uid), is_attack, is_soul, card, card_type },
-            ),
-            _ => after_card_played_power_for(state, kind, amount, tags, seq),
-        }
-        if walk_suspended(state, kind, before) {
-            let rest: SmallVec<[std::num::NonZeroU32; 4]> = uids[i + 1..].iter().copied().collect();
-            let snapshots = snapshots.iter().copied().filter(|(u, _)| rest.contains(u)).collect();
-            fool_mut(state).deferred_walks.push(DeferredWalk {
-                uids: rest,
-                tags,
-                seq,
-                is_attack,
-                card,
-                card_type,
-                is_soul,
-                snapshots,
-            });
+/// Walk `slots` (one step function, two drivers): the inline loop, or
+/// `Frame::HookWalk` under the frame drive.
+fn run_walk(
+    state: &mut CombatState,
+    walk: crate::exec::HookWalk,
+    slots: &[crate::exec::ListenerRef],
+) -> bool {
+    if state.host.drive.frames() {
+        return crate::exec::walk_framed(state, walk, slots);
+    }
+    for (i, &slot) in slots.iter().enumerate() {
+        if walk_listener_step(state, &walk.ev, slot) {
+            park_after_card_played(state, walk.ev, &slots[i + 1..]);
             return true;
         }
     }
     false
+}
+
+/// One listener of a resumed walk. Returns `true` when it surfaced a select
+/// (the caller parks the listeners after it).
+pub(crate) fn walk_listener_step(
+    state: &mut CombatState,
+    ev: &crate::exec::CardPlayEv,
+    slot: crate::exec::ListenerRef,
+) -> bool {
+    let uid = slot.uid;
+    let Some((kind, amount)) = state.powers.get_by_id(uid).map(|p| (p.kind, p.amount)) else {
+        return false;
+    };
+    let before = state.pending_choice.is_some();
+    match kind {
+        PowerKind::Calamity => crate::hooks::calamity_after_card_played(state, uid, ev.is_attack),
+        PowerKind::Stretch => release_stretch(state, ev.card),
+        PowerKind::SerpentForm => crate::hooks::serpent_after_card_played(state, uid),
+        PowerKind::Panache => crate::hooks::panache_after_card_played(state, uid),
+        k if walk_defers_extra(k) || lane_defers(k) => crate::hooks::deferred_after_card_played(
+            state,
+            crate::hooks::DeferredListener {
+                uid,
+                kind: k,
+                amount,
+                owned: slot.owned,
+                is_attack: ev.is_attack,
+                is_soul: ev.is_soul,
+                card: ev.card,
+                card_type: ev.card_type,
+            },
+        ),
+        _ => after_card_played_power_for(state, kind, amount, ev.tags, ev.seq),
+    }
+    walk_suspended(state, kind, before)
 }
 
 /// One Fool power's `AfterCardPlayed`, for the owner's play of a card with
@@ -1481,12 +1610,12 @@ pub(crate) fn after_card_played_power_for(
         // `LullabyPower`: once per turn, after all three notes were played →
         // Amount unpowered block.
         PowerKind::Lullaby => {
-            let round = state.turn_number();
+            let turn = state.turn_stamp();
             if !state.is_over
-                && fool(state).is_some_and(|f| f.lullaby_round != Some(round))
+                && fool(state).is_some_and(|f| f.lullaby_turn != Some(turn))
                 && melodies_this_turn(state) == 3
             {
-                fool_mut(state).lullaby_round = Some(round);
+                fool_mut(state).lullaby_turn = Some(turn);
                 crate::card_effects::gain_block_player_unpowered(state, amount);
             }
         }
@@ -1543,8 +1672,8 @@ pub(crate) fn after_card_played_power_for(
 /// played this turn, it counts as having fired.
 pub fn lullaby_after_applied(state: &mut CombatState) {
     if enabled(state) && melodies_this_turn(state) == 3 {
-        let round = state.turn_number();
-        fool_mut(state).lullaby_round = Some(round);
+        let turn = state.turn_stamp();
+        fool_mut(state).lullaby_turn = Some(turn);
     }
 }
 
@@ -1616,6 +1745,26 @@ pub fn stretch_block_bonus(
     props: crate::hooks::ValueProps,
     card_source: Option<CardUid>,
 ) -> i32 {
+    stretch_block_bonus_with_latch(
+        state,
+        amount,
+        props,
+        card_source,
+        fool(state).and_then(|f| f.stretch_latch),
+    )
+}
+
+/// [`stretch_block_bonus`] against an explicit `latch` instead of the state's
+/// `stretch_latch` (the observation kernel's Stretch preview, see
+/// [`stretch_preview_latch`]).
+#[must_use]
+pub fn stretch_block_bonus_with_latch(
+    state: &CombatState,
+    amount: i32,
+    props: crate::hooks::ValueProps,
+    card_source: Option<CardUid>,
+    latch: Option<(CardUid, i32, bool)>,
+) -> i32 {
     use crate::hooks::ValueProps;
     let Some(card) = card_source else {
         return 0;
@@ -1623,7 +1772,7 @@ pub fn stretch_block_bonus(
     if !props.contains(ValueProps::MOVE) || props.contains(ValueProps::UNPOWERED) {
         return 0;
     }
-    match fool(state).and_then(|f| f.stretch_latch) {
+    match latch {
         // v0.114.0 `StretchPower.ModifyBlockAdditive` returns
         // `amountWhenCardStarted` (the latch), not the live `Amount`.
         Some((latched, started, _)) if latched == card => {
@@ -1651,6 +1800,18 @@ pub fn stretch_block_bonus(
 /// nothing is latched.
 #[must_use]
 pub fn stretch_preview_state(state: &CombatState, card: CardUid) -> Option<CombatState> {
+    let latch = stretch_preview_latch(state, card)?;
+    let mut staged = state.clone();
+    fool_mut(&mut staged).stretch_latch = Some(latch);
+    Some(staged)
+}
+
+/// The latch [`stretch_preview_state`] would stage for `card`'s preview, or
+/// `None` when it would not stage one (no Stretch, a play already latched, or
+/// `card` gains no Block). Lets the calc kernel answer the preview without
+/// the clone ([`crate::calc::Overrides::stretch_preview`]).
+#[must_use]
+pub fn stretch_preview_latch(state: &CombatState, card: CardUid) -> Option<(CardUid, i32, bool)> {
     let amount = state.player_power_amount(PowerKind::Stretch);
     if amount <= 0
         || fool(state).is_some_and(|f| f.stretch_latch.is_some())
@@ -1658,9 +1819,7 @@ pub fn stretch_preview_state(state: &CombatState, card: CardUid) -> Option<Comba
     {
         return None;
     }
-    let mut staged = state.clone();
-    fool_mut(&mut staged).stretch_latch = Some((card, amount, false));
-    Some(staged)
+    Some((card, amount, false))
 }
 
 /// Record that the latched play's block took the Stretch bonus
@@ -1751,6 +1910,12 @@ pub fn ki_chant_pick(state: &mut CombatState, count: usize) {
                 .collect();
             state.open_hand_choice(crate::PendingChoice {
                 kind: crate::ChoiceKind::AddFromDrawByType,
+                // `KiChant.cs`: `FromCombatPile(Draw, prefs(SelectionScreenPrompt, 1))`.
+                origin: crate::ChoiceOrigin::card(
+                    crate::cards::CardId::KiChant,
+                    crate::SelectMode::FromCombatPile,
+                    crate::PromptKey::Own,
+                ),
                 options,
                 min_select: 1,
                 max_select: 1,

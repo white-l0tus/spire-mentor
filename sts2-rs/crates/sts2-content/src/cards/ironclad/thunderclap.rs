@@ -24,8 +24,14 @@ pub(crate) fn play_thunderclap(state: &mut CombatState, _t: Option<CreatureUid>)
     // enemies excluded.
     // Each target's apply is awaited (PowerCmd.cs:36-48): one that opens a
     // select inside a suspended draw parks the rest on that draw.
+    // The same segment the suspended draw's resume runs (Phase 3 slice 6).
     if let Some(targets) = state.thunderclap_vulnerable_targets() {
-        state.thunderclap_vulnerable(targets);
+        let _ = sts2_core::exec::card_body(
+            state,
+            sts2_core::exec::BodySeg::ThunderclapVulnerable,
+            i32::from(targets),
+            0,
+        );
         return EffectResult::Resolved;
     }
     let vuln_uids: Vec<CreatureUid> = state.enemy_uids.iter().copied().collect();

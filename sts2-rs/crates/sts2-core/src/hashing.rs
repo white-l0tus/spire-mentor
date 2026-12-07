@@ -678,8 +678,20 @@ fn hash_enemies_cards_items_pending_skipping<E: HashEncoding, H: Hasher>(
                 atomic.hash(h);
                 r.dying.hash(h);
             }
+            Some(crate::CapturedAction::EndTurn) => {
+                0xD3u8.hash(h);
+                r.dying.hash(h);
+            }
         }
         r.answers.hash(h);
+    }
+    // The frame stack (plan §3.1.2): a continuation held as a value — a walk
+    // parked behind an open select, or a frame left on the stack — tells two
+    // otherwise equal states apart. Hashed only when it holds anything, so
+    // every state with an idle stack (every rest state, I-A2) keeps its hash.
+    if !state.exec.is_idle() {
+        0xC4u8.hash(h);
+        state.exec.hash(h);
     }
 }
 
@@ -1094,7 +1106,7 @@ fn hash_player_tail<E: HashEncoding, H: Hasher>(
     // v0.113.0 The Fool: arrows / impaled lists / melody tallies. Folded only
     // when present, so every pre-Fool hash keeps its byte stream.
     if let Some(f) = p.fool.as_deref() {
-        crate::fool::hash_play_state(f, h, E::NORMALIZE_CLOSED_PLAY);
+        crate::fool::hash_play_state(f, state.attacks.latches(), h, E::NORMALIZE_CLOSED_PLAY);
     }
 
     // Defect orb belt. Bead `sts2-rs-jyd15`: the orb belt
@@ -1752,6 +1764,41 @@ mod tests {
         let a = CombatState::default();
         let b = CombatState::default();
         assert_eq!(state_hash(&a), state_hash(&b));
+    }
+
+    /// An idle frame stack adds nothing to any hash (rest states keep their
+    /// hash); a parked walk tells two otherwise equal states apart.
+    #[test]
+    fn exec_stack_is_hashed_only_when_not_idle() {
+        use crate::cards::CardTags;
+        use crate::exec::{CardPlayEv, HookId, ListenerRef};
+        let rest = CombatState::default();
+        assert!(rest.exec.is_idle());
+        let ev = |seq| CardPlayEv {
+            seq,
+            card: None,
+            tags: CardTags::default(),
+            card_type: None,
+            is_attack: false,
+            is_soul: false,
+        };
+        let walk = [ListenerRef {
+            uid: core::num::NonZeroU32::new(5).unwrap(),
+            owned: 0,
+        }];
+        let mut a = rest.clone();
+        a.exec.park_walk(HookId::AfterCardPlayed, ev(1), &walk);
+        let mut b = rest.clone();
+        b.exec.park_walk(HookId::AfterCardPlayed, ev(2), &walk);
+        assert!(!a.exec.is_idle());
+        for f in [state_hash, search_hash, tt_hash_v2, segment_tt_hash] {
+            assert_ne!(f(&a), f(&rest));
+            assert_ne!(f(&a), f(&b));
+        }
+        // Resuming the walk leaves the stack idle again: back to the rest hash.
+        let _ = a.exec.take_innermost_walk();
+        assert!(a.exec.is_idle());
+        assert_eq!(state_hash(&a), state_hash(&rest));
     }
 
     #[test]
@@ -2492,6 +2539,7 @@ mod tests {
     fn pending_choice_deterministic_clone() {
         let pc = PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![opt(CardId::StrikeIronclad, false), opt(CardId::Bash, true)],
             min_select: 1,
             max_select: 2,
@@ -2750,6 +2798,7 @@ mod tests {
         let _ = rm.run_state.rng.rewards.next_int_exclusive(0, 100);
         rm.run_state.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![opt(CardId::Bash, true)],
             min_select: 1,
             max_select: 1,
@@ -2824,6 +2873,7 @@ mod tests {
         // Combat-side pending choice with option payload + pick progress.
         cs.pending_choice = Some(PendingChoice {
             kind: ChoiceKind::CardSelect,
+            origin: crate::ChoiceOrigin::LEGACY,
             options: vec![
                 ChoiceOption {
                     card_id: CardId::StrikeIronclad,

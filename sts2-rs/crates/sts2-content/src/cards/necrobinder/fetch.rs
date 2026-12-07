@@ -37,6 +37,7 @@ use super::prelude::*;
 // The C# draw is additionally gated on `!HasBeenPlayedThisTurn`, which scans
 // `CombatManager.History.CardPlaysFinished` for a *finished* play of THIS card
 // instance during the current turn — see the GH #806 note in the body.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn play_fetch(state: &mut CombatState, target: Option<CreatureUid>) -> EffectResult {
     let t = target.expect("Fetch: enemy target required");
 

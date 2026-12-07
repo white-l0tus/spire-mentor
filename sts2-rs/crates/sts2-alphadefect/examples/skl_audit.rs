@@ -64,7 +64,6 @@ fn main() -> Result<(), String> {
         if !used.insert(hash(&seed)) {
             continue;
         }
-        fool_alphadefect_adapter::obs::COMBATS_WON.store(0, std::sync::atomic::Ordering::Relaxed);
         let (mut host, mut rm) = Host::new_run(&RunConfig {
             seed: seed.clone(),
             ascension: 10,

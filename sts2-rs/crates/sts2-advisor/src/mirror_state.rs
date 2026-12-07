@@ -1009,6 +1009,7 @@ pub fn open_injected_choice(
     replace_parked: bool,
 ) -> Result<(), String> {
     let mut carried_post = None;
+    let mut carried_origin = None;
     if let Some(parked) = &state.pending_choice {
         if !replace_parked {
             return Err(
@@ -1016,6 +1017,7 @@ pub fn open_injected_choice(
             );
         }
         carried_post = parked.post_effect.map(|pe| (parked.kind, pe));
+        carried_origin = Some((parked.kind, parked.origin));
         state.pending_choice = None;
     }
     let kind = choice_kind_from_python_name(kind)
@@ -1023,6 +1025,11 @@ pub fn open_injected_choice(
     // Only the SAME screen keeps the tail: a genuinely different injected
     // kind must not inherit a foreign card's post-effect.
     let carried_post = carried_post.and_then(|(pk, pe)| (pk == kind).then_some(pe));
+    // The same screen also keeps what opened it; a choice the engine did not
+    // derive has no stated origin.
+    let origin = carried_origin
+        .and_then(|(pk, o)| (pk == kind).then_some(o))
+        .unwrap_or(sts2_core::ChoiceOrigin::LEGACY);
     if min_select > max_select {
         return Err(format!(
             "open_injected_choice: min_select ({min_select}) > max_select ({max_select})"
@@ -1051,6 +1058,7 @@ pub fn open_injected_choice(
     }
     state.pending_choice = Some(PendingChoice {
         kind,
+        origin,
         options: parsed,
         min_select,
         max_select,

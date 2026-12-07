@@ -82,6 +82,7 @@ pub(crate) type PreviewFn = fn(&CombatState, &Card, Option<CreatureUid>) -> i32;
 /// in-flight card the handler's old `current_damage()` / `current_upgraded()`
 /// reads were implicitly about. Returns 0 when nothing is resolving, matching
 /// those helpers' own behaviour.
+#[allow(deprecated, clippy::disallowed_methods)] // I-D1 legacy card-source read (Phase 1.7)
 pub(crate) fn resolving_preview(
     state: &CombatState,
     f: PreviewFn,
@@ -130,6 +131,59 @@ pub fn calculated_value(
     })
 }
 
+/// [`calculated_value`] for a card-face preview stated as a calc source,
+/// without the scratch clone the observation encoder used: the same number as
+/// `calculated_value` on a clone of `state` whose `resolving_card` is
+/// `card.uid` and whose copy of `card` has `energy_spent = spent` (`src` is
+/// `Src::preview(card.uid, spent)`), with the Stretch preview folded in for a
+/// `CalculatedBlock` (`calc::Overrides::stretch_preview`, which is what
+/// `calculated_value` stages itself).
+///
+/// The `preview_*` formula receives `card` with `spent` applied (see
+/// [`calculated_raw_src`], which also answers Helix Drill's "is this card
+/// resolving" from `src`).
+#[must_use]
+pub fn calculated_value_src(
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+    src: sts2_core::calc::Src,
+) -> Option<i32> {
+    use sts2_core::calc::{self, BlockQuery, CalcMode, DamageQuery, Overrides};
+    let (f, kind) = preview_of(card.card_id, state.game_version)?;
+    let raw = raw_src(f, state, card, target, src);
+    let damage = |dealer: CreatureRef| {
+        let q = DamageQuery {
+            src: src.with_dealer(dealer),
+            target: target.map_or_else(|| absent_creature(state), CreatureRef::Enemy),
+            props: sts2_core::hooks::ValueProps::MOVE,
+            mode: CalcMode::Preview,
+        };
+        calc::damage(state, raw, &q).max(0)
+    };
+    Some(match kind {
+        ValueKind::Damage => damage(CreatureRef::Player),
+        ValueKind::OstyDamage => match sts2_core::card_effects::osty_dealer_ref(state) {
+            Some(dealer) => damage(dealer),
+            None => raw.max(0),
+        },
+        ValueKind::Block => {
+            let q = BlockQuery {
+                src,
+                target: CreatureRef::Player,
+                props: sts2_core::hooks::ValueProps::MOVE,
+                mode: CalcMode::Preview,
+            };
+            let ov = Overrides {
+                stretch_preview: true,
+                ..Overrides::NONE
+            };
+            calc::block_parts(state, &q, &ov).floor(raw)
+        }
+        ValueKind::Hits | ValueKind::Count => raw,
+    })
+}
+
 /// The card's `{Calculated*}` value with no damage / block hooks folded in —
 /// C# `CalculatedVar.Calculate(target)` (`CalculationBase + CalculationExtra x
 /// multiplier`). `None` for a card without one.
@@ -141,6 +195,48 @@ pub fn calculated_raw(
 ) -> Option<i32> {
     let (f, _) = preview_of(card.card_id, state.game_version)?;
     Some(f(state, card, target))
+}
+
+/// [`calculated_raw`] for a card-face preview stated as a calc source: the
+/// same number as `calculated_raw` on a clone of `state` whose
+/// `resolving_card` is `card.uid` and whose copy of `card` has
+/// `energy_spent = spent` (`src` is `Src::preview(card.uid, spent)`). The
+/// `preview_*` formula receives `card` with `spent` applied; Helix Drill's
+/// "is this card resolving" is read from `src`'s card source.
+#[must_use]
+pub fn calculated_raw_src(
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+    src: sts2_core::calc::Src,
+) -> Option<i32> {
+    let (f, _) = preview_of(card.card_id, state.game_version)?;
+    Some(raw_src(f, state, card, target, src))
+}
+
+/// `f(state, card, target)` as the source `src` would see it: `card` with
+/// the source's spent energy, and Helix Drill keyed to `src`'s card.
+fn raw_src(
+    f: PreviewFn,
+    state: &CombatState,
+    card: &Card,
+    target: Option<CreatureUid>,
+    src: sts2_core::calc::Src,
+) -> i32 {
+    use sts2_core::calc::CardSource;
+    let mut view = *card;
+    if let CardSource::Card {
+        energy_spent: Some(spent),
+        ..
+    } = src.card()
+    {
+        view.energy_spent = spent;
+    }
+    if card.card_id == CardId::HelixDrill {
+        let is_source = src.card().uid(state) == Some(card.uid);
+        return crate::cards::defect::helix_drill::helix_drill_hits(state, &view, is_source);
+    }
+    f(state, &view, target)
 }
 
 /// [`calculated_value`] for a card whose `{Calculated*}` placeholder is a
@@ -426,4 +522,169 @@ fn absent_creature(state: &CombatState) -> CreatureRef {
 fn preview_normality(state: &CombatState, _card: &Card, _target: Option<CreatureUid>) -> i32 {
     let started = i32::try_from(state.player.card_plays_started_this_turn).unwrap_or(i32::MAX);
     3 - started.min(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calculated_raw, calculated_raw_src, calculated_value, calculated_value_src};
+    use std::num::NonZeroU32;
+    use sts2_core::cards::{Card, CardId, CardTag, CardTags, CardType, EnchantmentId};
+    use sts2_core::{CardUid, CombatState, CreatureUid, PowerKind, PowerUid};
+
+    /// Every card in [`super::preview_of`].
+    const PREVIEWED: &[CardId] = &[
+        CardId::Anguish,
+        CardId::AshenStrike,
+        CardId::Barrage,
+        CardId::BeatIntoShape,
+        CardId::BodySlam,
+        CardId::Bully,
+        CardId::CompileDriver,
+        CardId::CrescentSpear,
+        CardId::DeathMarch,
+        CardId::DemonicShield,
+        CardId::ExpectAFight,
+        CardId::Finisher,
+        CardId::FlakCannon,
+        CardId::Flechettes,
+        CardId::GangUp,
+        CardId::HelixDrill,
+        CardId::GoldAxe,
+        CardId::HarmonicShield,
+        CardId::KnifeTrap,
+        CardId::LunarBlast,
+        CardId::MelodicShot,
+        CardId::MementoMori,
+        CardId::MindBlast,
+        CardId::Mirage,
+        CardId::Murder,
+        CardId::MyShinies,
+        CardId::NoEscape,
+        CardId::Normality,
+        CardId::PerfectedStrike,
+        CardId::PreciseCut,
+        CardId::Protector,
+        CardId::PullFromBelow,
+        CardId::Radiate,
+        CardId::Rattle,
+        CardId::Rend,
+        CardId::Sacrifice,
+        CardId::SoulStorm,
+        CardId::Squeeze,
+        CardId::Stack,
+        CardId::SteadyCadence,
+        CardId::Supermassive,
+        CardId::Synchronize,
+        CardId::TearAsunder,
+        CardId::TheTower,
+        CardId::TimesUp,
+        CardId::Unleash,
+        CardId::Voltaic,
+        CardId::WahSymphony,
+    ];
+
+    fn push_power(state: &mut CombatState, kind: PowerKind, amount: i32) {
+        let raw = u32::try_from(state.powers.len()).unwrap() + 1;
+        let id = NonZeroU32::new(raw).unwrap();
+        state.powers.push(sts2_core::Power {
+            id,
+            kind,
+            amount,
+            counter: 0,
+            applier: None,
+            skip_next_tick: false,
+        });
+        state.player.powers.push(PowerUid(id));
+    }
+
+    #[test]
+    fn src_preview_equals_the_resolving_clone() {
+        for version in [
+            sts2_core::GameVersion::V0_107_1,
+            sts2_core::GameVersion::V0_114_0,
+        ] {
+            for stretch in [false, true] {
+                let mut state = CombatState {
+                    game_version: version,
+                    ..CombatState::default()
+                };
+                state.player.current_hp = 50;
+                state.player.max_hp = 50;
+                state.player.block = 4;
+                // Helix Drill's hits subtract its own spent energy when it is
+                // the source.
+                state.combat_log.energy_spent_this_turn = 5;
+                state.init_player_creature();
+                state.sync_player_creature();
+                state.creatures.push(sts2_core::Creature {
+                    id: NonZeroU32::new(50).unwrap(),
+                    current_hp: 40,
+                    max_hp: 40,
+                    block: 3,
+                    powers: smallvec::SmallVec::new(),
+                    species: Some(sts2_core::MonsterKind::Nibbit),
+                    intent: None,
+                    intent_history: sts2_core::IntentHistory::default(),
+                    monster_id: sts2_core::MonsterId("Nibbit"),
+                    ai: None,
+                });
+                let enemy = CreatureUid::new(50).unwrap();
+                state.enemy_uids.push(enemy);
+                push_power(&mut state, PowerKind::Strength, 2);
+                push_power(&mut state, PowerKind::Dexterity, 1);
+                push_power(&mut state, PowerKind::OneForAll, 3);
+                if stretch {
+                    push_power(&mut state, PowerKind::Stretch, 2);
+                }
+                for (i, &id) in PREVIEWED.iter().enumerate() {
+                    let uid = CardUid::new(u32::try_from(i).unwrap() + 1).unwrap();
+                    let mut card = Card::pod_defaults();
+                    card.uid = uid;
+                    card.card_id = id;
+                    card.card_type = CardType::Attack;
+                    card.tags = CardTags::one(CardTag::Strike);
+                    if i % 3 == 0 {
+                        card.add_enchantment(EnchantmentId::Sharp, 2);
+                    }
+                    state.cards.push(card);
+                    state.player.hand.push(uid);
+                }
+                for spent in [None, Some(0), Some(2)] {
+                    for target in [None, Some(enemy)] {
+                        for card in state.cards.clone() {
+                            let mut scratch = state.clone();
+                            scratch.resolving_card = Some(card.uid);
+                            if let Some(spent) = spent {
+                                scratch.cards[card.uid.0.get() as usize - 1].energy_spent = spent;
+                            }
+                            let scratch_card = scratch.cards[card.uid.0.get() as usize - 1];
+                            let want = calculated_value(&scratch, &scratch_card, target);
+                            let got = calculated_value_src(
+                                &state,
+                                &card,
+                                target,
+                                sts2_core::calc::Src::preview(card.uid, spent),
+                            );
+                            assert_eq!(
+                                got, want,
+                                "{:?} spent {spent:?} target {target:?}",
+                                card.card_id
+                            );
+                            assert_eq!(
+                                calculated_raw_src(
+                                    &state,
+                                    &card,
+                                    target,
+                                    sts2_core::calc::Src::preview(card.uid, spent),
+                                ),
+                                calculated_raw(&scratch, &scratch_card, target),
+                                "raw {:?} spent {spent:?} target {target:?}",
+                                card.card_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
