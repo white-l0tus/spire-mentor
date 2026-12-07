@@ -8,7 +8,7 @@
 //! host's frame; `--mode greedy` plays its argmax (the in-game behaviour of
 //! the AlphaDefect brain).
 //!
-//! `--mode mcts --rooms boss,elite|all`: a fight turn (play a card, drink a
+//! `--mode mcts --rooms boss|boss,elite|all`: a fight turn (play a card, drink a
 //! potion, end the turn; no in-fight card selection open) in those rooms is
 //! answered as the live advisor answers it for a character it does not hand
 //! to the AlphaDefect brain. The fight goes through the engine wire
@@ -22,6 +22,29 @@
 //! (`tags_from_result`'s first). The pick maps back to the host's
 //! candidate by what it does (hand index and target, potion slot and
 //! target, end turn). Everything else stays the model's argmax.
+//!
+//! `--ad` (greedy mode): AlphaDefect's tree search in the `--rooms` fights.
+//! `--ad-boss-sims` / `--ad-boss-k` give boss fights their own simulations
+//! and root candidates, `--ad-hard-boss-sims` / `--ad-hard-boss-k` those of
+//! Act 3's bosses and Vantom (0, the default, keeps the value one level up).
+//!
+//! `--ooc-search`: the out-of-combat scenario lookahead
+//! ([`sts2_alphadefect::ooc_search`], which documents it) at the unsure
+//! rest-site, card-reward, shop, map and event decisions (the public redraw
+//! leaves out events and positions with hidden content it cannot redraw,
+//! `ooc_search::can_fork_at`): `--ooc-tau 0.82`,
+//! `--ooc-k 3`, `--ooc-worlds 4`, `--ooc-floors 3`, `--ooc-lam 0.06`,
+//! `--ooc-cvar 0`, `--ooc-min-z 0`, `--ooc-one-step`,
+//! `--ooc-reseed public|legacy` (public), `--ooc-compat` (the original's
+//! bugs, for the reproduction arm), `--ooc-no-event` (no search with an
+//! event open, which the public redraw never does). Two savings, off by default: `--ooc-halving` (a first stage
+//! of `--ooc-stage1-worlds` worlds, 0 for half of them; then it stops if the
+//! leader is ahead by `--ooc-early-z 1.5` standard errors or in every world,
+//! else the two best play the rest) and `--ooc-dedup-cands` (identical cards
+//! of a card select are one candidate). The record's `ooc_search` counts the
+//! searches by decision kind. The A/B arms: `--ooc-reseed legacy --ooc-compat` (D),
+//! `--ooc-reseed legacy` (L), `--ooc-reseed public` (P), plus
+//! `--ooc-reseed legacy --ooc-no-event` (L').
 //!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
@@ -91,6 +114,7 @@ use sts2_alphadefect::ad_search::{first_index, frame_keys};
 use sts2_alphadefect::boundary_utility::BoundaryArg;
 use sts2_alphadefect::fight_nnue::Net;
 use sts2_alphadefect::model::Model;
+use sts2_alphadefect::ooc_search;
 use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::GameMode;
@@ -104,8 +128,20 @@ enum Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rooms {
+    Boss,
     BossElite,
     All,
+}
+
+impl Rooms {
+    /// The `--rooms` value.
+    fn name(self) -> &'static str {
+        match self {
+            Rooms::Boss => "boss",
+            Rooms::BossElite => "boss,elite",
+            Rooms::All => "all",
+        }
+    }
 }
 
 struct Args {
@@ -138,6 +174,12 @@ struct Args {
     /// `--ad`: AlphaDefect's tree search in the `--rooms` fights.
     ad: bool,
     ad_sims: usize,
+    /// AD search's simulations and root candidates in boss fights, and in
+    /// the hard ones ([`hard_boss`]); 0 keeps the value one level up.
+    ad_boss_sims: usize,
+    ad_boss_k: usize,
+    ad_hard_boss_sims: usize,
+    ad_hard_boss_k: usize,
     ad_width: usize,
     ad_lam: f64,
     ad_k: usize,
@@ -152,22 +194,32 @@ struct Args {
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
+    /// `--ooc-search`: the out-of-combat lookahead and its settings.
+    ooc: Option<ooc_search::Cfg>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
-         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] [--fight-net FILE | --net FILE] \
+         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
+         [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [-v]"
+         [--game-mode standard|dread | --dread] [-v] \
+         [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
+         [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
+         [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
     );
     std::process::exit(2)
 }
 
 fn parse_args() -> Args {
+    parse_from(std::env::args().skip(1).collect())
+}
+
+fn parse_from(v: Vec<String>) -> Args {
     let mut a = Args {
         seeds: PathBuf::new(),
         start: 0,
@@ -198,6 +250,10 @@ fn parse_args() -> Args {
         overblock: false,
         ad: false,
         ad_sims: 32,
+        ad_boss_sims: 0,
+        ad_boss_k: 0,
+        ad_hard_boss_sims: 0,
+        ad_hard_boss_k: 0,
         ad_width: 7,
         ad_lam: 0.06,
         ad_k: 4,
@@ -211,8 +267,10 @@ fn parse_args() -> Args {
             ..NetCfg::default()
         },
         game_mode: GameMode::Standard,
+        ooc: None,
     };
-    let v: Vec<String> = std::env::args().skip(1).collect();
+    let mut ooc = ooc_search::Cfg::default();
+    let (mut ooc_on, mut ooc_options) = (false, false);
     let mut net_options = false;
     let mut i = 0;
     while i < v.len() {
@@ -248,6 +306,7 @@ fn parse_args() -> Args {
             }
             "--rooms" => {
                 a.rooms = match next().as_str() {
+                    "boss" => Rooms::Boss,
                     "boss,elite" | "elite,boss" => Rooms::BossElite,
                     "all" => Rooms::All,
                     _ => usage(),
@@ -354,10 +413,64 @@ fn parse_args() -> Args {
                 }
             }
             "--ad-sims" => a.ad_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-boss-sims" => a.ad_boss_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-boss-k" => a.ad_boss_k = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-hard-boss-sims" => {
+                a.ad_hard_boss_sims = next().parse().unwrap_or_else(|_| usage())
+            }
+            "--ad-hard-boss-k" => a.ad_hard_boss_k = next().parse().unwrap_or_else(|_| usage()),
             "--ad-width" => a.ad_width = next().parse().unwrap_or_else(|_| usage()),
             "--ad-lam" => a.ad_lam = next().parse().unwrap_or_else(|_| usage()),
             "--ad-k" => a.ad_k = next().parse().unwrap_or_else(|_| usage()),
             "--ad-tau" => a.ad_tau = next().parse().unwrap_or_else(|_| usage()),
+            "--ooc-search" => {
+                ooc_on = true;
+                i += 1;
+                continue;
+            }
+            flag @ ("--ooc-one-step" | "--ooc-compat" | "--ooc-no-event" | "--ooc-halving"
+            | "--ooc-dedup-cands") => {
+                ooc_options = true;
+                match flag {
+                    "--ooc-one-step" => ooc.one_step = true,
+                    "--ooc-compat" => ooc.compat = true,
+                    "--ooc-no-event" => ooc.no_event = true,
+                    "--ooc-halving" => ooc.halving = true,
+                    _ => ooc.dedup_cands = true,
+                }
+                i += 1;
+                continue;
+            }
+            flag @ ("--ooc-tau"
+            | "--ooc-k"
+            | "--ooc-worlds"
+            | "--ooc-floors"
+            | "--ooc-lam"
+            | "--ooc-cvar"
+            | "--ooc-min-z"
+            | "--ooc-reseed"
+            | "--ooc-stage1-worlds"
+            | "--ooc-early-z") => {
+                ooc_options = true;
+                let value = next();
+                let num = || value.parse::<f64>().unwrap_or_else(|_| usage());
+                let int = || value.parse::<usize>().unwrap_or_else(|_| usage());
+                match flag {
+                    "--ooc-tau" => ooc.tau = num(),
+                    "--ooc-k" => ooc.k = int(),
+                    "--ooc-worlds" => ooc.worlds = int(),
+                    "--ooc-floors" => ooc.floors = value.parse().unwrap_or_else(|_| usage()),
+                    "--ooc-lam" => ooc.lam = num(),
+                    "--ooc-cvar" => ooc.cvar = num(),
+                    "--ooc-min-z" => ooc.min_z = num(),
+                    "--ooc-stage1-worlds" => ooc.stage1_worlds = int(),
+                    "--ooc-early-z" => ooc.early_z = num(),
+                    _ => {
+                        ooc.reseed =
+                            ooc_search::Reseed::parse(&value).unwrap_or_else(|| usage())
+                    }
+                }
+            }
             "-v" | "--verbose" => {
                 a.verbose = true;
                 i += 1;
@@ -388,6 +501,18 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
+    if (ooc_options && !ooc_on)
+        || !ooc.tau.is_finite()
+        || ooc.worlds == 0
+        || ooc.floors < 1
+        || !(ooc.lam.is_finite() && ooc.lam > 0.0)
+        || !(0.0..=1.0).contains(&ooc.cvar)
+        || !(ooc.min_z.is_finite() && ooc.min_z >= 0.0)
+        || !(ooc.early_z.is_finite() && ooc.early_z >= 0.0)
+    {
+        usage();
+    }
+    a.ooc = ooc_on.then_some(ooc);
     if a.no_swap {
         a.swap = false;
     }
@@ -661,6 +786,24 @@ fn search_pick(
     None
 }
 
+/// The bosses `--ad-hard-boss-*` covers: Act 3's (`act` is the frame
+/// header's, from 0) and Vantom.
+fn hard_boss(act: i32, enc: Option<&str>) -> bool {
+    act == 2 || enc.is_some_and(|e| e.contains("VANTOM"))
+}
+
+/// AD search's `(sims, k)` in a boss fight.
+fn boss_budget(args: &Args, hard: bool) -> (usize, usize) {
+    let over = |base: usize, x: usize| if x > 0 { x } else { base };
+    let mut sims = over(args.ad_sims, args.ad_boss_sims);
+    let mut k = over(args.ad_k, args.ad_boss_k);
+    if hard {
+        sims = over(sims, args.ad_hard_boss_sims);
+        k = over(k, args.ad_hard_boss_k);
+    }
+    (sims, k)
+}
+
 #[allow(clippy::too_many_lines)]
 fn play_run(
     seed: &str,
@@ -724,6 +867,7 @@ fn play_run(
     let mut line = std::collections::VecDeque::<segment::Move>::new();
     let mut ad = AdStats::default();
     let mut tm = Laps::new(model);
+    let mut ooc_tally = ooc_search::Tally::default();
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
@@ -813,6 +957,7 @@ fn play_run(
         let room = fights.last().map(|x| x.room.clone()).unwrap_or_default();
         let wanted = match args.rooms {
             Rooms::All => true,
+            Rooms::Boss => room == "Boss",
             Rooms::BossElite => room == "Boss" || room == "Elite",
         };
         if args.mode == Mode::Mcts && fight_turn && wanted && nc > 1 {
@@ -1018,13 +1163,19 @@ fn play_run(
             }
             tm.lap(model, "fight_net");
         }
+        // The boss budgets change `k`, which the gate reads.
+        let mut step_cfg = ad_cfg.clone();
+        if args.ad && room == "Boss" {
+            let enc = fights.last().and_then(|x| x.enc.as_deref());
+            (step_cfg.sims, step_cfg.k) = boss_budget(args, hard_boss(header[6], enc));
+        }
         if args.ad
             && header[11] != 0
             && wanted
             && nc > 1
             && act == greedy
             && !rule_fired
-            && sts2_alphadefect::ad_search::gated(&probs, &ad_cfg)
+            && sts2_alphadefect::ad_search::gated(&probs, &step_cfg)
         {
             let fl = fights.last();
             let act3 = fights
@@ -1040,7 +1191,7 @@ fn play_run(
             let got = {
                 let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
                 sts2_alphadefect::ad_search::search(
-                    &mut ws, model, &f.frame, &probs, dec, ctx, &ad_cfg,
+                    &mut ws, model, &f.frame, &probs, dec, ctx, &step_cfg,
                 )
             };
             let ms = ts.elapsed().as_secs_f64() * 1000.0;
@@ -1066,6 +1217,22 @@ fn play_run(
             }
         }
         tm.lap(model, "ad");
+        if let Some(cfg) = &args.ooc {
+            if ooc_search::gated(&host, &rm, &f, &probs, greedy, cfg) {
+                let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
+                let ts = Instant::now();
+                let got = ooc_search::search(model, &host, &rm, &f, &probs, greedy, dec, cfg);
+                ooc_tally.note(&f.kind, &got, ts.elapsed().as_secs_f64() * 1000.0);
+                match got {
+                    Ok(o) => act = o.pick,
+                    Err(a) => {
+                        let why: String = a.why.chars().take(60).collect();
+                        *errors.entry(format!("ooc: {why}")).or_default() += 1;
+                    }
+                }
+                tm.lap(model, "ooc_search");
+            }
+        }
         if act != act_pre_ad {
             if let Some(h) = &hold {
                 rs_hold_checks += 1;
@@ -1248,12 +1415,12 @@ fn play_run(
     // The next run of this process continues from this one's encoder latches
     // (the won-combat count of header 12 is process-wide, as in the reference host).
     *carry = host.obs_state().clone();
-    json!({
+    let mut record = json!({
         "seed": seed,
         "idx": idx,
         "mode": match args.mode { Mode::Greedy => "greedy", Mode::Mcts => "mcts" },
         "rooms": if args.mode == Mode::Mcts {
-            json!(match args.rooms { Rooms::BossElite => "boss,elite", Rooms::All => "all" })
+            json!(args.rooms.name())
         } else { Value::Null },
         "sims": if args.mode == Mode::Mcts { json!([args.sims, args.boss_sims, args.trees]) } else { Value::Null },
         "win": i32::from(win),
@@ -1297,7 +1464,12 @@ fn play_run(
         "bosses": bosses,
         "by_room": by_room,
         "fights": fights.iter().map(Fight::to_value).collect::<Vec<_>>(),
-    })
+    });
+    // Only with the flag: without it the record is as it was.
+    if let Some(cfg) = &args.ooc {
+        record["ooc_search"] = ooc_tally.to_value(cfg);
+    }
+    record
 }
 
 /// Where a run's wall time went, by phase of the decision loop: wall
@@ -1608,7 +1780,7 @@ fn main() {
                 "path": path, "front": format!("{:?}", cfg.front).to_lowercase(),
                 "margin": cfg.margin, "lcb_beta": cfg.lcb_beta, "hp_weight": cfg.hp_weight,
                 "boundary": if cfg.boundary.is_some() { "act3-boss2" } else { "legacy" },
-                "rooms": if args.rooms == Rooms::All { "all" } else { "boss,elite" }
+                "rooms": args.rooms.name()
             });
         }
         writeln!(out, "{rec}").expect("write");
@@ -1619,5 +1791,73 @@ fn main() {
                 rec["win"], rec["floor"], rec["s"], rec["searches"], rec["changed"], rec["err"]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(flags: &str) -> Args {
+        let line = format!("--seeds s.json {flags}");
+        parse_from(line.split_whitespace().map(str::to_string).collect())
+    }
+
+    /// T5: without `--ooc-search` there is no out-of-combat search (and no
+    /// `ooc_search` in the record); with it, the arms' flags.
+    #[test]
+    fn t5_ooc_flags() {
+        assert!(parse("").ooc.is_none());
+        assert!(parse("--ad --rooms boss").ooc.is_none());
+        let p = parse("--ooc-search").ooc.expect("on");
+        assert_eq!(p.reseed, ooc_search::Reseed::Public);
+        assert!(!p.compat && !p.no_event && !p.one_step);
+        assert!(!p.halving && !p.dedup_cands);
+        assert_eq!((p.stage1_worlds, p.early_z, p.stage1()), (0, 1.5, 2));
+        assert_eq!((p.tau, p.k, p.worlds, p.floors), (0.82, 3, 4, 3));
+        assert_eq!((p.lam, p.cvar, p.min_z), (0.06, 0.0, 0.0));
+        let d = parse("--ooc-compat --ooc-search --ooc-reseed legacy").ooc.expect("on");
+        assert!(d.compat && d.reseed == ooc_search::Reseed::Legacy);
+        let all = parse(
+            "--ooc-search --ooc-tau 0.5 --ooc-k 4 --ooc-worlds 8 --ooc-floors 2 --ooc-lam 0.1 \
+             --ooc-cvar 0.5 --ooc-min-z 2 --ooc-one-step --ooc-no-event -v",
+        );
+        assert!(all.verbose);
+        let c = all.ooc.expect("on");
+        assert_eq!((c.tau, c.k, c.worlds, c.floors), (0.5, 4, 8, 2));
+        assert_eq!((c.lam, c.cvar, c.min_z), (0.1, 0.5, 2.0));
+        assert!(c.one_step && c.no_event);
+        let saving = parse(
+            "--ooc-halving --ooc-search --ooc-worlds 8 --ooc-stage1-worlds 3 --ooc-early-z 2 \
+             --ooc-dedup-cands -v",
+        );
+        assert!(saving.verbose);
+        let c = saving.ooc.expect("on");
+        assert!(c.halving && c.dedup_cands);
+        assert_eq!((c.stage1_worlds, c.early_z, c.stage1()), (3, 2.0, 3));
+    }
+
+    /// The merge of `--game-mode` and `--ooc-search`: each flag keeps its own
+    /// default, and both can be on.
+    #[test]
+    fn game_mode_and_ooc_flags_together() {
+        let p = parse("");
+        assert!(p.game_mode == GameMode::Standard && p.ooc.is_none());
+        let p = parse("--dread --ooc-search --ooc-worlds 8");
+        assert!(p.game_mode == GameMode::Dread);
+        assert_eq!(p.ooc.expect("on").worlds, 8);
+        let p = parse("--ooc-search --game-mode standard");
+        assert!(p.game_mode == GameMode::Standard && p.ooc.is_some());
+        assert!(parse("--game-mode dread").ooc.is_none());
+    }
+
+    #[test]
+    fn boss_budgets_fall_back_one_level() {
+        let a = parse("--ad --ad-sims 32 --ad-k 4 --ad-boss-sims 64 --ad-hard-boss-k 6");
+        assert_eq!(boss_budget(&a, false), (64, 4));
+        assert_eq!(boss_budget(&a, true), (64, 6));
+        assert_eq!(boss_budget(&parse("--ad"), true), (32, 4));
+        assert!(hard_boss(2, None) && hard_boss(0, Some("VANTOM_BOSS")));
+        assert!(!hard_boss(0, Some("OTHER_BOSS")));
     }
 }

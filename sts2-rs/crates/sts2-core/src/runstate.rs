@@ -2460,6 +2460,15 @@ pub struct RunState {
     /// enumerates fields explicitly) so it cannot perturb determinism/parity.
     /// Bead: AZ Milestone 1 Task 2.
     pub current_encounter_idx: Option<usize>,
+    /// A search world's hidden-future redraw (its seed), waiting for the
+    /// event in progress to end
+    /// ([`crate::run_manager::RunManager::redeal_hidden_future`]): an open
+    /// event's page is rebuilt from the run on every look (its own stream
+    /// off the master seed, a peek at the relic bag, ...), where C# built it
+    /// once when the event began, so nothing it may read changes until the
+    /// event's room is left ([`Self::exit_event_room`]). Always `None`
+    /// outside search worlds; not hashed.
+    pub deferred_redeal: Option<u64>,
 }
 
 /// The card / relic / potion / gold counts the run state's `pending_*` queues
@@ -2750,6 +2759,7 @@ impl Default for RunState {
             // Harvest-only metadata (AZ M1 Task 2): unknown until the first
             // EncounterDef-based combat entry sets it.
             current_encounter_idx: None,
+            deferred_redeal: None,
         }
     }
 }
@@ -3529,7 +3539,11 @@ impl RunState {
         // Drop any multi-page scratch so a later single-page event can't
         // read a stale page/RNG/slot. Bead `sts2-rs-2guyj`.
         self.event_state = crate::events::MultiPageEventState::default();
-        self.current_event.take()
+        let left = self.current_event.take();
+        if let Some(s) = self.deferred_redeal.take() {
+            self.redeal_hidden_future(s);
+        }
+        left
     }
 
     /// Consume the [`RelicReward`] at `idx` from [`Self::relic_rewards`],

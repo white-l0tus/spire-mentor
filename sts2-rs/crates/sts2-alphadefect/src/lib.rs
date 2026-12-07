@@ -37,6 +37,7 @@ pub mod front;
 pub mod live;
 pub mod fight_nnue;
 pub mod model;
+pub mod ooc_search;
 pub mod overrides;
 pub mod policy;
 pub mod potion_order;

@@ -41,7 +41,7 @@
 //! isn't part of the leak. Only the unknown draw-pile segment and the RNG
 //! streams are hidden information.
 
-use crate::cards;
+use crate::cards::{self, Card};
 use crate::dotnet_rng::Rng;
 use crate::run_rng_set::{outcome_stream_seed_u64, splitmix64, LEGACY_RNG_SALT};
 use crate::{CardUid, CombatState, PlayerCombatState};
@@ -111,6 +111,42 @@ pub fn blindfold_root(state: &mut CombatState, seed: u64) {
     //    cursors entirely (mirrors the reseed pattern used by chance-node
     //    outcome realization in `sts2-mcts`).
     reseed_hidden_streams(state, seed, BLINDFOLD_STREAM_SALT);
+}
+
+/// [`blindfold_root`] with the unknown segment first put in order of what
+/// each card **is** (its id, upgrades, enchantments, affliction, costs and
+/// the rest of [`Card`] but the uid), not of which uid it carries. The
+/// states of the redrawn pile, in order, are then a function of the multiset
+/// of states and `seed` alone: nothing tells which of two cards of one id
+/// (a Strike and a Strike+) lay above the other, and nothing follows from
+/// which was created first. Cards of one state keep uid order, which only
+/// decides which of two equal cards goes where.
+///
+/// For out-of-combat search worlds (`reseed_ooc`). [`blindfold_root`] keeps
+/// its uid order: fight search and its baselines depend on it.
+pub fn blindfold_root_by_state(state: &mut CombatState, seed: u64) {
+    state.for_each_enemy_side_snapshot(|s| blindfold_root_by_state(s, seed));
+    let mut pile_rng = Rng::from_search_seed(splitmix64(seed ^ BLINDFOLD_PILE_SALT));
+    let CombatState {
+        player,
+        allies,
+        cards: arena,
+        ..
+    } = state;
+    for seat in std::iter::once(player).chain(allies) {
+        canonicalize_unknown_middle_by(seat, |middle| {
+            middle.sort_by_cached_key(|&uid| (state_key(arena, uid), uid));
+        });
+        cards::shuffle(seat, &mut pile_rng);
+    }
+    reseed_hidden_streams(state, seed, BLINDFOLD_STREAM_SALT);
+}
+
+/// Everything about the card `uid` but its uid, as a sortable key: the
+/// derived `Debug` form, so a new field of [`Card`] is part of it.
+fn state_key(arena: &[Card], uid: CardUid) -> Option<String> {
+    let same = CardUid::new(1).expect("non-zero");
+    crate::card_by_uid(arena, uid).map(|c| format!("{:?}", Card { uid: same, ..*c }))
 }
 
 /// Reseed every combat-relevant RNG stream in `state` (every named
@@ -202,11 +238,20 @@ pub fn shuffle_unknown_pile_for_outcome(player: &mut PlayerCombatState, base: u6
 /// which segment is "the unknown middle" or the canonicalization argument
 /// in the module docs breaks.
 pub(crate) fn canonicalize_unknown_middle(player: &mut PlayerCombatState) {
+    canonicalize_unknown_middle_by(player, <[CardUid]>::sort_unstable);
+}
+
+/// [`canonicalize_unknown_middle`] with the order `sort` puts the unknown
+/// segment in.
+fn canonicalize_unknown_middle_by(
+    player: &mut PlayerCombatState,
+    sort: impl FnOnce(&mut [CardUid]),
+) {
     if player.draw.len() < 2 {
         return;
     }
     if player.pinned_top.is_empty() && player.pinned_bottom.is_empty() {
-        player.draw.sort_unstable();
+        sort(&mut player.draw);
         return;
     }
     // Same stale-pin sweep as `cards::shuffle` — keep the two in lockstep.
@@ -220,7 +265,7 @@ pub(crate) fn canonicalize_unknown_middle(player: &mut PlayerCombatState) {
             middle.push(uid);
         }
     }
-    middle.sort_unstable();
+    sort(&mut middle);
     player.draw.clear();
     player.draw.extend(top.iter().copied());
     player.draw.extend(middle.iter().copied());
@@ -291,6 +336,7 @@ pub fn unknown_middle_is_canonical(player: &PlayerCombatState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cards::CardId;
     use smallvec::SmallVec;
 
     fn uid(n: u32) -> CardUid {
@@ -404,6 +450,137 @@ mod tests {
         assert_eq!(a.player.draw, b.player.draw);
         assert_eq!(a.run_rng.combat_counter_fingerprint(), [0; 9]);
         assert_eq!(b.run_rng.combat_counter_fingerprint(), [0; 9]);
+    }
+
+    // ── blindfold_root_by_state ────────────────────────────────────────
+
+    /// A fight whose draw pile is `pile`, top first, as (uid, card, upgraded).
+    fn fight(pile: &[(u32, CardId, bool)]) -> CombatState {
+        let mut s = CombatState::default();
+        let mut by_uid = pile.to_vec();
+        by_uid.sort_unstable_by_key(|c| c.0);
+        for (n, card_id, upgraded) in by_uid {
+            s.cards.push(Card {
+                uid: uid(n),
+                card_id,
+                upgraded,
+                ..Card::pod_defaults()
+            });
+        }
+        s.player.draw = pile.iter().map(|c| uid(c.0)).collect();
+        s
+    }
+
+    /// The cards of the draw pile as a player would name them, top first.
+    fn seen(s: &CombatState) -> Vec<(CardId, bool)> {
+        s.player
+            .draw
+            .iter()
+            .map(|&u| {
+                let c = crate::card_by_uid(&s.cards, u).expect("card");
+                (c.card_id, c.upgraded)
+            })
+            .collect()
+    }
+
+    use crate::cards::CardId::{DefendIronclad as D, StrikeIronclad as S};
+
+    /// Two truths with the same cards in the pile: in `b` the pile is in
+    /// another order, and the uid that carries the upgrade is another one.
+    const TWIN_A: [(u32, CardId, bool); 6] = [
+        (1, S, false),
+        (2, S, true),
+        (3, S, false),
+        (4, D, false),
+        (5, S, false),
+        (6, D, false),
+    ];
+    const TWIN_B: [(u32, CardId, bool); 6] = [
+        (4, D, false),
+        (5, S, true),
+        (3, S, false),
+        (1, S, false),
+        (6, D, false),
+        (2, S, false),
+    ];
+
+    /// Same cards, same seed, same pile; seeds differ from one another.
+    #[test]
+    fn by_state_shuffle_depends_on_the_cards_alone() {
+        let mut orders = std::collections::BTreeSet::new();
+        for seed in 0..64u64 {
+            let (mut a, mut b) = (fight(&TWIN_A), fight(&TWIN_B));
+            blindfold_root_by_state(&mut a, seed);
+            blindfold_root_by_state(&mut b, seed);
+            assert_eq!(seen(&a), seen(&b), "seed {seed}");
+            orders.insert(seen(&a).iter().map(|c| c.1).collect::<Vec<_>>());
+        }
+        // The Strike+ turns up at every depth.
+        assert_eq!(orders.len(), 6);
+    }
+
+    /// Positive controls: the twins do part under a shuffle that keeps part
+    /// of the incoming order. The game's `StableShuffle` sorts by card id
+    /// alone, so Strike and Strike+ keep their relative order; the uid sort
+    /// of [`blindfold_root`] keeps which uid has the upgrade.
+    #[test]
+    fn by_state_shuffle_positive_controls() {
+        let by_id_only = |pile: &[(u32, CardId, bool)]| {
+            let mut s = fight(pile);
+            let arena = &s.cards;
+            s.player
+                .draw
+                .sort_by_key(|&u| crate::card_by_uid(arena, u).expect("card").card_id as u32);
+            cards::shuffle(&mut s.player, &mut Rng::from_search_seed(7));
+            seen(&s)
+        };
+        assert_ne!(by_id_only(&TWIN_A), by_id_only(&TWIN_B));
+
+        let parted = (0..64u64).any(|seed| {
+            let (mut a, mut b) = (fight(&TWIN_A), fight(&TWIN_B));
+            blindfold_root(&mut a, seed);
+            blindfold_root(&mut b, seed);
+            seen(&a) != seen(&b)
+        });
+        assert!(parted, "the uid order never showed which uid was upgraded");
+    }
+
+    /// Pinned cards stay put; enchantments and costs are part of the state.
+    #[test]
+    fn by_state_shuffle_keeps_pins_and_reads_the_whole_state() {
+        for seed in 0..16u64 {
+            let mut a = fight(&TWIN_A);
+            a.player.pinned_top = SmallVec::from_slice(&[uid(2)]);
+            a.player.pinned_bottom = SmallVec::from_slice(&[uid(4)]);
+            let mut a2 = fight(&TWIN_A);
+            a2.player = a.player.clone();
+            a2.player.draw = [2u32, 6, 5, 3, 1, 4].into_iter().map(uid).collect();
+            a.player.draw = [2u32, 1, 3, 5, 6, 4].into_iter().map(uid).collect();
+            blindfold_root_by_state(&mut a, seed);
+            blindfold_root_by_state(&mut a2, seed);
+            assert_eq!(a.player.draw, a2.player.draw);
+            assert_eq!(a.player.draw.first(), Some(&uid(2)));
+            assert_eq!(a.player.draw.last(), Some(&uid(4)));
+        }
+        // Two Strikes that differ only in cost are ordered by it, not by uid.
+        let costs = |dear: usize| {
+            let mut s = fight(&[(1, S, false), (2, S, false)]);
+            s.cards[dear].cost = crate::CardEnergyCost::new(3);
+            s
+        };
+        for seed in 0..16u64 {
+            let (mut a, mut b) = (costs(0), costs(1));
+            blindfold_root_by_state(&mut a, seed);
+            blindfold_root_by_state(&mut b, seed);
+            let order = |s: &CombatState| {
+                s.player
+                    .draw
+                    .iter()
+                    .map(|&u| crate::card_by_uid(&s.cards, u).expect("card").cost)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(order(&a), order(&b), "seed {seed}");
+        }
     }
 
     // ── shuffle_unknown_pile_for_outcome (bead sts2-rs-i8bgu, F1) ──────
