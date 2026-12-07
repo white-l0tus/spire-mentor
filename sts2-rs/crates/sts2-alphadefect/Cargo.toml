@@ -23,6 +23,10 @@ name = "fidelity"
 path = "examples/fidelity.rs"
 
 [[example]]
+name = "replay_requests"
+path = "examples/replay_requests.rs"
+
+[[example]]
 name = "run_eval"
 path = "examples/run_eval.rs"
 
