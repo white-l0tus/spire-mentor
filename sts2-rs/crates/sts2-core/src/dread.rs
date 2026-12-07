@@ -458,9 +458,18 @@ pub(crate) fn knowledge_demon_on_chosen(state: &mut CombatState, card_id: CardId
 /// `AeonglassDominionPower.BeforeHandDraw` (`AeonglassDominionPower.cs:
 /// 30-41`): a Wither on top of the owner's draw pile, every turn, with no
 /// creator (`AddGeneratedCardToCombat(wither, Draw, null, Top)`).
+///
+/// `CardPilePosition.Top` puts it where the player can see it, so it is
+/// pinned there ([`crate::cards::pin_top`]): the draw-pile order keeps it on
+/// top and an observer knows it (the C# host encodes it as a known top card,
+/// `DrawTop`). GH #1346.
 pub(crate) fn aeonglass_dominion_before_hand_draw(state: &mut CombatState) {
     crate::event_log::flash_player_power(state, PowerKind::AeonglassDominion);
-    let _ = crate::card_effects::spawn_wither_into_pile(state, crate::card_effects::PileKind::Draw);
+    let uid =
+        crate::card_effects::spawn_wither_into_pile(state, crate::card_effects::PileKind::Draw);
+    if state.player.draw.first() == Some(&uid) {
+        crate::cards::pin_top(&mut state.player, uid);
+    }
 }
 
 /// `YouAreMinePower.AfterPlayerTurnStart` (`YouAreMinePower.cs:33-45`): from
@@ -506,4 +515,30 @@ pub(crate) fn explosive_after_death(state: &mut CombatState, amount: i32) {
         );
         state.combat_log.cardless_player_damage = prev;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `AddGeneratedCardToCombat(wither, Draw, null, Top)`: the Wither is the
+    /// top card, pinned there as a known card (GH #1346; C# lockstep PL00000
+    /// showed it as a known top card where Rust had it in the unknown pile).
+    #[test]
+    fn aeonglass_dominion_wither_is_a_pinned_top_card() {
+        let mut state = CombatState::default();
+        state.player.max_hp = 80;
+        state.player.current_hp = 80;
+        let _ = state.init_player_creature();
+        for _ in 0..3 {
+            let mut c = crate::cards::Card::pod_defaults();
+            c.card_id = CardId::StrikeIronclad;
+            let _ = state.add_card_to_draw_pile(c);
+        }
+        aeonglass_dominion_before_hand_draw(&mut state);
+        let top = state.player.draw[0];
+        let card = state.cards.iter().find(|c| c.uid == top).expect("card");
+        assert_eq!(card.card_id, CardId::Wither);
+        assert_eq!(state.player.pinned_top.as_slice(), &[top]);
+    }
 }
