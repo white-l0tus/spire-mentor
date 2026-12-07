@@ -192,9 +192,10 @@ pub fn carry(before: &CombatState, t: Taken, after: &CombatState) -> Option<Carr
     if before.is_over || before.pending_choice.is_some() {
         return None;
     }
-    if after.is_over || after.pending_choice.is_some() || after.cards_drawn != before.cards_drawn {
+    if after.is_over || after.pending_choice.is_some() || replay::took_from_top(before, after) > 0 {
         return None;
     }
+    let top0 = replay::TopMark::of(before);
     let relax = !sts2_mcts::dominance::order_is_observable(before);
     let played = match t {
         Taken::Play { uid, .. } => Some(uid),
@@ -224,8 +225,7 @@ pub fn carry(before: &CombatState, t: Taken, after: &CombatState) -> Option<Carr
                 crate::dominance::reseed(&mut st, s);
             }
             replay::exec(&mut st, t).ok()?;
-            (!st.is_over && st.pending_choice.is_none() && st.cards_drawn == before.cards_drawn)
-                .then_some(st)
+            (!st.is_over && st.pending_choice.is_none() && top0.took(&st) == 0).then_some(st)
         };
         let first = world(None)?;
         let want = key(&first, relax, false);

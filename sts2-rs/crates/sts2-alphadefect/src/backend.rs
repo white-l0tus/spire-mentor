@@ -1702,7 +1702,7 @@ fn rule_steps(
     let mut i = 0;
     while i < moves.len() {
         let t = moves[i];
-        let drawn0 = sim.cards_drawn;
+        let top0 = crate::replay::TopMark::of(&sim);
         let mut step = serde_json::Map::new();
         match t {
             Taken::Play { uid, target } => {
@@ -1771,7 +1771,7 @@ fn rule_steps(
             c["label"] = json!(step_label(state, &c));
             steps.push(c);
         }
-        if until_draw && sim.cards_drawn != drawn0 && i < moves.len() {
+        if until_draw && top0.took(&sim) > 0 && i < moves.len() {
             cut = true;
             break;
         }
@@ -2156,8 +2156,18 @@ pub(crate) fn taken_of(rm: &RunManager, a: RunAction) -> Option<crate::draw_firs
     }
 }
 
-fn drawn(rm: &RunManager) -> u16 {
-    rm.combat.as_ref().map_or(0, |c| c.cards_drawn)
+/// The draw pile of `rm`'s fight as it is now ([`crate::replay::TopMark`]).
+fn top_mark(rm: &RunManager) -> Option<crate::replay::TopMark> {
+    rm.combat.as_ref().map(crate::replay::TopMark::of)
+}
+
+/// The cards `rm`'s fight took off the draw pile's top since `mark`: drawn,
+/// or auto-played with no draw.
+fn drawn_since(mark: Option<&crate::replay::TopMark>, rm: &RunManager) -> u16 {
+    match (mark, rm.combat.as_ref()) {
+        (Some(m), Some(c)) => m.took_u16(c),
+        _ => 0,
+    }
 }
 
 /// [`plan_line`] with the line's engine moves ([`PlanOut`]).
@@ -2240,7 +2250,7 @@ pub fn plan_rollout_forced(
                 .as_ref()
                 .map_or_else(|| json!({}), combat_state_to_bridge_state);
             let taken = taken_of(&sim, a);
-            let drawn0 = drawn(&sim);
+            let top0 = top_mark(&sim);
             let prev = sim.combat.clone();
             if h.step(&mut sim, choice).is_err() {
                 walk.steps.pop();
@@ -2252,7 +2262,7 @@ pub fn plan_rollout_forced(
             let mut unit = taken.map(|t| Unit {
                 actions: vec![t],
                 steps: 1,
-                drew: drawn(&sim).saturating_sub(drawn0),
+                drew: drawn_since(top0.as_ref(), &sim),
             });
             let Some(after) = sim.combat.as_ref().filter(|s| !s.is_over) else {
                 line.units.extend(unit);
@@ -2283,7 +2293,7 @@ pub fn plan_rollout_forced(
                 let open = after.clone();
                 let pc = open.pending_choice.clone().expect("an open choice");
                 let mut picks_taken = Vec::new();
-                let drawn1 = drawn(&sim);
+                let top1 = top_mark(&sim);
                 // The model picks the choice: the forced line ends here.
                 forced = [].iter();
                 let Some(picks) = greedy_choice(model, &mut h, &mut sim, &mut picks_taken)? else {
@@ -2322,7 +2332,7 @@ pub fn plan_rollout_forced(
                 if let Some(u) = unit.as_mut() {
                     u.actions.extend(picks_taken);
                     u.steps = 2;
-                    u.drew += drawn(&sim).saturating_sub(drawn1);
+                    u.drew = u.drew.saturating_add(drawn_since(top1.as_ref(), &sim));
                 }
                 line.units.extend(unit);
                 if walk.done {

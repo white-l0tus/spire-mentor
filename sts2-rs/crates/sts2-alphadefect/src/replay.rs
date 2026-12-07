@@ -239,6 +239,71 @@ pub fn force(st: &mut CombatState, pile: Vec<CardUid>) {
     p.draw = pile.into_iter().collect();
 }
 
+/// The draw pile as a turn found it: what [`TopMark::took`] measures a
+/// later state against.
+///
+/// `cards_drawn` alone does not see every card a turn takes off the top of
+/// the pile. C# `CardPileCmd.AutoPlayFromDrawPile` (Lost Lute, Mayhem,
+/// Havoc, Cascade, Distilled Chaos, I Am Invincible ...) takes the top card
+/// and plays it without drawing it, so `cards_drawn` stays put. A check that
+/// counts draws by `cards_drawn` then reads such a line as drawing nothing
+/// and plays it in one world only, with the rebuild's top card: a line that
+/// auto-plays a Defend off the top looks like it always blocks 5 more.
+#[derive(Clone, Debug)]
+pub struct TopMark {
+    drawn: u16,
+    pile: Vec<CardUid>,
+    deferred: bool,
+}
+
+impl TopMark {
+    #[must_use]
+    pub fn of(st: &CombatState) -> Self {
+        Self {
+            drawn: st.cards_drawn,
+            pile: st.player.draw.to_vec(),
+            deferred: st.player.deferred_draw_order,
+        }
+    }
+
+    /// How many cards `after` took off the top of the pile since the mark:
+    /// the cards it drew, or more when cards left the top without a draw.
+    ///
+    /// With the pile's order laid out (`deferred_draw_order` clear: every
+    /// forced world, [`force`], and every rebuilt real-game fight) the top
+    /// is `draw[0]` and every take pops it, so a take shows as the run of
+    /// the mark's top cards no longer in the pile. Cards put on the pile
+    /// since do not count, and neither does a card a choice took from
+    /// below the top, since nothing about the order shows there. Under a
+    /// deferred order the pile's vector is not its physical order, so every
+    /// card of the marked pile that left it counts (an over-count, which
+    /// only makes a check enumerate more or prove less).
+    #[must_use]
+    pub fn took(&self, after: &CombatState) -> usize {
+        let drawn = usize::from(after.cards_drawn.saturating_sub(self.drawn));
+        let now = &after.player.draw;
+        let gone = if self.deferred {
+            self.pile.iter().filter(|u| !now.contains(u)).count()
+        } else {
+            self.pile.iter().take_while(|u| !now.contains(u)).count()
+        };
+        drawn.max(gone)
+    }
+
+    /// [`Self::took`] as a draw count (`Unit::drew`).
+    #[must_use]
+    pub fn took_u16(&self, after: &CombatState) -> u16 {
+        u16::try_from(self.took(after)).unwrap_or(u16::MAX)
+    }
+}
+
+/// The cards taken off the top of the draw pile from `before` to `after`
+/// ([`TopMark::took`]).
+#[must_use]
+pub fn took_from_top(before: &CombatState, after: &CombatState) -> usize {
+    TopMark::of(before).took(after)
+}
+
 /// The end state as the comparison reads it (see the module doc of
 /// [`crate::draw_first`]).
 #[must_use]

@@ -436,7 +436,7 @@ fn certain_win(start: &CombatState, line: &[Taken], end: &CombatState, deadline:
     if line.is_empty() || !won(end) {
         return false;
     }
-    if end.cards_drawn == start.cards_drawn && !dominance::touches_rng(start, end) {
+    if replay::took_from_top(start, end) == 0 && !dominance::touches_rng(start, end) {
         return true;
     }
     let opts = Opts {
@@ -567,7 +567,7 @@ pub fn lethal(
         }
         // A line that draws or rolls wins in every world, or is no lethal.
         let random =
-            f.end.cards_drawn != start.cards_drawn || dominance::touches_rng(start, &f.end);
+            replay::took_from_top(start, &f.end) > 0 || dominance::touches_rng(start, &f.end);
         if random {
             let wopts = Opts {
                 deadline: Some(deadline),
@@ -1236,7 +1236,7 @@ pub fn run(ctx: &Ctx<'_>, line: &Line, ended_turn: bool, cfg: &Cfg) -> RulesOut 
                         }
                         let before = st.clone();
                         if replay::exec(&mut st, t).is_err()
-                            || st.cards_drawn != before.cards_drawn
+                            || replay::took_from_top(&before, &st) > 0
                             || dominance::touches_rng(&before, &st)
                             || st.is_over
                             || st.pending_choice.is_some()

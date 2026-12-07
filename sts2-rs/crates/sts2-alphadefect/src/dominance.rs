@@ -22,7 +22,11 @@
 //!      pile still holds), so an N-card draw becomes the ordered N-card
 //!      picks, and a later draw of the continuation is enumerated as well.
 //!      A draw past the pile (a reshuffle) is not proven; so is any use of
-//!      the shuffle stream.
+//!      the shuffle stream. A card taken off the top without a draw (C#
+//!      `CardPileCmd.AutoPlayFromDrawPile`: Lost Lute, Mayhem, Havoc ...)
+//!      counts as drawn ([`crate::replay::TopMark`]): `cards_drawn` does
+//!      not move for it, and the line would otherwise play in the one world
+//!      whose top card is the rebuild's.
 //!    * *Random targets, generation, transforms, upgrades*: every stream of
 //!      [`sts2_core::run_rng_set::RunRngSet`] (and the legacy `rng`) is
 //!      reseeded identically in both lines. The coupling is keyed by
@@ -412,7 +416,8 @@ struct World {
 /// A line played through its turn.
 struct Played {
     end: CombatState,
-    /// Cards drawn during the turn.
+    /// Cards taken off the draw pile's top during the turn: drawn, or
+    /// auto-played from it with no draw ([`replay::TopMark`]).
     drew: usize,
     /// Each stream's calls during the turn.
     calls: Vec<u32>,
@@ -664,7 +669,9 @@ fn play_world(
         reseed(&mut start, s);
     }
     let calls0 = counters(&start);
-    let drawn0 = start.cards_drawn;
+    // What each line took off the pile's top: its draws, and the cards an
+    // auto-play took without a draw (Lost Lute, Mayhem, Havoc ...).
+    let top0 = replay::TopMark::of(&start);
     // A, recording its continuation for B.
     let (a_end, cont) = match (&opts.a_continuation, &ctx.model) {
         (Continuation::Model, Some(m)) => play_hosted(m, start.clone(), line_a, opts, stats)?,
@@ -764,7 +771,7 @@ fn play_world(
             .map(|(n, n0)| n.saturating_sub(*n0))
             .collect();
         Played {
-            drew: usize::from(end.cards_drawn.saturating_sub(drawn0)),
+            drew: top0.took(&end),
             calls,
             end,
         }
@@ -1590,6 +1597,7 @@ fn next_turn_kill(
     let mut n = b.clone();
     let calls0 = counters(&n);
     let drawn0 = n.cards_drawn;
+    let top0 = replay::TopMark::of(&n);
     let enemies0 = enemy_view(&n);
     match sts2_core::combat_loop::end_turn_phase(
         &mut n,
@@ -1623,6 +1631,11 @@ fn next_turn_kill(
             return np("next turn: the hand is full");
         }
         let drawn = usize::from(n.cards_drawn.saturating_sub(drawn0));
+        if top0.took(&n) > drawn {
+            // Mayhem's turn-start auto-play: the hand does not hold every
+            // card the start took off the pile.
+            return np("next turn: its start takes from the draw pile without drawing");
+        }
         let (sure, unsure) = next_hand(b, &n, drawn);
         if let Some(bad) = unsure.iter().find_map(|&u| harmful_draw(&n, u)) {
             return np(format!("next turn: a card it may draw is harmful ({bad})"));
@@ -1636,9 +1649,9 @@ fn next_turn_kill(
             }
         }
         let quick = quick_bounds(&n, &sure).or_else(np)?;
-        let deterministic = |end: &CombatState| {
-            end.cards_drawn == n.cards_drawn && !touches_rng(&n, end) && won(end)
-        };
+        let top_n = replay::TopMark::of(&n);
+        let deterministic =
+            |end: &CombatState| top_n.took(end) == 0 && !touches_rng(&n, end) && won(end);
         for t in quick {
             let mut s = n.clone();
             if replay::exec(&mut s, t).is_ok() && deterministic(&s) {
@@ -2208,14 +2221,14 @@ fn wins_everywhere_inner(
                 reseed(&mut st, s);
             }
             let calls0 = counters(&st);
-            let drawn0 = st.cards_drawn;
+            let top0 = replay::TopMark::of(&st);
             run_until_won(&mut st, line).map_err(|e| format!("the line does not replay: {e}"))?;
             let calls = counters(&st)
                 .iter()
                 .zip(&calls0)
                 .map(|(n, n0)| n.saturating_sub(*n0))
                 .collect();
-            let drew = usize::from(st.cards_drawn.saturating_sub(drawn0));
+            let drew = top0.took(&st);
             Ok((st, drew, calls))
         };
     let mut queue: Vec<Vec<usize>> = vec![Vec::new()];
@@ -2415,5 +2428,238 @@ mod tests {
         let opts = Opts::default();
         assert_eq!(checkpoint1(&a, &b, &opts).ok(), Some(Vec::new()));
         assert_eq!(checkpoint1(&b, &a, &opts).ok(), Some(Vec::new()));
+    }
+
+    // ───────── a card off the pile's top with no draw (Lost Lute) ─────────
+
+    mod auto_play_from_draw_pile {
+        use super::*;
+        use crate::draw_first::Line;
+        use sts2_core::{cards::CardId as C, CombatPhase, MonsterKind as M};
+
+        fn scope() -> sts2_e2e::build::Scope {
+            sts2_e2e::build::Scope::enter(sts2_core::GameVersion::V0_114_0)
+        }
+
+        fn card(id: C) -> sts2_core::cards::Card {
+            let v = sts2_core::GameVersion::V0_114_0;
+            let spec = sts2_content::cards::spec_index::spec_for_card_id(id).expect("spec");
+            let spec = sts2_content::cards::v0111::spec_for(spec, v);
+            let mut c = sts2_content::cards::status::card_from_spec(&spec);
+            c.normalize_for_version(v);
+            c
+        }
+
+        /// The Fool's starter deck against `roster` (an elite room), round
+        /// 1's play phase, hand `hand`, no relics or potions.
+        fn fool_vs(roster: &[(M, i32)], hand: &[C], energy: i32) -> CombatState {
+            use sts2_content::monster_dispatch::MonsterSpawnArgs;
+            sts2_advisor::serve::install_engine();
+            let mut rs = sts2_core::RunState {
+                current_hp: 40,
+                max_hp: 80,
+                rng: sts2_core::run_rng_set::RunRngSet::new(19),
+                character_id: sts2_core::potions::CharacterId::Fool,
+                game_version: sts2_core::GameVersion::V0_114_0,
+                ..sts2_core::RunState::default()
+            };
+            sts2_content::run_callbacks::populate_starter_deck(
+                &mut rs,
+                sts2_core::potions::CharacterId::Fool,
+            );
+            let roster: Vec<_> = roster
+                .iter()
+                .map(|&(k, hp)| (k, MonsterSpawnArgs::None, hp))
+                .collect();
+            let mut s = sts2_content::run_bridge::enter_combat_from_roster(
+                &rs,
+                &roster,
+                sts2_core::RoomType::Elite,
+            );
+            assert_eq!(s.phase, CombatPhase::PlayerPlayPhase);
+            let old = std::mem::take(&mut s.player.hand);
+            s.player.draw.extend(old);
+            for &id in hand {
+                sts2_core::card_effects::spawn_card_into_hand(&mut s, card(id));
+            }
+            s.relics.clear();
+            s.player.potions.clear();
+            s.player.potion_slot_indices.clear();
+            s.player.energy = energy;
+            sts2_core::fool::sync_shoot_slot(&mut s);
+            sts2_core::fool::fool_mut(&mut s);
+            s
+        }
+
+        fn is(s: &CombatState, u: CardUid, id: C) -> bool {
+            sts2_core::card_by_uid(&s.cards, u).is_some_and(|c| c.card_id == id)
+        }
+
+        fn play(s: &CombatState, id: C) -> Taken {
+            let uid = s
+                .player
+                .hand
+                .iter()
+                .copied()
+                .find(|&u| is(s, u, id))
+                .expect("in hand");
+            Taken::Play { uid, target: None }
+        }
+
+        /// The fight the live advisor misread (Lost Lute, Cho Ready and a
+        /// Defend in hand), its draw pile `pile` from the top (the rest of
+        /// the deck exhausted), and the block before any play set so that
+        /// Cho Ready with the pile's Defend auto-played blocks the enemy's
+        /// attack exactly. Returns the fight, Cho Ready's and the Defend's
+        /// plays, and the attack.
+        fn fight(pile: &[C]) -> (CombatState, Taken, Taken, i32) {
+            let mut s = fool_vs(
+                &[(M::PhantasmalGardener, 28)],
+                &[C::ChoReady, C::DefendFool],
+                2,
+            );
+            let me = s.player.creature_uid.expect("the player");
+            sts2_core::card_effects::apply_power_to_creature(&mut s, me, PowerKind::LostLute, 1);
+            assert_eq!(s.player_power_amount(PowerKind::LostLute), 1);
+            let mut deck: Vec<CardUid> = s.player.draw.to_vec();
+            let mut top = Vec::new();
+            for &id in pile {
+                let i = deck
+                    .iter()
+                    .position(|&u| is(&s, u, id))
+                    .expect("in the deck");
+                top.push(deck.remove(i));
+            }
+            s.player.exhaust.extend(deck);
+            replay::force(&mut s, top);
+            let cho = play(&s, C::ChoReady);
+            let defend = play(&s, C::DefendFool);
+            // Cho Ready, the Defend on top auto-played.
+            assert!(is(&s, s.player.draw[0], C::DefendFool), "a Defend on top");
+            let mut defended = s.clone();
+            replay::exec(&mut defended, cho).expect("Cho Ready plays");
+            let block = defended.player.block - s.player.block;
+            // The attack (the enemy turn on no block), Strength added until
+            // it reaches that block.
+            let attack_of = |s: &CombatState| {
+                let mut probe = s.clone();
+                probe.player.block = 0;
+                let hp0 = probe.player.current_hp;
+                assert!(
+                    enemy_turn(&mut probe, 1, "probe").is_ok(),
+                    "the enemy turn runs"
+                );
+                hp0 - probe.player.current_hp
+            };
+            let enemy = s.enemy_uids[0];
+            let mut attack = attack_of(&s);
+            assert!(attack > 0, "the enemy attacks");
+            for _ in 0..30 {
+                if attack >= block {
+                    break;
+                }
+                sts2_core::card_effects::apply_power_to_creature(
+                    &mut s,
+                    enemy,
+                    PowerKind::Strength,
+                    1,
+                );
+                attack = attack_of(&s);
+            }
+            assert!(
+                attack >= block,
+                "the attack ({attack}) reaches past Cho Ready and a Defend ({block})"
+            );
+            s.player.block = attack - block;
+            (s, cho, defend, attack)
+        }
+
+        /// Lost Lute auto-plays the pile's top card when Cho Ready starts
+        /// its note: the card leaves the pile and `cards_drawn` stays put.
+        /// The turn took it off the top all the same.
+        #[test]
+        fn an_auto_play_from_the_top_counts_as_a_draw() {
+            let _s = scope();
+            let (s, cho, _, _) = fight(&[C::DefendFool, C::StrikeFool]);
+            let top = s.player.draw[0];
+            let mut after = s.clone();
+            replay::exec(&mut after, cho).expect("Cho Ready plays");
+            assert!(
+                !after.player.draw.contains(&top),
+                "Lost Lute played the top card"
+            );
+            assert_eq!(after.cards_drawn, s.cards_drawn, "with no draw");
+            assert_eq!(replay::took_from_top(&s, &after), 1);
+            let line = Line::from_moves(&s, &[cho]).expect("replays");
+            assert_eq!(line.units[0].drew, 1, "the draw-first unit sees it");
+            // Nothing taken: nothing counted.
+            assert_eq!(replay::took_from_top(&s, &s), 0);
+        }
+
+        /// The live bug: with a Defend on the pile's top, Cho Ready (Lost
+        /// Lute auto-playing that Defend) blocks the attack exactly, so the
+        /// Defend in hand changes nothing, and the fewest-steps pass dropped
+        /// it. With a Strike on top it is the Defend in hand that blocks.
+        /// The check enumerates both top cards and keeps the Defend.
+        #[test]
+        fn lost_lute_with_cho_ready_does_not_drop_the_defend() {
+            let _s = scope();
+            let (s, cho, defend, attack) = fight(&[C::DefendFool, C::StrikeFool]);
+            assert!(attack > 0, "the enemy attacks");
+            let ctx = Ctx {
+                start: &s,
+                model: None,
+            };
+            let opts = Opts {
+                a_continuation: Continuation::Moves(Vec::new()),
+                b_continuation: BContinuation::Moves(Vec::new()),
+                ..crate::rule_veto::rule_opts()
+            };
+            // The line against itself: equal, in both top cards' worlds.
+            let same = dominates(&ctx, &[cho, defend], &[cho, defend], &opts);
+            assert!(same.verdict.is_equal(), "{:?}", same.verdict);
+            assert_eq!(
+                same.stats.draw_outcomes, 2,
+                "the auto-played top card is enumerated: Defend, Strike"
+            );
+            // Leaving the Defend out loses HP when a Strike was on top.
+            let without = dominates(&ctx, &[cho, defend], &[cho], &opts);
+            assert!(
+                !without.verdict.is_dominant() && !without.verdict.is_equal(),
+                "{:?}",
+                without.verdict
+            );
+            // The fewest-steps pass keeps it.
+            let line = Line::from_moves(&s, &[cho, defend]).expect("replays");
+            let cfg = crate::rule_noop_select::Cfg {
+                budget_ms: 60_000.0,
+                ..crate::rule_noop_select::Cfg::default()
+            };
+            let out = crate::rule_noop_select::shorten(&s, &line, &cfg);
+            assert_eq!(out.stop, None);
+            assert_eq!(out.tried.len(), 1, "{:?}", out.tried);
+            assert!(
+                out.dropped.is_empty(),
+                "the Defend is dropped: {:?}",
+                out.tried
+            );
+        }
+
+        /// The same fight with a Defend under the top one as well: whatever
+        /// the top, Lost Lute auto-plays a Defend, the Defend in hand is
+        /// wasted in every world, and the pass drops it.
+        #[test]
+        fn a_defend_wasted_in_every_world_is_still_dropped() {
+            let _s = scope();
+            let (s, cho, defend, _) = fight(&[C::DefendFool, C::DefendFool]);
+            let line = Line::from_moves(&s, &[cho, defend]).expect("replays");
+            let cfg = crate::rule_noop_select::Cfg {
+                budget_ms: 60_000.0,
+                ..crate::rule_noop_select::Cfg::default()
+            };
+            let out = crate::rule_noop_select::shorten(&s, &line, &cfg);
+            assert_eq!(out.stop, None);
+            assert_eq!(out.dropped, [1], "{:?}", out.tried);
+        }
     }
 }

@@ -85,7 +85,9 @@ pub struct Unit {
     pub actions: Vec<Taken>,
     /// The plan steps it shows as (1, or 2 with a `choose` step).
     pub steps: usize,
-    /// The cards the engine drew while it resolved.
+    /// The cards the engine took off the draw pile's top while it
+    /// resolved: drawn, or auto-played with no draw
+    /// ([`crate::replay::TopMark`]).
     pub drew: u16,
 }
 
@@ -103,12 +105,12 @@ impl Line {
         let mut st = start.clone();
         let mut units = Vec::with_capacity(moves.len());
         for &t in moves {
-            let before = st.cards_drawn;
+            let before = replay::TopMark::of(&st);
             replay::exec(&mut st, t).ok()?;
             units.push(Unit {
                 actions: vec![t],
                 steps: 1,
-                drew: st.cards_drawn.saturating_sub(before),
+                drew: before.took_u16(&st),
             });
         }
         Some(Self { units })
