@@ -34,6 +34,7 @@ pub mod choice_order;
 pub mod dominance;
 pub mod draw_first;
 pub mod front;
+pub mod live;
 pub mod fight_nnue;
 pub mod model;
 pub mod overrides;
