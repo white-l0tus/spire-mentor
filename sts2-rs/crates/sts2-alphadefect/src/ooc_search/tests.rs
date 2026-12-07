@@ -225,8 +225,10 @@ fn t5_b1_the_act_3_horizon() {
             assert_eq!(c.floors, Some(0), "{c:?}");
             assert!((c.q_mean - 0.56).abs() < 1e-9, "{c:?}");
         }
+        // No step cap in the way: the horizon is what is measured.
         let full = |compat| Cfg {
             compat,
+            max_steps: 4000,
             ..Cfg::default()
         };
         let fixed = run(&half(), host, rm, root, &full(false)).expect("search");
@@ -238,7 +240,11 @@ fn t5_b1_the_act_3_horizon() {
             orig.cands.iter().map(|c| c.floors).collect::<Vec<_>>()
         );
         // Rollouts that die first have no horizon to speak of.
-        assert!(fixed.cands.iter().all(|c| c.floors >= Some(3) && c.truncated == 0));
+        assert!(fixed
+            .cands
+            .iter()
+            .all(|c| c.floors.is_none_or(|n| n >= 3) && c.truncated == 0));
+        assert!(fixed.cands.iter().any(|c| c.floors.is_some()));
         assert!(orig.cands.iter().all(|c| c.floors == Some(0)));
     });
 }

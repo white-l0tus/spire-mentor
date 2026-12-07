@@ -876,7 +876,12 @@ pub fn generate_all_rooms_in(
     has_double_boss: bool,
     act1: ActVariant,
 ) -> Vec<GeneratedActRooms> {
-    let acts = acts_for(act1);
+    let subset = roll_ancient_subsets(up_front, version);
+    generate_acts(version, mode, up_front, has_double_boss, act1, subset)
+}
+
+/// How many shared ancients each act (0-based; act 0 gets none) is dealt.
+fn roll_ancient_subsets(up_front: &mut Rng, version: crate::GameVersion) -> [usize; 3] {
     // (1) SharedAncients.UnstableShuffle — 1 element ([Darv]): 0 reads before
     // v0.113.0; from v0.113.0 the shuffle seeds its child Rng with one
     // `NextUnsignedLong` whatever the length (`ListExtensions.cs:45-47`). Then
@@ -889,7 +894,64 @@ pub fn generate_all_rooms_in(
         *act_subset = count as usize;
         remaining_shared_ancients -= count;
     }
+    subset
+}
 
+/// [`roll_ancient_subsets`] given the ancients the player has met:
+/// `met[i]` is the ancient of the entered act `i + 1` (0-based acts 1, 2).
+/// A split is drawn from the set-up's own law and kept with the probability
+/// that it then picks the ancients met (rejection sampling), so the kept
+/// splits follow the exact posterior: Darv met in act 2 is gone from act 3,
+/// and another ancient met there leaves Darv less likely to still be
+/// ahead.
+fn ancient_subsets_given(
+    r: &mut Rng,
+    version: crate::GameVersion,
+    acts: &[&ActGenData; 3],
+    met: &[Option<AncientId>],
+) -> [usize; 3] {
+    // The chance act `i` with `shared` shared ancients picks `want`
+    // (`NextItem` over `own ++ subset`).
+    let picks = |i: usize, shared: usize, want: AncientId| {
+        let own = acts[i].own_ancients;
+        let hits = own.iter().filter(|&&a| a == want).count()
+            + if want == SHARED_ANCIENT { shared } else { 0 };
+        hits as f64 / (own.len() + shared) as f64
+    };
+    // Any split the set-up can deal is kept at least one time in eight, so
+    // the bound is only reached for ancients it could not have dealt.
+    for _ in 0..1024 {
+        let subset = roll_ancient_subsets(r, version);
+        let keep: f64 = met
+            .iter()
+            .zip(1..acts.len())
+            .filter_map(|(m, i)| m.map(|m| (m, i)))
+            .map(|(want, i)| {
+                let most = picks(i, 0, want).max(picks(i, 1, want));
+                if most > 0.0 {
+                    picks(i, subset[i], want) / most
+                } else {
+                    0.0
+                }
+            })
+            .product();
+        if keep >= 1.0 || r.next_double() < keep {
+            return subset;
+        }
+    }
+    roll_ancient_subsets(r, version)
+}
+
+/// Every act's rooms for a given split of the shared ancients.
+fn generate_acts(
+    version: crate::GameVersion,
+    mode: crate::GameMode,
+    up_front: &mut Rng,
+    has_double_boss: bool,
+    act1: ActVariant,
+    subset: [usize; 3],
+) -> Vec<GeneratedActRooms> {
+    let acts = acts_for(act1);
     (0..3)
         .map(|i| {
             let mut rooms = generate_act_rooms(up_front, acts[i], subset[i], version, mode);
@@ -930,28 +992,81 @@ pub struct RoomRedealCx {
     pub elite_combats: u32,
 }
 
+/// A segment of an encounter queue: where it ends, and which encounters its
+/// bag holds.
+type Segment<'a> = (usize, &'a dyn Fn(&GenEnc) -> bool);
+
+/// Redraw `queue` from entry `from` on, as `ActModel.GenerateRooms` would
+/// have gone on after the entries before it, which are all this reads. The
+/// segments follow each other from entry 0; each draws its own refilling bag,
+/// so after `n` entries of a segment the bag holds the pool less the last
+/// `n % pool` of them (or is empty, to be refilled). The no-repeat-tag rule
+/// compares with the entry before, across the cursor and the segments, and
+/// falls back to any entry left in the bag.
+fn redraw_queue_tail(
+    queue: &mut Vec<&'static str>,
+    from: usize,
+    segments: &[Segment<'_>],
+    encounters: &'static [GenEnc],
+    r: &mut Rng,
+    version: crate::GameVersion,
+) {
+    if from >= queue.len() {
+        return;
+    }
+    queue.truncate(from);
+    let find = |id: &str| encounters.iter().find(|e| e.id == id);
+    let mut start = 0;
+    for &(end, in_pool) in segments {
+        let pool: Vec<&'static GenEnc> = encounters.iter().filter(|e| in_pool(e)).collect();
+        if !pool.is_empty() && queue.len() < end {
+            let used = queue.len().saturating_sub(start) % pool.len();
+            let mut bag = GrabBag::new();
+            if used > 0 {
+                let taken = &queue[queue.len() - used..];
+                for &e in pool.iter().filter(|e| !taken.contains(&e.id)) {
+                    bag.add(e);
+                }
+            }
+            while queue.len() < end {
+                if !bag.any() {
+                    for &e in &pool {
+                        bag.add(e);
+                    }
+                }
+                let last = queue.last().and_then(|id| find(id));
+                add_without_repeating_tags(queue, last, &mut bag, r, version);
+            }
+        }
+        start = end;
+    }
+}
+
 /// Re-roll every room the player cannot see yet from `up_front` (a copy is
 /// read; the caller's stream is not advanced), for honest (non-clairvoyant)
 /// rollouts from a cloned run. The result is a function of `up_front`,
 /// `visited`, `cx` and the public part of `rooms` / `acts` only: two runs
 /// that differ in hidden room contents alone get the same rooms.
 ///
-/// - Current act: the not-yet-fought tail of the normal and elite queues is
-///   replaced by a fresh roll's tail (cursors `cx.monster_combats` /
-///   `cx.elite_combats`; a cursor that has wrapped past its queue reuses
-///   fought, public entries, so the queue is kept). The event order from
+/// - Current act: the not-yet-fought tail of the normal and elite queues
+///   (from the cursors `cx.monster_combats` / `cx.elite_combats` on) is
+///   drawn as the set-up would have continued it after the fought entries
+///   ([`redraw_queue_tail`]); a cursor that has wrapped past its queue
+///   reuses fought, public entries, so the queue is kept. The event order from
 ///   the act's `events_visited` cursor on is rebuilt from public facts
 ///   ([`refill_event_order`]), in both copies (`rooms[cur].events_shuffled`,
 ///   read by `pick_event`, and the legacy `acts[cur].event_ids_shuffled`
 ///   fallback). The act boss and the A10 second boss are on the map (and in
 ///   the frame's header) and are kept, as is the act's ancient.
 /// - Later acts: replaced whole (encounters, events, boss, second boss,
-///   ancient); their `event_ids_shuffled` re-ordered from the sorted pool.
+///   ancient), their shared ancients dealt given the ancients met so far
+///   ([`ancient_subsets_given`]); their `event_ids_shuffled` re-ordered from
+///   the sorted pool.
 /// - Past acts: untouched.
 ///
-/// Not C# behaviour; a research tool. The fresh queue tail does not see the
-/// no-repeat-tag rule across the cursor seam (a distribution approximation,
-/// not a leak).
+/// Not C# behaviour; a research tool. One approximation is left: an event
+/// fight that is won on entry moves the normal cursor past an entry the
+/// player never met, and that entry is conditioned on like a fought one.
 pub fn redeal_rooms(
     rooms: &mut [GeneratedActRooms],
     acts: &mut [crate::acts::ActConfig],
@@ -960,12 +1075,27 @@ pub fn redeal_rooms(
     cx: RoomRedealCx,
 ) {
     let mut r = up_front.clone();
+    let cur = usize::from(cx.act_index.max(1)) - 1;
+    let layout = acts_for(cx.act1);
     let fresh = if rooms.is_empty() {
         Vec::new()
     } else {
-        generate_all_rooms_in(cx.version, cx.mode, &mut r, cx.has_double_boss, cx.act1)
+        let met: Vec<Option<AncientId>> = rooms
+            .iter()
+            .take(cur + 1)
+            .skip(1)
+            .map(|g| g.ancient)
+            .collect();
+        let subset = ancient_subsets_given(&mut r, cx.version, &layout, &met);
+        generate_acts(
+            cx.version,
+            cx.mode,
+            &mut r,
+            cx.has_double_boss,
+            cx.act1,
+            subset,
+        )
     };
-    let cur = usize::from(cx.act_index.max(1)) - 1;
     let cursor = |i: usize| acts.get(i).map_or(0, |a| a.events_visited as usize);
     let cursors: Vec<usize> = (0..rooms.len().max(acts.len())).map(cursor).collect();
     for (i, f) in fresh.into_iter().enumerate() {
@@ -979,21 +1109,30 @@ pub fn redeal_rooms(
             *g = f;
             continue;
         }
-        let splice = |old: &mut Vec<&'static str>, new: &[&'static str], at: usize| {
-            if at < old.len() && at <= new.len() {
-                old.truncate(at);
-                old.extend_from_slice(&new[at..]);
-            }
+        let Some(&act) = layout.get(i) else {
+            continue;
         };
-        splice(
+        let num_weak = if cx.mode.is_blitz() { 1 } else { act.num_weak };
+        let weak = |e: &GenEnc| e.room == RoomKind::Monster && e.weak;
+        let regular = |e: &GenEnc| e.room == RoomKind::Monster && !e.weak;
+        let elite = |e: &GenEnc| e.room == RoomKind::Elite;
+        let len = g.normal_encounters.len();
+        redraw_queue_tail(
             &mut g.normal_encounters,
-            &f.normal_encounters,
             cx.monster_combats as usize,
+            &[(num_weak.min(len), &weak), (len, &regular)],
+            act.encounters,
+            &mut r,
+            cx.version,
         );
-        splice(
+        let len = g.elite_encounters.len();
+        redraw_queue_tail(
             &mut g.elite_encounters,
-            &f.elite_encounters,
             cx.elite_combats as usize,
+            &[(len, &elite)],
+            act.encounters,
+            &mut r,
+            cx.version,
         );
         refill_event_order(&mut g.events_shuffled, cursors[i], visited, &mut r);
     }
@@ -1064,6 +1203,187 @@ impl crate::runstate::RunState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cx(act_index: u8, monster_combats: u32, elite_combats: u32) -> RoomRedealCx {
+        RoomRedealCx {
+            version: crate::GameVersion::V0_113_0,
+            mode: crate::GameMode::Standard,
+            has_double_boss: true,
+            act1: ActVariant::Overgrowth,
+            act_index,
+            monster_combats,
+            elite_combats,
+        }
+    }
+
+    fn set_up(seed: u64, c: RoomRedealCx) -> Vec<GeneratedActRooms> {
+        let mut up = Rng::from_search_seed(seed);
+        generate_all_rooms_in(c.version, c.mode, &mut up, c.has_double_boss, c.act1)
+    }
+
+    fn redeal(rooms: &mut [GeneratedActRooms], seed: u64, c: RoomRedealCx) {
+        let up = Rng::from_search_seed(seed);
+        redeal_rooms(rooms, &mut [], &up, &Default::default(), c);
+    }
+
+    /// The redrawn queues keep the fought prefix and obey the set-up's rules
+    /// across the cursor: an entry shares no tag with the one before (unless
+    /// the bag left it no choice), and each segment's cycles are without
+    /// repeats.
+    #[test]
+    fn redeal_keeps_the_tag_and_bag_rules_across_the_cursor() {
+        let version = crate::GameVersion::V0_113_0;
+        let (mut checked, mut forced) = (0usize, 0usize);
+        for act in 1..=3u8 {
+            let data = acts_for(ActVariant::Overgrowth)[usize::from(act) - 1];
+            let find = |id: &str| data.encounters.iter().find(|e| e.id == id).expect("id");
+            let size = |kind: RoomKind, weak: bool| {
+                data.encounters
+                    .iter()
+                    .filter(|e| e.room == kind && e.weak == weak)
+                    .count()
+            };
+            for k in 0..600u64 {
+                let at = (k % 12) as u32;
+                let c = cx(act, at, at % 7);
+                let truth = set_up(k, c);
+                let mut rooms = truth.clone();
+                redeal(&mut rooms, k ^ 0x5EED_0000, c);
+                let i = usize::from(act) - 1;
+                let (g, t) = (&rooms[i], &truth[i]);
+                let queues = [
+                    (
+                        &g.normal_encounters,
+                        &t.normal_encounters,
+                        c.monster_combats,
+                        vec![
+                            (0, data.num_weak, size(RoomKind::Monster, true)),
+                            (
+                                data.num_weak,
+                                data.base_rooms,
+                                size(RoomKind::Monster, false),
+                            ),
+                        ],
+                    ),
+                    (
+                        &g.elite_encounters,
+                        &t.elite_encounters,
+                        c.elite_combats,
+                        vec![(0, 15, size(RoomKind::Elite, false))],
+                    ),
+                ];
+                for (new, old, from, segments) in queues {
+                    let from = from as usize;
+                    assert_eq!(new.len(), old.len());
+                    assert_eq!(new[..from], old[..from], "the fought entries");
+                    for (start, end, pool) in segments {
+                        for cycle in new[start..end].chunks(pool) {
+                            let distinct: std::collections::BTreeSet<_> = cycle.iter().collect();
+                            assert_eq!(distinct.len(), cycle.len(), "act {act} {new:?}");
+                        }
+                        for j in start.max(1)..end {
+                            let (a, b) = (find(new[j - 1]), find(new[j]));
+                            checked += 1;
+                            if a.id != b.id && !shares_tags(a, b, version) {
+                                continue;
+                            }
+                            // Only when nothing left in the bag could follow.
+                            let cycle_start = start + (j - start) / pool * pool;
+                            let taken = &new[cycle_start..j];
+                            let had_choice = data.encounters.iter().any(|e| {
+                                e.room == b.room
+                                    && e.weak == b.weak
+                                    && !taken.contains(&e.id)
+                                    && e.id != a.id
+                                    && !shares_tags(e, a, version)
+                            });
+                            assert!(!had_choice, "act {act} seed {k} entry {j} {new:?}");
+                            forced += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 10_000 && forced * 100 < checked,
+            "{forced}/{checked}"
+        );
+    }
+
+    /// The entry at the cursor is drawn from the set-up's own conditional
+    /// law given the fought entries: its frequencies match those of set-ups
+    /// that happen to share the prefix.
+    #[test]
+    fn redeal_draws_the_next_encounter_from_the_conditional_law() {
+        let c = cx(1, 1, 0);
+        let seen = "SLIMES_WEAK";
+        let mut truth = std::collections::BTreeMap::<&str, f64>::new();
+        let mut n = 0.0;
+        for k in 0..40_000u64 {
+            let rooms = set_up(k, c);
+            if rooms[0].normal_encounters[0] == seen {
+                *truth.entry(rooms[0].normal_encounters[1]).or_default() += 1.0;
+                n += 1.0;
+            }
+        }
+        let mut base = set_up(1, c);
+        base[0].normal_encounters[0] = seen;
+        let mut redealt = std::collections::BTreeMap::<&str, f64>::new();
+        let m = 10_000u32;
+        for k in 0..m {
+            let mut rooms = base.clone();
+            redeal(&mut rooms, 0xC0DE_0000 + u64::from(k), c);
+            *redealt.entry(rooms[0].normal_encounters[1]).or_default() += 1.0;
+        }
+        assert!(n > 8_000.0);
+        assert!(!truth.contains_key(seen), "the bag holds it no more");
+        assert_eq!(
+            truth.keys().collect::<Vec<_>>(),
+            redealt.keys().collect::<Vec<_>>()
+        );
+        for (id, t) in &truth {
+            let (p, q) = (t / n, redealt[id] / f64::from(m));
+            assert!((p - q).abs() < 0.02, "{id}: set-up {p:.3}, redeal {q:.3}");
+        }
+    }
+
+    /// Later acts' ancients follow the posterior given the one met: Darv met
+    /// in act 2 is not ahead again, and after another one act 3 has Darv one
+    /// time in 14 (3/7 that it was dealt to act 2 unused, else 1/2 × 1/4).
+    #[test]
+    fn redeal_deals_later_ancients_given_the_ones_met() {
+        let c = cx(2, 0, 0);
+        let rate = |met: AncientId| {
+            let mut base = set_up(3, c);
+            base[1].ancient = Some(met);
+            let m = 20_000u32;
+            let darv = (0..m)
+                .filter(|&k| {
+                    let mut rooms = base.clone();
+                    redeal(&mut rooms, 0xA2C1_0000 + u64::from(k), c);
+                    assert_eq!(rooms[1].ancient, Some(met), "the one met stays");
+                    rooms[2].ancient == Some(AncientId::Darv)
+                })
+                .count();
+            darv as f64 / f64::from(m)
+        };
+        assert_eq!(rate(AncientId::Darv), 0.0);
+        let after_pael = rate(AncientId::Pael);
+        assert!((after_pael - 1.0 / 14.0).abs() < 0.008, "{after_pael}");
+        // From act 1 nothing is known: the set-up's own 1/16 and 1/8.
+        let c = cx(1, 0, 0);
+        let base = set_up(3, c);
+        let m = 20_000u32;
+        let darv = (0..m)
+            .filter(|&k| {
+                let mut rooms = base.clone();
+                redeal(&mut rooms, 0xA2C2_0000 + u64::from(k), c);
+                rooms[2].ancient == Some(AncientId::Darv)
+            })
+            .count() as f64
+            / f64::from(m);
+        assert!((darv - 1.0 / 16.0).abs() < 0.008, "{darv}");
+    }
 
     /// Per-version event pools keyed on an explicit per-act field (PR #1319
     /// review): v0.113.0 Underdocks 12 own (+Waterfall, Wuppy), Glory 9 own
