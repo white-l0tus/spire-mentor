@@ -8713,7 +8713,36 @@ fn check_combat_end_full(state: &mut CombatState) -> StepResult {
 ///     it correctly when Phase 6 lands the choice-yielding card
 ///     effects.
 pub fn end_turn_dispatch(state: &mut CombatState) -> StepResult {
+    // The player side runs under an action capture when a kill's listener
+    // draw could open a reshuffle grid there (see
+    // [`crate::CapturedAction::EndTurn`]).
+    if begin_action_capture(state, || crate::CapturedAction::EndTurn) {
+        return crate::run_captured_action(state, &crate::CapturedAction::EndTurn);
+    }
     end_turn_dispatch_from(state, 0)
+}
+
+/// The body of a captured [`crate::CapturedAction::EndTurn`]: the end of
+/// turn's player-side phases (one and two), stopping where the chain would.
+pub(crate) fn end_turn_player_side(state: &mut CombatState) -> StepResult {
+    for &phase in &END_TURN_CHAIN[..ENEMY_SIDE_FIRST] {
+        if let Some(result) = turn_phase_step(state, phase) {
+            return result;
+        }
+    }
+    StepResult::Advanced
+}
+
+/// The end of a captured [`crate::CapturedAction::EndTurn`]: the capture's
+/// end (a select a kill's listener draw opened becomes the state the player
+/// sees), then, if the player side ran through, the enemy side and the next
+/// player turn.
+pub(crate) fn end_turn_player_side_finish(state: &mut CombatState, result: StepResult) -> StepResult {
+    let result = finish_action_capture(state, result);
+    if !matches!(result, StepResult::Advanced) || state.coop.joint_acting.is_some() {
+        return result;
+    }
+    end_turn_dispatch_from(state, ENEMY_SIDE_FIRST)
 }
 
 /// Number of phases in the [`end_turn_dispatch`] chain.
@@ -9775,7 +9804,17 @@ pub(crate) fn with_action_capture_active<R>(
     state: &mut CombatState,
     body: impl FnOnce(&mut CombatState) -> R,
 ) -> R {
-    if state.combat_log.card_death_capture.is_none() || state.enemy_side_capture.is_some() {
+    // The end of turn's capture answers kills only (§8.4): a turn-end hit's
+    // Centennial Puzzle draw already parks with the hand card queued on the
+    // Play pile, as C# shows it (oracle AUTOPAR003166 step 569, Burn).
+    if state.combat_log.card_death_capture.is_none()
+        || state.enemy_side_capture.is_some()
+        || state
+            .combat_log
+            .card_death_capture
+            .as_ref()
+            .is_some_and(|c| c.play == Some(crate::CapturedAction::EndTurn))
+    {
         return body(state);
     }
     state.enemy_side_capture = state.combat_log.card_death_capture.take();

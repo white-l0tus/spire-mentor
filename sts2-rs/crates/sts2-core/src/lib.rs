@@ -4224,6 +4224,15 @@ pub enum CapturedAction {
     /// parked Lost Lute walk) runs the listener. `atomic` is
     /// [`resolve_choice_atomic_apply`]'s whole-set form.
     ResolveChoice { selection: SmallVec<[u8; 4]>, atomic: bool },
+    /// `Action::EndTurn`'s player side: the end-of-turn phases one and two,
+    /// up to the enemy side (which has its own capture). A kill there (an
+    /// orb passive, Stone Calendar, Simpleton's auto-played card) whose
+    /// Gremlin Horn draw reshuffles into Stratagem's grid opens it in place:
+    /// C# awaits the draw inside `DoTurnEnd`, before the hand's turn-end
+    /// effects (Ethereal exhaust) and the flush (cs_repro track, phase 3
+    /// progress §8.4). Kills only: a turn-end hit's Centennial Puzzle draw
+    /// keeps the parked path (`with_action_capture_active`).
+    EndTurn,
 }
 
 impl CombatState {
@@ -12058,6 +12067,7 @@ pub(crate) fn captured_action_body(state: &mut CombatState, action: &CapturedAct
             let result = resolve_choice_action(state, selection, /*flush_played=*/ true);
             end_combat_after_pick(state, result)
         }
+        CapturedAction::EndTurn => crate::combat_loop::end_turn_player_side(state),
         CapturedAction::ResolveChoice { selection, atomic: true } => {
             match state.pending_choice.take() {
                 Some(pc) => {
@@ -12092,6 +12102,7 @@ pub(crate) fn captured_action_finish(
             }
             result
         }
+        CapturedAction::EndTurn => crate::combat_loop::end_turn_player_side_finish(state, result),
     }
 }
 

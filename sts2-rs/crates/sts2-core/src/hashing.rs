@@ -678,6 +678,10 @@ fn hash_enemies_cards_items_pending_skipping<E: HashEncoding, H: Hasher>(
                 atomic.hash(h);
                 r.dying.hash(h);
             }
+            Some(crate::CapturedAction::EndTurn) => {
+                0xD3u8.hash(h);
+                r.dying.hash(h);
+            }
         }
         r.answers.hash(h);
     }
