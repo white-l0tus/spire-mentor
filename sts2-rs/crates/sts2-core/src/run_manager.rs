@@ -33,6 +33,8 @@ use crate::run_phase::StepFlow;
 use crate::runstate::RunState;
 use crate::CombatState;
 
+mod hidden_future;
+
 /// Run-loop phase. Mirrors Python's `RunManager.PHASE_*` string
 /// constants (`run_manager.py:193-201`) as a typed enum.
 ///

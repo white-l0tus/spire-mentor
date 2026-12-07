@@ -915,62 +915,149 @@ pub fn generate_all_rooms_in(
         .collect()
 }
 
+/// What a hidden-room redeal reads from the run: all public (the build, the
+/// act layout, where the player is in the act).
+#[derive(Clone, Copy, Debug)]
+pub struct RoomRedealCx {
+    pub version: crate::GameVersion,
+    pub mode: crate::GameMode,
+    pub has_double_boss: bool,
+    pub act1: ActVariant,
+    /// `RunState::act_index` (1-based).
+    pub act_index: u8,
+    /// The current act's normal / elite queue cursors.
+    pub monster_combats: u32,
+    pub elite_combats: u32,
+}
+
+/// Re-roll every room the player cannot see yet from `up_front` (a copy is
+/// read; the caller's stream is not advanced), for honest (non-clairvoyant)
+/// rollouts from a cloned run. The result is a function of `up_front`,
+/// `visited`, `cx` and the public part of `rooms` / `acts` only: two runs
+/// that differ in hidden room contents alone get the same rooms.
+///
+/// - Current act: the not-yet-fought tail of the normal and elite queues is
+///   replaced by a fresh roll's tail (cursors `cx.monster_combats` /
+///   `cx.elite_combats`; a cursor that has wrapped past its queue reuses
+///   fought, public entries, so the queue is kept). The event order from
+///   the act's `events_visited` cursor on is rebuilt from public facts
+///   ([`refill_event_order`]), in both copies (`rooms[cur].events_shuffled`,
+///   read by `pick_event`, and the legacy `acts[cur].event_ids_shuffled`
+///   fallback). The act boss and the A10 second boss are on the map (and in
+///   the frame's header) and are kept, as is the act's ancient.
+/// - Later acts: replaced whole (encounters, events, boss, second boss,
+///   ancient); their `event_ids_shuffled` re-ordered from the sorted pool.
+/// - Past acts: untouched.
+///
+/// Not C# behaviour; a research tool. The fresh queue tail does not see the
+/// no-repeat-tag rule across the cursor seam (a distribution approximation,
+/// not a leak).
+pub fn redeal_rooms(
+    rooms: &mut [GeneratedActRooms],
+    acts: &mut [crate::acts::ActConfig],
+    up_front: &Rng,
+    visited: &std::collections::BTreeSet<crate::events::EventId>,
+    cx: RoomRedealCx,
+) {
+    let mut r = up_front.clone();
+    let fresh = if rooms.is_empty() {
+        Vec::new()
+    } else {
+        generate_all_rooms_in(cx.version, cx.mode, &mut r, cx.has_double_boss, cx.act1)
+    };
+    let cur = usize::from(cx.act_index.max(1)) - 1;
+    let cursor = |i: usize| acts.get(i).map_or(0, |a| a.events_visited as usize);
+    let cursors: Vec<usize> = (0..rooms.len().max(acts.len())).map(cursor).collect();
+    for (i, f) in fresh.into_iter().enumerate() {
+        let Some(g) = rooms.get_mut(i) else {
+            break;
+        };
+        if i < cur {
+            continue;
+        }
+        if i > cur {
+            *g = f;
+            continue;
+        }
+        let splice = |old: &mut Vec<&'static str>, new: &[&'static str], at: usize| {
+            if at < old.len() && at <= new.len() {
+                old.truncate(at);
+                old.extend_from_slice(&new[at..]);
+            }
+        };
+        splice(
+            &mut g.normal_encounters,
+            &f.normal_encounters,
+            cx.monster_combats as usize,
+        );
+        splice(
+            &mut g.elite_encounters,
+            &f.elite_encounters,
+            cx.elite_combats as usize,
+        );
+        refill_event_order(&mut g.events_shuffled, cursors[i], visited, &mut r);
+    }
+    for (i, a) in acts.iter_mut().enumerate() {
+        if i >= cur {
+            refill_event_order(&mut a.event_ids_shuffled, cursors[i], visited, &mut r);
+        }
+    }
+}
+
+/// Rebuild an act's event order from the cursor on out of public facts
+/// only: the pool (the list's own entries, sorted), the cursor and the
+/// run's visited events. Reading from `cursor` (mod the length, as
+/// `pick_event` walks it), the unvisited events come first in an order
+/// drawn from `r`, then the visited ones (sorted), so the list stays a
+/// permutation of the pool. Events skipped earlier (not allowed then) are
+/// back in the upcoming part: their place in the hidden prefix is not
+/// public.
+pub fn refill_event_order(
+    list: &mut [&'static str],
+    cursor: usize,
+    visited: &std::collections::BTreeSet<crate::events::EventId>,
+    r: &mut Rng,
+) {
+    let n = list.len();
+    if n == 0 {
+        return;
+    }
+    let seen = |name: &str| {
+        crate::events::EventId::from_python_name(name).is_some_and(|id| visited.contains(&id))
+    };
+    let mut open: Vec<&'static str> = list.iter().copied().filter(|e| !seen(e)).collect();
+    let mut done: Vec<&'static str> = list.iter().copied().filter(|e| seen(e)).collect();
+    open.sort_unstable();
+    done.sort_unstable();
+    r.shuffle(&mut open);
+    let start = cursor % n;
+    for (k, e) in open.into_iter().chain(done).enumerate() {
+        list[(start + k) % n] = e;
+    }
+}
+
 impl crate::runstate::RunState {
-    /// Re-roll every room contents the player cannot see yet, for honest
-    /// (non-clairvoyant) rollouts from a cloned run. Pair with a run-RNG
-    /// reseed (`RunRngSet::new_for`); this reads a COPY of the current
-    /// `rng.up_front`, so call it after the reseed and the result follows the
-    /// reseed.
-    ///
-    /// Current act: the not-yet-fought tail of the normal and elite queues
-    /// is replaced by a fresh roll's tail (cursors `monster_combats_this_act`
-    /// / `elite_combats_this_act`); the unvisited tail of the event order is
-    /// re-shuffled; the act boss (visible on the map) is kept; a hidden A10
-    /// second boss is re-rolled from the fresh roll when it differs from the
-    /// visible boss. Later acts: replaced whole (encounters, events, boss,
-    /// second boss, ancient). Past acts are untouched.
-    ///
-    /// Not C# behaviour; a research tool (snapshot-pool path probe). The
-    /// fresh tail does not see the no-repeat-tag rule across the cursor seam.
+    /// [`redeal_rooms`] on this run's rooms, reading a copy of
+    /// `rng.up_front`: pair it with a run-RNG reseed and call it after,
+    /// so the result follows the reseed
+    /// ([`crate::run_manager::RunManager::redeal_hidden_future`] does both).
     pub fn redeal_hidden_rooms(&mut self) {
-        if self.generated_rooms.is_empty() {
-            return;
-        }
-        let mut r = self.rng.up_front.clone();
-        let fresh =
-            generate_all_rooms_for(self.game_version, &mut r, self.has_double_boss, self.act1);
-        let cur = usize::from(self.act_index.max(1)) - 1;
-        let m = self.monster_combats_this_act as usize;
-        let e = self.elite_combats_this_act as usize;
-        let ev_cursor = self.acts.get(cur).map_or(0, |a| a.events_visited as usize);
-        for (i, f) in fresh.into_iter().enumerate() {
-            let Some(g) = self.generated_rooms.get_mut(i) else {
-                break;
-            };
-            if i < cur {
-                continue;
-            }
-            if i > cur {
-                *g = f;
-                continue;
-            }
-            let splice = |old: &mut Vec<&'static str>, new: &[&'static str], at: usize| {
-                if at < old.len() && at <= new.len() {
-                    old.truncate(at);
-                    old.extend_from_slice(&new[at..]);
-                }
-            };
-            splice(&mut g.normal_encounters, &f.normal_encounters, m);
-            splice(&mut g.elite_encounters, &f.elite_encounters, e);
-            if ev_cursor < g.events_shuffled.len() {
-                r.shuffle(&mut g.events_shuffled[ev_cursor..]);
-            }
-            if let (Some(_), Some(s)) = (g.second_boss_id, f.second_boss_id) {
-                if s != g.boss_id {
-                    g.second_boss_id = Some(s);
-                }
-            }
-        }
+        let cx = RoomRedealCx {
+            version: self.game_version,
+            mode: self.game_mode,
+            has_double_boss: self.has_double_boss,
+            act1: self.act1,
+            act_index: self.act_index,
+            monster_combats: self.monster_combats_this_act,
+            elite_combats: self.elite_combats_this_act,
+        };
+        redeal_rooms(
+            &mut self.generated_rooms,
+            &mut self.acts,
+            &self.rng.up_front,
+            &self.visited_event_ids,
+            cx,
+        );
     }
 }
 
