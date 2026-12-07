@@ -210,6 +210,36 @@ internal sealed class SimScreenDecision
 internal static class SimScreenAdvice
 {
     /// <summary>
+    /// A describer's frame-lane inputs: built only while the lane runs, and
+    /// never at the cost of the description itself (an input the game will
+    /// not give is a decision without a frame, today's path; logged once).
+    /// </summary>
+    private static Dictionary<string, object?> FrameInputsOf(Func<Dictionary<string, object?>> build, string what)
+    {
+        if (!FrameLane.Enabled)
+        {
+            return new Dictionary<string, object?>();
+        }
+        try
+        {
+            return build();
+        }
+        catch (Exception ex)
+        {
+            if (_frameInputsFailed.Add(what))
+            {
+                Logger.Log($"[SimScreenAdvice] {what}: frame inputs unavailable ({ex.GetBaseException().Message}); today's path.");
+            }
+            return new Dictionary<string, object?> { [FrameInputsBroken] = true };
+        }
+    }
+
+    /// <summary>Marks inputs that could not be read: FrameLane does not capture such a decision.</summary>
+    internal const string FrameInputsBroken = "__broken";
+
+    private static readonly HashSet<string> _frameInputsFailed = new();
+
+    /// <summary>
     /// Describe the decision the player is being asked right now -- the map,
     /// the top of the overlay stack, or the room underneath it -- or null when
     /// there isn't one we understand. Main thread only.
@@ -1927,7 +1957,7 @@ internal static class SimScreenAdvice
             SkipNode = RewardSkipButton(screen),
             Choose = index => ChooseCardReward(screen, index),
             FrameScreen = "CardReward",
-            FrameInputs = CardRewardInputs(screen, holders),
+            FrameInputs = FrameInputsOf(() => CardRewardInputs(screen, holders), nameof(DescribeCardReward)),
             OptionRefs = holders.Select(h => (object?)h.CardModel).ToList(),
             Alternative = j => ChooseCardRewardAlternative(screen, j),
         };
@@ -2368,7 +2398,7 @@ internal static class SimScreenAdvice
     /// </summary>
     private static void AttachRewardsFrame(SimScreenDecision d, NRewardsScreen screen)
     {
-        if (RewardSetOf(screen) is not { } set)
+        if (!FrameLane.Enabled || RewardSetOf(screen) is not { } set)
         {
             return;
         }
@@ -2975,9 +3005,17 @@ internal static class SimScreenAdvice
                     ? ConfirmHandSelection(hand)
                     : ChooseHandCard(hand, index),
             FrameScreen = "CardSelect",
-            FrameInputs = HandSelectInputs(hand, holders.Select(h => h.CardNode!.Model!).ToList(), minSelect, maxSelect),
+            FrameInputs = FrameInputsOf(() => HandSelectInputs(hand, holders.Select(h => h.CardNode!.Model!).ToList(), minSelect, maxSelect),
+                nameof(DescribeHandSelect)),
             OptionRefs = holders.Select(h => (object?)h.CardNode!.Model).ToList(),
             Confirm = () => ConfirmHandSelection(hand),
+            // A hand selection has no close button: the kit's cancel (a
+            // cancelable select, nothing picked) is the empty confirm.
+            Leave = () =>
+            {
+                ScreenProgress.NoteCancel();
+                return ConfirmHandSelection(hand);
+            },
         };
     }
 
@@ -3443,7 +3481,7 @@ internal static class SimScreenAdvice
                     ? ConfirmGridSelection(screen)
                     : ChooseGridCard(screen, index),
             FrameScreen = "CardSelect",
-            FrameInputs = GridSelectInputs(screen, holders, minSelect, maxSelect),
+            FrameInputs = FrameInputsOf(() => GridSelectInputs(screen, holders, minSelect, maxSelect), nameof(DescribeCardSelect)),
             ChooseRef = card => ChooseGridCardRef(screen, card),
             Confirm = () => ConfirmGridSelection(screen),
             Leave = () => CancelGridSelection(screen),
@@ -3529,6 +3567,14 @@ internal static class SimScreenAdvice
         NBackButton? close = screen.GetNodeOrNull<NBackButton>("%Close");
         if (close == null || !GodotObject.IsInstanceValid(close) || !close.IsEnabled || !close.IsVisibleInTree())
         {
+            // No close button (the simple and combat-pile selects): a
+            // cancelable select with nothing picked cancels as the empty
+            // confirm, the selector's own "returns an empty set".
+            if (SelectedCount(screen) == 0 && ConfirmGridSelection(screen))
+            {
+                ScreenProgress.NoteCancel();
+                return true;
+            }
             return false;
         }
         ScreenProgress.NoteCancel();

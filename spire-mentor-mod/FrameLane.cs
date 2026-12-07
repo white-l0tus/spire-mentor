@@ -220,7 +220,7 @@ internal static class FrameLane
     /// </summary>
     internal static KitRead? CaptureScreen(SimScreenDecision d, long stateId)
     {
-        if (Mode == FrameLaneMode.Off || _dead || d.FrameScreen == null)
+        if (Mode == FrameLaneMode.Off || _dead || d.FrameScreen == null || d.FrameInputs.ContainsKey(SimScreenAdvice.FrameInputsBroken))
         {
             return null;
         }
