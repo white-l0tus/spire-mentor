@@ -196,6 +196,14 @@ fn card_id_tables() -> (Vec<CardId>, Vec<&'static str>) {
     (values, names)
 }
 
+/// A card python name less the suffix the Rust name table adds where the
+/// card's C# id is another model's too (`RUPTURE_CARD`, `SLOTH_STATUS`).
+fn strip_card_suffix(python_name: &str) -> Option<&str> {
+    python_name
+        .strip_suffix("_CARD")
+        .or_else(|| python_name.strip_suffix("_STATUS"))
+}
+
 /// Resolve a CLI/scenario string to a [`CardId`], accepting both the
 /// `PascalCase` variant form (e.g. `BurningBlood`) and the human display
 /// form (e.g. `"Burning Blood"`, case-insensitive).
@@ -207,7 +215,9 @@ fn card_id_tables() -> (Vec<CardId>, Vec<&'static str>) {
 /// `sts2-rs-u5zc` lets the resolver fall back on stripping the
 /// trailing `_CARD` from each python name before comparing, so log
 /// fixtures load without the scraper having to round-trip the
-/// suffix.
+/// suffix. The one `_STATUS` name (`SLOTH_STATUS`, the Knowledge Demon's
+/// curse card, beside the `SLOTH` power) is stripped the same way: the
+/// game and the mod send the card as `SLOTH`.
 #[must_use]
 pub fn card_id_from_str(input: &str) -> Option<CardId> {
     let (values, names) = card_id_tables();
@@ -222,7 +232,7 @@ pub fn card_id_from_str(input: &str) -> Option<CardId> {
         return None;
     }
     for (value, python_name) in values.iter().zip(names.iter()) {
-        if let Some(stripped) = python_name.strip_suffix("_CARD") {
+        if let Some(stripped) = strip_card_suffix(python_name) {
             if normalize(stripped) == normalized_input {
                 return Some(*value);
             }
@@ -243,7 +253,7 @@ pub fn card_id_from_str(input: &str) -> Option<CardId> {
         return Some(hit);
     }
     for (value, python_name) in v0111.iter().zip(v0111_names.iter()) {
-        if let Some(stripped) = python_name.strip_suffix("_CARD") {
+        if let Some(stripped) = strip_card_suffix(python_name) {
             if normalize(stripped) == normalized_input {
                 return Some(*value);
             }
@@ -1184,6 +1194,13 @@ mod tests {
     #[test]
     fn card_id_from_str_accepts_rupture_without_suffix() {
         assert_eq!(card_id_from_str("RUPTURE"), Some(CardId::RuptureCard));
+    }
+
+    #[test]
+    fn card_id_from_str_accepts_sloth_without_its_status_suffix() {
+        for raw in ["SLOTH", "Sloth", "sloth", "SLOTH_STATUS", "SlothStatus"] {
+            assert_eq!(card_id_from_str(raw), Some(CardId::SlothStatus), "{raw}");
+        }
     }
 
     #[test]
