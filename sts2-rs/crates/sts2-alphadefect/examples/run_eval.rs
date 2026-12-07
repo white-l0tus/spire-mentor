@@ -8,7 +8,7 @@
 //! host's frame; `--mode greedy` plays its argmax (the in-game behaviour of
 //! the AlphaDefect brain).
 //!
-//! `--mode mcts --rooms boss,elite|all`: a fight turn (play a card, drink a
+//! `--mode mcts --rooms boss|boss,elite|all`: a fight turn (play a card, drink a
 //! potion, end the turn; no in-fight card selection open) in those rooms is
 //! answered as the live advisor answers it for a character it does not hand
 //! to the AlphaDefect brain. The fight goes through the engine wire
@@ -22,6 +22,11 @@
 //! (`tags_from_result`'s first). The pick maps back to the host's
 //! candidate by what it does (hand index and target, potion slot and
 //! target, end turn). Everything else stays the model's argmax.
+//!
+//! `--ad` (greedy mode): AlphaDefect's tree search in the `--rooms` fights.
+//! `--ad-boss-sims` / `--ad-boss-k` give boss fights their own simulations
+//! and root candidates, `--ad-hard-boss-sims` / `--ad-hard-boss-k` those of
+//! Act 3's bosses and Vantom (0, the default, keeps the value one level up).
 //!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
@@ -103,8 +108,20 @@ enum Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rooms {
+    Boss,
     BossElite,
     All,
+}
+
+impl Rooms {
+    /// The `--rooms` value.
+    fn name(self) -> &'static str {
+        match self {
+            Rooms::Boss => "boss",
+            Rooms::BossElite => "boss,elite",
+            Rooms::All => "all",
+        }
+    }
 }
 
 struct Args {
@@ -137,6 +154,12 @@ struct Args {
     /// `--ad`: AlphaDefect's tree search in the `--rooms` fights.
     ad: bool,
     ad_sims: usize,
+    /// AD search's simulations and root candidates in boss fights, and in
+    /// the hard ones ([`hard_boss`]); 0 keeps the value one level up.
+    ad_boss_sims: usize,
+    ad_boss_k: usize,
+    ad_hard_boss_sims: usize,
+    ad_hard_boss_k: usize,
     ad_width: usize,
     ad_lam: f64,
     ad_k: usize,
@@ -153,10 +176,11 @@ struct Args {
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
-         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] [--fight-net FILE | --net FILE] \
+         [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
+         [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] [-v]"
     );
     std::process::exit(2)
@@ -193,6 +217,10 @@ fn parse_args() -> Args {
         overblock: false,
         ad: false,
         ad_sims: 32,
+        ad_boss_sims: 0,
+        ad_boss_k: 0,
+        ad_hard_boss_sims: 0,
+        ad_hard_boss_k: 0,
         ad_width: 7,
         ad_lam: 0.06,
         ad_k: 4,
@@ -242,6 +270,7 @@ fn parse_args() -> Args {
             }
             "--rooms" => {
                 a.rooms = match next().as_str() {
+                    "boss" => Rooms::Boss,
                     "boss,elite" | "elite,boss" => Rooms::BossElite,
                     "all" => Rooms::All,
                     _ => usage(),
@@ -348,6 +377,12 @@ fn parse_args() -> Args {
                 }
             }
             "--ad-sims" => a.ad_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-boss-sims" => a.ad_boss_sims = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-boss-k" => a.ad_boss_k = next().parse().unwrap_or_else(|_| usage()),
+            "--ad-hard-boss-sims" => {
+                a.ad_hard_boss_sims = next().parse().unwrap_or_else(|_| usage())
+            }
+            "--ad-hard-boss-k" => a.ad_hard_boss_k = next().parse().unwrap_or_else(|_| usage()),
             "--ad-width" => a.ad_width = next().parse().unwrap_or_else(|_| usage()),
             "--ad-lam" => a.ad_lam = next().parse().unwrap_or_else(|_| usage()),
             "--ad-k" => a.ad_k = next().parse().unwrap_or_else(|_| usage()),
@@ -644,6 +679,24 @@ fn search_pick(
     None
 }
 
+/// The bosses `--ad-hard-boss-*` covers: Act 3's (`act` is the frame
+/// header's, from 0) and Vantom.
+fn hard_boss(act: i32, enc: Option<&str>) -> bool {
+    act == 2 || enc.is_some_and(|e| e.contains("VANTOM"))
+}
+
+/// AD search's `(sims, k)` in a boss fight.
+fn boss_budget(args: &Args, hard: bool) -> (usize, usize) {
+    let over = |base: usize, x: usize| if x > 0 { x } else { base };
+    let mut sims = over(args.ad_sims, args.ad_boss_sims);
+    let mut k = over(args.ad_k, args.ad_boss_k);
+    if hard {
+        sims = over(sims, args.ad_hard_boss_sims);
+        k = over(k, args.ad_hard_boss_k);
+    }
+    (sims, k)
+}
+
 #[allow(clippy::too_many_lines)]
 fn play_run(
     seed: &str,
@@ -795,6 +848,7 @@ fn play_run(
         let room = fights.last().map(|x| x.room.clone()).unwrap_or_default();
         let wanted = match args.rooms {
             Rooms::All => true,
+            Rooms::Boss => room == "Boss",
             Rooms::BossElite => room == "Boss" || room == "Elite",
         };
         if args.mode == Mode::Mcts && fight_turn && wanted && nc > 1 {
@@ -1000,13 +1054,19 @@ fn play_run(
             }
             tm.lap(model, "fight_net");
         }
+        // The boss budgets change `k`, which the gate reads.
+        let mut step_cfg = ad_cfg.clone();
+        if args.ad && room == "Boss" {
+            let enc = fights.last().and_then(|x| x.enc.as_deref());
+            (step_cfg.sims, step_cfg.k) = boss_budget(args, hard_boss(header[6], enc));
+        }
         if args.ad
             && header[11] != 0
             && wanted
             && nc > 1
             && act == greedy
             && !rule_fired
-            && sts2_alphadefect::ad_search::gated(&probs, &ad_cfg)
+            && sts2_alphadefect::ad_search::gated(&probs, &step_cfg)
         {
             let fl = fights.last();
             let act3 = fights
@@ -1022,7 +1082,7 @@ fn play_run(
             let got = {
                 let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
                 sts2_alphadefect::ad_search::search(
-                    &mut ws, model, &f.frame, &probs, dec, ctx, &ad_cfg,
+                    &mut ws, model, &f.frame, &probs, dec, ctx, &step_cfg,
                 )
             };
             let ms = ts.elapsed().as_secs_f64() * 1000.0;
@@ -1235,7 +1295,7 @@ fn play_run(
         "idx": idx,
         "mode": match args.mode { Mode::Greedy => "greedy", Mode::Mcts => "mcts" },
         "rooms": if args.mode == Mode::Mcts {
-            json!(match args.rooms { Rooms::BossElite => "boss,elite", Rooms::All => "all" })
+            json!(args.rooms.name())
         } else { Value::Null },
         "sims": if args.mode == Mode::Mcts { json!([args.sims, args.boss_sims, args.trees]) } else { Value::Null },
         "win": i32::from(win),
@@ -1584,7 +1644,7 @@ fn main() {
                 "path": path, "front": format!("{:?}", cfg.front).to_lowercase(),
                 "margin": cfg.margin, "lcb_beta": cfg.lcb_beta, "hp_weight": cfg.hp_weight,
                 "boundary": if cfg.boundary.is_some() { "act3-boss2" } else { "legacy" },
-                "rooms": if args.rooms == Rooms::All { "all" } else { "boss,elite" }
+                "rooms": args.rooms.name()
             });
         }
         writeln!(out, "{rec}").expect("write");
