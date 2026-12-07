@@ -30,19 +30,21 @@
 //!
 //! `--ooc-search`: the out-of-combat scenario lookahead
 //! ([`sts2_alphadefect::ooc_search`], which documents it) at the unsure
-//! rest-site, card-reward, shop, map and event decisions: `--ooc-tau 0.82`,
+//! rest-site, card-reward, shop, map and event decisions (the public redraw
+//! leaves out events and positions with hidden content it cannot redraw,
+//! `ooc_search::can_fork_at`): `--ooc-tau 0.82`,
 //! `--ooc-k 3`, `--ooc-worlds 4`, `--ooc-floors 3`, `--ooc-lam 0.06`,
 //! `--ooc-cvar 0`, `--ooc-min-z 0`, `--ooc-one-step`,
 //! `--ooc-reseed public|legacy` (public), `--ooc-compat` (the original's
 //! bugs, for the reproduction arm), `--ooc-no-event` (no search with an
-//! event open). Two savings, off by default: `--ooc-halving` (a first stage
+//! event open, which the public redraw never does). Two savings, off by default: `--ooc-halving` (a first stage
 //! of `--ooc-stage1-worlds` worlds, 0 for half of them; then it stops if the
 //! leader is ahead by `--ooc-early-z 1.5` standard errors or in every world,
 //! else the two best play the rest) and `--ooc-dedup-cands` (identical cards
 //! of a card select are one candidate). The record's `ooc_search` counts the
 //! searches by decision kind. The A/B arms: `--ooc-reseed legacy --ooc-compat` (D),
 //! `--ooc-reseed legacy` (L), `--ooc-reseed public` (P), plus
-//! `--ooc-no-event` (P').
+//! `--ooc-reseed legacy --ooc-no-event` (L').
 //!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's

@@ -25,11 +25,17 @@
 //! event draws until it ends (its own outcomes, an event fight's draw order
 //! and roster). After that, everything is redrawn as usual.
 //!
+//! **Card offers not yet opened** (a second card reward on the screen,
+//! Prayer Wheel / White Star) have their cards rolled already and are left
+//! as they are: a search must not start from such a position
+//! ([`RunManager::has_unopened_card_offer`]).
+//!
 //! The fight in progress, if any, has hidden state of its own (the draw
 //! pile's unknown order, the legacy `CombatState::rng`, enemy-side
-//! snapshots): that is [`crate::blindfold::blindfold_root`]'s job. Its copy
-//! of the run streams (`CombatState::run_rng`, the live one during a fight)
-//! is redrawn here with the run's.
+//! snapshots): that is the blindfold's job
+//! ([`crate::blindfold::blindfold_root_by_state`]). Its copy of the run
+//! streams (`CombatState::run_rng`, the live one during a fight) is redrawn
+//! here with the run's.
 
 use std::collections::BTreeMap;
 
@@ -66,6 +72,29 @@ fn reorder_buckets(b: &mut BTreeMap<RelicRarity, Vec<RelicId>>, r: &mut Rng) {
 }
 
 impl RunManager {
+    /// Whether a card offer other than the one on screen waits unopened with
+    /// its cards already rolled: a card reward still on this reward screen or
+    /// one under it, a queued card reward, card select or card bundle. The
+    /// player has not seen those cards and no redraw reaches them.
+    #[must_use]
+    pub fn has_unopened_card_offer(&self) -> bool {
+        use crate::runstate::{Reward, ScreenReward};
+        let screens = self
+            .reward_screen
+            .iter()
+            .chain(self.outer_reward_screens.iter().map(|(s, _)| s));
+        screens
+            .flatten()
+            .any(|e| matches!(e.reward, ScreenReward::Card(_)))
+            || self
+                .run_state
+                .pending_rewards
+                .iter()
+                .any(|r| matches!(r, Reward::Card(c) if !c.options.is_empty()))
+            || !self.run_state.pending_card_selects.is_empty()
+            || !self.run_state.pending_bundles.is_empty()
+    }
+
     /// Redraw the run's hidden future from `s` (see the module docs): the
     /// master seed (and so every stream derived from it on demand: the
     /// per-content `named` / `named_at` streams, later acts' maps, the

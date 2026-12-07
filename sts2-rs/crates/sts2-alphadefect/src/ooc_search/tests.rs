@@ -273,7 +273,11 @@ fn t5_b2_the_first_boss_is_paid_on_the_win() {
         for (i, (h, live, floors, bosses)) in steps.iter().enumerate() {
             fights.account(&mut acc, &rw, h, *live);
             let want = f64::from(*floors) * rw.floor + bosses;
-            assert!((acc.acc - want).abs() < 1e-9, "step {i}: {} {want}", acc.acc);
+            assert!(
+                (acc.acc - want).abs() < 1e-9,
+                "step {i}: {} {want}",
+                acc.acc
+            );
         }
     };
     let b = rw.act3_boss;
@@ -395,7 +399,10 @@ fn t5_b4_cut_rollouts_are_counted() {
 fn t5_min_z_gates_the_change() {
     let w = |v: [f64; 4]| v.iter().copied().enumerate().collect::<Vec<_>>();
     let base = w([0.0, 0.1, 0.2, 0.3]);
-    assert_eq!(paired_z(&w([0.5, 0.6, 0.7, 0.8]), &base), Some(f64::INFINITY));
+    assert_eq!(
+        paired_z(&w([0.5, 0.6, 0.7, 0.8]), &base),
+        Some(f64::INFINITY)
+    );
     assert_eq!(paired_z(&base, &base), Some(0.0));
     assert!(paired_z(&w([1.0, -0.8, 1.2, -0.6]), &base).is_some_and(|z| z.abs() < 1.0));
     assert_eq!(paired_z(&base[..1], &base), None);
@@ -419,24 +426,45 @@ fn t5_min_z_gates_the_change() {
     assert!(roots > 0);
 }
 
-/// `no_event` leaves out exactly the roots with an event open, and Crystal
-/// Sphere boards (which the public reseed leaves out too).
+/// Under the legacy redraw `no_event` leaves out exactly the roots with an
+/// event open, and Crystal Sphere boards; the public redraw leaves them out
+/// with or without it.
 #[test]
 fn t5_no_event_filter() {
     let base = Cfg::default();
-    let strict = Cfg {
-        no_event: true,
+    let legacy = |no_event| Cfg {
+        reseed: Reseed::Legacy,
+        no_event,
         ..Cfg::default()
     };
     let mut excluded = BTreeMap::<String, usize>::new();
     let mut kept = BTreeMap::<String, usize>::new();
+    let mut ancient_entries = 0;
     for seed in &SEEDS[..2] {
         walk(seed, 3000, |host, rm, f| {
             let p = policy(f.choices.len());
-            let all = gated(host, rm, f, &p, 0, &base);
-            let some = gated(host, rm, f, &p, 0, &strict);
+            let all = gated(host, rm, f, &p, 0, &legacy(false));
+            let some = gated(host, rm, f, &p, 0, &legacy(true));
+            let public = gated(host, rm, f, &p, 0, &base);
             let open = rm.run_state.current_event.is_some() || host.in_crystal_sphere();
-            assert_eq!(some, all && !open, "{} {:?}", f.kind, rm.run_state.current_event);
+            assert_eq!(
+                some,
+                all && !open,
+                "{} {:?}",
+                f.kind,
+                rm.run_state.current_event
+            );
+            // The public redraw also refuses unopened card offers and the
+            // step into an Ancient.
+            let hidden = rm.has_unopened_card_offer() || rm.awaiting_ancient_entry();
+            assert_eq!(public, some && !hidden, "{}", f.kind);
+            if rm.awaiting_ancient_entry() && !open {
+                ancient_entries += 1;
+                assert_eq!(
+                    can_fork_at(host, rm, Reseed::Public),
+                    Err(Refusal::UnrevealedAncient)
+                );
+            }
             if all {
                 let by = if some { &mut kept } else { &mut excluded };
                 *by.entry(f.kind.clone()).or_default() += 1;
@@ -446,6 +474,7 @@ fn t5_no_event_filter() {
     }
     eprintln!("no_event: kept {kept:?}, excluded {excluded:?}");
     assert!(excluded.get("Event").is_some_and(|&n| n > 0));
+    assert!(ancient_entries > 0, "no step into an Ancient met");
     assert!(kept.contains_key("Map") && kept.contains_key("CardReward"));
 
     // A Crystal Sphere board over a map decision.
@@ -459,16 +488,107 @@ fn t5_no_event_filter() {
             let f = host.observe(&mut rm, true).expect("observe");
             assert!(host.in_crystal_sphere());
             let p = policy(f.choices.len());
-            let legacy = |no_event| Cfg {
-                reseed: Reseed::Legacy,
-                no_event,
-                ..Cfg::default()
-            };
+            assert_eq!(
+                can_fork_at(&host, &rm, Reseed::Public),
+                Err(Refusal::CrystalSphere)
+            );
             assert!(!gated(&host, &rm, &f, &p, 0, &base));
             assert!(gated(&host, &rm, &f, &p, 0, &legacy(false)));
             assert!(!gated(&host, &rm, &f, &p, 0, &legacy(true)));
         },
     );
+}
+
+/// A card reward with another still on the screen (Prayer Wheel's second) is
+/// not forked: that one's cards are rolled and hidden. The screen itself is
+/// not either; the last card reward is. The legacy redraw forks all three.
+#[test]
+fn t5_unopened_sibling_card_reward_is_refused() {
+    use sts2_core::runstate::ScreenReward;
+    let (mut host, mut rm) = Host::new_run(&RunConfig {
+        seed: "OOC_T5_WHEEL".into(),
+        ascension: 10,
+        stall_turns: 20,
+        loop_cut: true,
+        route_summary: true,
+    })
+    .expect("run");
+    rm.run_state.max_hp = 999;
+    rm.run_state.current_hp = 999;
+    rm.run_state.relics.push(sts2_core::RelicId::PrayerWheel);
+    let cards = |rm: &RunManager| -> Vec<usize> {
+        rm.reward_screen()
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| matches!(e.reward, ScreenReward::Card(_)))
+            .map(|e| e.index)
+            .collect()
+    };
+    // Walk to the first reward screen with two card rewards.
+    let mut stepped = false;
+    let mut f = host.observe(&mut rm, stepped).expect("observe");
+    for k in 0..3000u64 {
+        if rm.phase() == Phase::Rewards && cards(&rm).len() == 2 {
+            break;
+        }
+        let n = f.choices.len();
+        let h = frame_hash(&f.frame, k);
+        let mut i = (h >> 8) as usize % n;
+        let end = host.actions().iter().position(|a| *a == RunAction::EndTurn);
+        if f.frame.header[hdr::IN_COMBAT] == 1 && n > 1 && Some(i) == end && h % 5 != 0 {
+            i = (i + 1) % n;
+        }
+        host.step(&mut rm, i).expect("step");
+        stepped = true;
+        f = host.observe(&mut rm, stepped).expect("observe");
+    }
+    assert_eq!(rm.phase(), Phase::Rewards, "no second card reward met");
+    let take = |host: &mut Host, rm: &mut RunManager, idx: usize| {
+        let at = host
+            .actions()
+            .iter()
+            .position(|a| *a == RunAction::TakeReward { idx })
+            .expect("take");
+        host.step(rm, at).expect("step");
+        host.observe(rm, true).expect("observe")
+    };
+    let legacy = Cfg {
+        reseed: Reseed::Legacy,
+        ..Cfg::default()
+    };
+    assert_eq!(
+        can_fork_at(&host, &rm, Reseed::Public),
+        Err(Refusal::RewardScreen)
+    );
+
+    let pair = cards(&rm);
+    let f = take(&mut host, &mut rm, pair[0]);
+    assert_eq!(rm.phase(), Phase::CardReward);
+    assert!(rm.has_unopened_card_offer());
+    assert_eq!(
+        can_fork_at(&host, &rm, Reseed::Public),
+        Err(Refusal::UnopenedCardOffer)
+    );
+    let p = policy(f.choices.len());
+    assert!(!gated(&host, &rm, &f, &p, 0, &Cfg::default()));
+    assert_eq!(can_fork_at(&host, &rm, Reseed::Legacy), Ok(()));
+    assert!(gated(&host, &rm, &f, &p, 0, &legacy));
+
+    // Pick the first; the second, opened, has no sibling.
+    let at = host
+        .actions()
+        .iter()
+        .position(|a| matches!(a, RunAction::PickCardReward { idx: Some(_) }))
+        .expect("pick");
+    host.step(&mut rm, at).expect("step");
+    let _ = host.observe(&mut rm, true).expect("observe");
+    assert_eq!(cards(&rm), [pair[1]]);
+    let f = take(&mut host, &mut rm, pair[1]);
+    assert_eq!(rm.phase(), Phase::CardReward);
+    assert!(!rm.has_unopened_card_offer());
+    assert_eq!(can_fork_at(&host, &rm, Reseed::Public), Ok(()));
+    let p = policy(f.choices.len());
+    assert!(gated(&host, &rm, &f, &p, 0, &Cfg::default()));
 }
 
 /// The rules of the first stage's end, on made-up returns.

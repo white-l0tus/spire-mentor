@@ -46,11 +46,12 @@
 //!   candidate with their summed probability ([`priors`]).
 //!
 //! **Hidden information.** [`Reseed::Public`] redraws everything the player
-//! cannot see, with two exceptions. With an event open the redraw waits for
-//! the event's end, so the event's own outcomes stay true
-//! ([`Cfg::no_event`] leaves those roots out). An open Crystal Sphere board
-//! lives in the [`Host`], which no reseed reaches, so such a root is not
-//! searched under [`Reseed::Public`].
+//! cannot see. Where something hidden is out of a redraw's reach, the root
+//! is not searched ([`can_fork_at`], [`Refusal`]): a Crystal Sphere board, a
+//! reward screen, a chest, an open event, a card reward with another one
+//! still unopened, and the step into an act's Ancient (whose offers are
+//! rolled by then). [`Reseed::Legacy`] searches them all (a Crystal Sphere or
+//! an event unless [`Cfg::no_event`]).
 //!
 //! The root run and host are only read. Each world owns a copy of both, the
 //! encoder's latches included.
@@ -136,8 +137,9 @@ pub struct Cfg {
     pub reseed: Reseed,
     /// The original's B1–B3 and B6 behaviour (module docs).
     pub compat: bool,
-    /// Do not search while an event is open (module docs), Crystal Sphere
-    /// boards included.
+    /// Do not search while an event is open, Crystal Sphere boards
+    /// included. [`Reseed::Public`] never does (module docs); this is for the
+    /// legacy redraw.
     pub no_event: bool,
     /// Two stages, the second for the two best candidates (module docs).
     /// Without effect under `one_step`.
@@ -369,6 +371,59 @@ pub fn candidates(probs: &[f64], greedy: usize, cfg: &Cfg) -> Vec<usize> {
     cands
 }
 
+/// Why a position is not forked into redrawn worlds: what is hidden there
+/// would stay true in every one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The board's contents live in the [`Host`], out of any reseed's reach.
+    CrystalSphere,
+    /// The cards of the screen's card rewards are rolled and not shown.
+    RewardScreen,
+    /// A chest not yet opened.
+    Treasure,
+    /// An event builds its pages from the run on every look, so its redraw
+    /// waits for the event to end.
+    OpenEvent,
+    /// Another card reward (Prayer Wheel, White Star, ...), card select or
+    /// bundle waits with its cards rolled
+    /// ([`RunManager::has_unopened_card_offer`]).
+    UnopenedCardOffer,
+    /// Before the step into an act's Ancient its offers are rolled and not
+    /// shown (only a potion makes this a choice).
+    UnrevealedAncient,
+}
+
+/// Whether worlds redrawn by `reseed` may be started from this position.
+/// [`Reseed::Legacy`] keeps hidden information anyway and forks anywhere.
+///
+/// # Errors
+///
+/// The [`Refusal`] that applies.
+pub fn can_fork_at(host: &Host, rm: &RunManager, reseed: Reseed) -> Result<(), Refusal> {
+    if reseed == Reseed::Legacy {
+        return Ok(());
+    }
+    if host.in_crystal_sphere() {
+        return Err(Refusal::CrystalSphere);
+    }
+    match rm.phase() {
+        Phase::Rewards => return Err(Refusal::RewardScreen),
+        Phase::Treasure => return Err(Refusal::Treasure),
+        Phase::Event => return Err(Refusal::OpenEvent),
+        _ => {}
+    }
+    if rm.run_state.current_event.is_some() {
+        return Err(Refusal::OpenEvent);
+    }
+    if rm.has_unopened_card_offer() {
+        return Err(Refusal::UnopenedCardOffer);
+    }
+    if rm.awaiting_ancient_entry() {
+        return Err(Refusal::UnrevealedAncient);
+    }
+    Ok(())
+}
+
 /// Whether the decision `root` (just observed by `host`, with the model's
 /// policy `probs` and move `greedy`) is searched.
 #[must_use]
@@ -398,10 +453,10 @@ pub fn gated(
     {
         return false;
     }
-    if host.in_crystal_sphere() && (cfg.no_event || cfg.reseed == Reseed::Public) {
+    if can_fork_at(host, rm, cfg.reseed).is_err() {
         return false;
     }
-    if cfg.no_event && rm.run_state.current_event.is_some() {
+    if cfg.no_event && (host.in_crystal_sphere() || rm.run_state.current_event.is_some()) {
         return false;
     }
     candidates(probs, greedy, cfg).len() > 1
