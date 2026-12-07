@@ -2527,6 +2527,15 @@ fn source_norm(s: &str) -> String {
         .to_uppercase()
 }
 
+/// The select's `source_model`, [`source_norm`]ed; `None` when the mod
+/// names none. Only a string names one: the Knowledge Demon's curse screen
+/// comes with `source_model: null`, which Python's `str` (`py::str_of`)
+/// would read as the source `NONE` and match no move of the board.
+fn select_source(state: &Value) -> Option<String> {
+    let s = source_norm(get(state, "source_model").as_str()?);
+    (!s.is_empty() && s != "NULL" && s != "NONE").then_some(s)
+}
+
 /// [`Opened::opener`] of a choice the enemies' turn opened.
 const END_TURN_OPENER: &str = "end_turn";
 
@@ -2615,14 +2624,7 @@ impl AlphaDefect {
             .map(mod_ident)
             .collect::<Option<_>>()
             .ok_or_else(|| unavailable(tr("an offered card AlphaDefect's engine does not know")))?;
-        let source = source_norm(&py::str_of(get(state, "source_model")));
-        let source = (!source.is_empty() && source != "NULL").then_some(source);
-        let opened = match source.as_deref().and_then(turn_start_choice) {
-            // A turn's hook opened it: no move to replay; the fight as the
-            // select shows it, on the hook's choice.
-            Some((kind, origin)) => self.inject_select(t, state, &want, kind, origin, fight)?,
-            None => Self::replay_select(t, state, &want, source.as_deref(), floor)?,
-        };
+        let opened = self.open_select(t, state, &want, floor, fight)?;
         let Opened {
             mut host,
             mut rm,
@@ -2822,6 +2824,27 @@ impl AlphaDefect {
         });
         *lock(&self.last) = Some((pick, read));
         Ok(advice)
+    }
+
+    /// The choice of the select offering `want`, open on the engine: a
+    /// turn hook's rebuilt ([`Self::inject_select`]), any other replayed
+    /// from the fight's last board ([`Self::replay_select`]), by the
+    /// select's source ([`select_source`]).
+    fn open_select(
+        &self,
+        t: &mut RunTrack,
+        state: &Value,
+        want: &[Ident],
+        floor: i64,
+        fight: Option<sts2_core::CombatState>,
+    ) -> Result<Opened, InstinctError> {
+        let source = select_source(state);
+        match source.as_deref().and_then(turn_start_choice) {
+            // A turn's hook opened it: no move to replay; the fight as the
+            // select shows it, on the hook's choice.
+            Some((kind, origin)) => self.inject_select(t, state, want, kind, origin, fight),
+            None => Self::replay_select(t, state, want, source.as_deref(), floor),
+        }
     }
 
     /// The select replayed from the fight's last board ([`Self::replay_opener`]).
@@ -3532,6 +3555,118 @@ mod tests {
             // A source no enemy of the fight is: not the enemies' turn.
             assert!(AlphaDefect::replay_opener(&snap, &want, Some("STRIKEFOOL"), None, &board)
                 .is_err());
+        }
+    }
+
+    /// Only a string names a select's source: the mod's `source_model: null`
+    /// (Python's `str` reads it as `None`) names none.
+    #[test]
+    fn a_null_source_model_names_no_source() {
+        for v in [
+            json!(null),
+            json!(""),
+            json!("null"),
+            json!("None"),
+            json!(3),
+        ] {
+            assert_eq!(select_source(&json!({"source_model": v})), None, "{v}");
+        }
+        assert_eq!(select_source(&json!({})), None);
+        assert_eq!(
+            select_source(&json!({"source_model": "KNOWLEDGE_DEMON"})).as_deref(),
+            Some("KNOWLEDGEDEMON")
+        );
+        assert_eq!(
+            select_source(&json!({"source_model": "TouchOfInsanity"})).as_deref(),
+            Some("TOUCHOFINSANITY")
+        );
+    }
+
+    /// The live log's Curse of Knowledge screens (floor 33, `a339` and
+    /// `a371`): the mod sends a `card_reward` on the `choose_a_card` surface
+    /// with `source_model`, `source_kind` and `source_target_index` all
+    /// null, the demon's board embedded as `combat`. As the request is
+    /// read, the end of turn of the fight's last board opens it; the null
+    /// source once read as `NONE` and matched no move.
+    #[test]
+    fn the_demons_curse_screen_as_the_mod_sends_it_opens_from_the_end_of_turn() {
+        use sts2_core::cards::CardId as C;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let demon = |hp: i64, counter: i64, history: &[&str], log: &[&str]| {
+            json!({
+                "id": "KNOWLEDGE_DEMON", "name": "지식의 악마", "hp": hp, "max_hp": 399,
+                "block": 0, "is_alive": true, "is_hittable": true, "is_monster": true,
+                "combat_id": 1, "side": "Enemy", "slot": null,
+                "curse_of_knowledge_counter": counter,
+                "next_move_id": "CURSE_OF_KNOWLEDGE_MOVE",
+                "move_history": history,
+                "ai": {"log": log, "performed": false,
+                       "performed_first_move": !history.is_empty()},
+                "intents": [{"intent_type": "Debuff", "kind": "DebuffIntent"}],
+                "powers": []
+            })
+        };
+        let first = ["CURSE_OF_KNOWLEDGE_MOVE"];
+        let fifth = [
+            "CURSE_OF_KNOWLEDGE_MOVE",
+            "SLAP_MOVE",
+            "KNOWLEDGE_OVERWHELMING_MOVE",
+            "PONDER_MOVE",
+        ];
+        let fifth_log = [&fifth[..], &first[..]].concat();
+        let ad = AlphaDefect::new(PathBuf::new());
+        for (enemy, offer, alt) in [
+            (
+                demon(361, 0, &[], &first),
+                ["DISINTEGRATION", "MIND_ROT"],
+                C::MindRot,
+            ),
+            (
+                demon(175, 1, &fifth, &fifth_log),
+                ["DISINTEGRATION", "SLOTH"],
+                C::SlothStatus,
+            ),
+        ] {
+            let board = fixture_board(json!([enemy]));
+            let floor = get(&board, "floor").as_i64().expect("a floor");
+            let cards: Vec<Value> = offer
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    json!({"id": id, "index": i, "upgrade_level": 0, "type": "Status",
+                           "is_status": true, "pile": null})
+                })
+                .collect();
+            let mut request = json!({
+                "type": "advice_request", "advice_for": "card_reward",
+                "surface": "choose_a_card", "source": "FromChooseACardScreen",
+                "source_model": null, "source_kind": null,
+                "source_target_index": null, "source_upgraded": null,
+                "prompt_key": "TO_OBTAIN", "can_skip": false,
+                "cards": cards, "combat": board.clone(), "combat_log": [],
+            });
+            for k in ["floor", "seed", "run_state", "act", "game_version"] {
+                request[k] = board[k].clone();
+            }
+            assert!(sts2_advisor::screen_advice::is_fight_offer(&request));
+            let select = sts2_advisor::screen_advice::fight_offer_as_select(&request);
+            let mut t = RunTrack::default();
+            t.fight = Some(read_board(&board, None));
+            let want = idents(&offer);
+            let opened = ad
+                .open_select(&mut t, &select, &want, floor, None)
+                .unwrap_or_else(|e| panic!("{offer:?}: {e:?}"));
+            assert_eq!(opened.opener, END_TURN_OPENER, "{offer:?}");
+            assert_eq!(opened.map, [0, 1]);
+            let pc = opened
+                .rm
+                .combat
+                .as_ref()
+                .and_then(|c| c.pending_choice.as_ref())
+                .expect("the curse choice");
+            assert_eq!(pc.kind, sts2_core::ChoiceKind::MonsterCurseSelect);
+            let ids: Vec<C> = pc.options.iter().map(|o| o.card_id).collect();
+            assert_eq!(ids, [C::Disintegration, alt]);
         }
     }
 
