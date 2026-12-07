@@ -55,6 +55,24 @@ pub struct KitInfo {
     pub drawtop: Option<String>,
 }
 
+/// The per-record widths (`tok_feats`, `cand_feats`) observation format
+/// `fmt` writes, as the C# encoder's `Format.cs` fixes them (format 27 and
+/// 28: 22 and 14; 29 on: 30 and 20). `None` for a format the lane does not
+/// know the widths of.
+///
+/// The live kit fixes no format at its `Init` (the character's default
+/// applies per frame), so its `KitInfo` has `TokFeats = CandFeats = 0` and
+/// the mod leaves both out of `frame.kit`; the frame's stated `obs_format`
+/// then gives them.
+#[must_use]
+pub fn feats_of_format(fmt: i64) -> Option<(i64, i64)> {
+    match fmt {
+        27 | 28 => Some((22, 14)),
+        29.. => Some((30, 20)),
+        _ => None,
+    }
+}
+
 /// `frame.combat`: the fight the frame stands in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CombatTag {
@@ -431,6 +449,14 @@ mod tests {
             None,
         );
         assert!(matches!(e, Err(WireError::Bad("handles.card", _))));
+    }
+
+    #[test]
+    fn the_widths_follow_the_format_as_the_encoder_fixes_them() {
+        assert_eq!(feats_of_format(27), Some((22, 14)));
+        assert_eq!(feats_of_format(28), Some((22, 14)));
+        assert_eq!(feats_of_format(29), Some((30, 20)));
+        assert_eq!(feats_of_format(26), None);
     }
 
     #[test]

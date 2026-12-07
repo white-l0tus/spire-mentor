@@ -183,7 +183,10 @@ pub fn startup(manifest: Manifest, encoder: &Encoder) -> Result<Startup, Vec<Vio
 
 /// `C-IN-1` per frame: the kit's stated encoding against the manifest.
 /// Returns `(refusals, notes)`: a stated field that differs refuses the
-/// frame; an unstated one (or no `kit` at all) is a note.
+/// frame; an unstated one (or no `kit` at all) is a note. `tok_feats` and
+/// `cand_feats` the kit leaves out are read off its stated `obs_format`
+/// ([`super::wire::feats_of_format`]): the live kit fixes no format, so the
+/// mod sends the frame's format and not the widths.
 #[must_use]
 pub fn check_kit(kit: Option<&KitInfo>, m: &Manifest) -> (Vec<Violation>, Vec<Violation>) {
     let mut bad = Vec::new();
@@ -200,9 +203,10 @@ pub fn check_kit(kit: Option<&KitInfo>, m: &Manifest) -> (Vec<Violation>, Vec<Vi
         Some(_) => {}
         None => notes.push(Violation::new("C-IN-1", format!("the kit does not state {what}"))),
     };
+    let widths = kit.obs_format.and_then(super::wire::feats_of_format);
     int("obs_format", kit.obs_format, m.obs_format);
-    int("tok_feats", kit.tok_feats, m.tok_feats);
-    int("cand_feats", kit.cand_feats, m.cand_feats);
+    int("tok_feats", kit.tok_feats.or(widths.map(|w| w.0)), m.tok_feats);
+    int("cand_feats", kit.cand_feats.or(widths.map(|w| w.1)), m.cand_feats);
     int("header_ints", kit.header_ints, m.header_ints);
     int("vocab_n", kit.vocab_n, m.vocab_n);
     let mut flag = |what: &str, k: Option<bool>, want: bool| match k {

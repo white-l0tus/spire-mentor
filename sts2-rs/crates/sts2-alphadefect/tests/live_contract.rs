@@ -392,6 +392,18 @@ fn c_in_checks_the_kit_against_the_manifest() {
         b["kit"][k] = bad;
         assert_eq!(ids(&lane().admit(&FrameReq::of(&b, None).unwrap()).unwrap_err()), ["C-IN-1"], "{k}");
     }
+    // The kit as the mod sends it (FrameWire.cs): no tok_feats / cand_feats
+    // (the live kit fixes no format, its KitInfo says 0 for both), the
+    // widths read off obs_format; nothing is left unchecked.
+    let mut modwire = v.clone();
+    modwire["kit"] = json!({"game": "v0.114.0", "encoder_rev": "8182f66", "obs_format": 27, "header_ints": 34,
+        "vocab_n": 2559, "vocab_sha": manifest_json()["vocab_sha"], "route_summary": true, "privileged": false,
+        "drawtop": "full"});
+    let adm = lane().admit(&FrameReq::of(&modwire, None).unwrap()).unwrap();
+    assert!(adm.notes.is_empty(), "{:?}", adm.notes);
+    modwire["kit"]["obs_format"] = json!(29);
+    let why = lane().admit(&FrameReq::of(&modwire, None).unwrap()).unwrap_err();
+    assert!(why.iter().all(|v| v.id == "C-IN-1") && why.len() == 3, "{why:?}");
     // The kit's own KitInfo spelling reads the same.
     let mut pascal = v;
     pascal["kit"] = json!({"ObsFormat": null, "TokFeats": 0});
