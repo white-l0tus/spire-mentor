@@ -871,6 +871,42 @@ fn knowledge_demon_sloth_caps_the_turn_at_three_plays() {
     assert!(!plays(&state).is_empty(), "a new turn plays again");
 }
 
+/// A Pendulum entering the fight at 1 ticks to 2 in `BeforeHandDraw` and adds
+/// nothing (`Pendulum.ModifyHandDraw`: `TurnsSeen == 0` only); at 2 it ticks
+/// to 0 and adds one. The draw C# reads after the Amnesia pick sees the stored
+/// tick once (C# lockstep PL00003 drew 3 where Rust drew 4). The AlphaDefect
+/// host defers `AfterSideTurnStart` past the screen, so its resume read the
+/// count only through the KnowledgeDemon re-read.
+#[test]
+fn knowledge_demon_amnesia_reads_the_pendulum_tick_once() {
+    let hosts = [
+        sts2_core::HostProfile::default(),
+        sts2_core::HostProfile::ALPHADEFECT_HOST,
+    ];
+    for (host, (entry, hand)) in hosts
+        .into_iter()
+        .flat_map(|h| [(0, 3), (1, 3), (2, 4)].map(|e| (h, e)))
+    {
+        let mut state = dread(Some(Dominion::KnowledgeDemon), &SLEEPER);
+        state.host = host;
+        give_relic(&mut state, sts2_core::RelicKind::Pendulum);
+        state.relics.last_mut().expect("relic").counter = entry;
+        assert_eq!(enter(&mut state), StepResult::PendingChoice);
+        let _ = apply(
+            &mut state,
+            Action::ResolveChoice {
+                selection: smallvec![1],
+            },
+        );
+        assert_eq!(
+            state.player.hand.len(),
+            hand,
+            "Pendulum entering at {entry}, {host:?}"
+        );
+        assert_eq!(state.relics[0].counter, (entry + 1) % 3);
+    }
+}
+
 /// `Amnesia.OnChosen` is a `PowerCmd.Apply` of a Debuff (`AmnesiaPower.cs:
 /// 16`), so Artifact eats it: full hand, full energy.
 #[test]

@@ -1501,9 +1501,16 @@ pub(crate) fn resume_after_relic_hand_draw_select(
         return setup_pause_or_combat_end(state);
     }
     // C# reads `Hook.ModifyHandDraw` only now, after every `BeforeHandDraw`
-    // (`CombatManager.cs:916-950`), so it sees an Amnesia just picked.
+    // (`CombatManager.cs:916-950`), so it sees an Amnesia just picked. The
+    // relic `BeforeHandDraw` walk has stored this turn's Pendulum /
+    // Pollinous Core tick by now, so read through the rewind that keeps their
+    // look-ahead from counting it twice (a Pendulum entering at 1 drew a card
+    // C# did not, GH #1346).
     if crate::dread::knowledge_demon_first_turn(state) {
-        draw_count = turn_start_hand_draw_count(state);
+        draw_count = crate::relic_effects::pendulum::read_hand_draw_after_tick(
+            state,
+            turn_start_hand_draw_count,
+        );
     }
     // C# `SetupPlayerTurn` reads `Hook.ModifyHandDraw` only AFTER
     // `BeforeHandDraw` returns (v0.111.0 `CombatManager.cs:905-907`, v0.107.1
