@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The screen half of the wire v6 round trip (design 7 W2-5): the AlphaDefect
+    headless engine plays random runs, and at every decision the live kit
+    (Sts2LiveFrame.dll, loaded by path like the mod loads it) encodes the
+    decision from a LiveContext filled by reflection the way the mod fills it.
+    The mod's own FrameKitReader / FrameWire / FrameLaneRules then write the
+    frame log and the v6 advice_requests exactly as the game would send them,
+    so an advisor can answer every decision kind (map with use_potion_ooc,
+    card selects in and out of a fight, rewards, shop, ...).
+
+    Needs the kit checkout's engine folder (Sts2Headless, vocab, the built
+    kit): -p:Sts2EngineDir=<AlphaDefect-Public>/engine, and the game DLLs of
+    its build (Sts2GameDir, default ~/.local/share/sls2/game/<game_version.txt>).
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RollForward>Major</RollForward>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <Sts2GameVersion Condition="'$(Sts2GameVersion)' == '' and Exists('$(Sts2EngineDir)/game_version.txt')">$([System.IO.File]::ReadAllText('$(Sts2EngineDir)/game_version.txt').Trim())</Sts2GameVersion>
+    <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <Target Name="NeedEngineDir" BeforeTargets="ResolveProjectReferences" Condition="'$(Sts2EngineDir)' == '' or !Exists('$(Sts2EngineDir)/Sts2Headless/Sts2Headless.csproj')">
+    <Error Text="FrameDump needs -p:Sts2EngineDir=&lt;AlphaDefect-Public&gt;/engine (with Sts2Headless and the built Sts2LiveFrame)." />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="$(Sts2EngineDir)/Sts2Headless/Sts2Headless.csproj" />
+    <Reference Include="sts2"><HintPath>$(Sts2GameDir)/sts2.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="GodotSharp"><HintPath>$(Sts2GameDir)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="0Harmony"><HintPath>$(Sts2GameDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../../FrameKitReader.cs" Link="FrameKitReader.cs" />
+    <Compile Include="../../../FrameLaneRules.cs" Link="FrameLaneRules.cs" />
+    <Compile Include="../../../FrameWire.cs" Link="FrameWire.cs" />
+    <Compile Include="../../../FrameHandles.cs" Link="FrameHandles.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Sts2GameDir" Value="$(Sts2GameDir)" />
+    <RuntimeHostConfigurationOption Include="Sts2GameVersion" Value="$(Sts2GameVersion)" />
+    <RuntimeHostConfigurationOption Include="Sts2Vocab" Value="$(Sts2EngineDir)/catalog/vocab.txt" />
+    <RuntimeHostConfigurationOption Include="Sts2NoDownsideRelics" Value="$(Sts2EngineDir)/catalog/no_downside_relics.txt" />
+    <RuntimeHostConfigurationOption Include="Sts2LiveFrameDll" Value="$(Sts2EngineDir)/Sts2LiveFrame/bin/Release/net9.0/Sts2LiveFrame.dll" />
+  </ItemGroup>
+</Project>

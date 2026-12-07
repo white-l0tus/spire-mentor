@@ -12,13 +12,19 @@
 //       advisor's mirror follows the session.
 //
 //   check <built.jsonl> <replies.jsonl> [<legacy-replies.jsonl>]
+//         [--require-kinds Map,CardSelect,...] [--require-map-potion]
 //       The advisor's replies to the built log (SimAdvisor --replay --out),
-//       read by the mod's AdviceV6 (Parse, then ToSimAdvice against the
-//       request's handles, positions from the request's board). With a
+//       read by the mod's AdviceV6: a fight turn with its board through
+//       ToSimAdvice (positions from the request's board), every other frame
+//       -- a card select in a fight, every screen out of one, as
+//       FrameDump writes them (W2-5) -- through ToScreenAdvice. With a
 //       second reply file (the same session replayed without frames), the
-//       v6 best move is compared with the old path's.
+//       v6 best fight move is compared with the old path's.
 //       Exit 0 only when every frame request came back as advice.v 6 with
-//       contract.ok, a usable best and capabilities.frame >= 1.
+//       contract.ok, a usable best and capabilities.frame >= 1; with
+//       --require-kinds, when frames of each named DecisionKind were answered;
+//       with --require-map-potion, when a map frame carried a potion
+//       (use_potion_ooc) and came back usable.
 
 using System.Text.Json;
 using SpireMentor;
@@ -26,14 +32,24 @@ using SpireMentor;
 return args.Length switch
 {
     4 when args[0] == "build" => RoundTrip.Build(args[1], args[2], args[3]),
-    >= 3 and <= 4 when args[0] == "check" => RoundTrip.Check(args[1], args[2], args.Length == 4 ? args[3] : null),
+    >= 3 when args[0] == "check" => RoundTrip.Check(
+        args[1], args[2],
+        args.Length >= 4 && !args[3].StartsWith("--", StringComparison.Ordinal) ? args[3] : null,
+        Opt(args, "--require-kinds")?.Split(',', StringSplitOptions.RemoveEmptyEntries) ?? Array.Empty<string>(),
+        args.Contains("--require-map-potion")),
     _ => Usage(),
 };
+
+static string? Opt(string[] a, string name)
+{
+    int i = Array.IndexOf(a, name);
+    return i >= 0 && i + 1 < a.Length ? a[i + 1] : null;
+}
 
 static int Usage()
 {
     Console.Error.WriteLine("usage: V6RoundTrip build <requests.jsonl> <frames.jsonl> <out.jsonl>");
-    Console.Error.WriteLine("       V6RoundTrip check <built.jsonl> <replies.jsonl> [<legacy-replies.jsonl>]");
+    Console.Error.WriteLine("       V6RoundTrip check <built.jsonl> <replies.jsonl> [<legacy-replies.jsonl>] [--require-kinds K,...] [--require-map-potion]");
     return 2;
 }
 
@@ -61,7 +77,31 @@ internal static class RoundTrip
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.True;
 
     private static bool IsFrameRequest(JsonElement m) =>
-        Str(m, "type") == "advice_request" && Str(m, "advice_for") == "combat_action" && m.TryGetProperty("frame", out _);
+        Str(m, "type") == "advice_request" && m.TryGetProperty("frame", out JsonElement f) && f.ValueKind == JsonValueKind.Object;
+
+    /// <summary>A fight turn with its board (the recorded session's): AdviceV6.ToSimAdvice; anything else is a screen frame.</summary>
+    private static bool IsFightTurnWithBoard(JsonElement m) =>
+        Str(m, "advice_for") == "combat_action" && m.TryGetProperty("hand", out JsonElement h) && h.ValueKind == JsonValueKind.Array;
+
+    private static readonly string[] KindNames =
+        { "Stuck", "Combat", "CardSelect", "CardReward", "Bundle", "Rewards", "Event", "RestSite", "Shop", "Treasure", "Minigame", "Map", "GameOver" };
+
+    private static string KindName(int k) => k >= 0 && k < KindNames.Length ? KindNames[k] : "k" + k;
+
+    /// <summary>
+    /// The screen as the wire shows it (no game objects): a pick's option
+    /// index is its candidate number, a potion its handle's belt slot.
+    /// </summary>
+    private sealed class WireView : IScreenOptionView
+    {
+        public int? OptionIndex(FrameHandle h) => FrameActionKind.ScreenVerb(h.Kind) == "choose" ? h.Index : null;
+
+        public (int Col, int Row)? MapCoord(FrameHandle h) => null;
+
+        public int? PotionSlot(FrameHandle h) => h.PotionSlot;
+
+        public string? Gone(FrameHandle h) => null;
+    }
 
     // -- build -----------------------------------------------------------
 
@@ -219,10 +259,12 @@ internal static class RoundTrip
             handles.Add(new FrameHandle(i, h.GetProperty("k").GetInt32(), U("card"), U("tgt"), slot, null, null, labels[i].GetString() ?? ""));
             i++;
         }
-        return new HandleTable(Long(req, "state_id") ?? -1, null, null, 0, 0, f.GetProperty("crc32").GetUInt32(), handles)
-        {
-            RequestId = Str(req, "request_id"),
-        };
+        int kind = f.GetProperty("kind").GetInt32();
+        HandleTable table = kind == FrameDecisionKind.Combat
+            ? new HandleTable(Long(req, "state_id") ?? -1, null, null, 0, 0, f.GetProperty("crc32").GetUInt32(), handles)
+            : HandleTable.ForScreen(Long(req, "state_id") ?? -1, kind, null, "", null, null, 0, 0, f.GetProperty("crc32").GetUInt32(), handles);
+        table.RequestId = Str(req, "request_id");
+        return table;
     }
 
     private static Dictionary<string, JsonElement> AdviceByRequest(string path)
@@ -241,8 +283,12 @@ internal static class RoundTrip
     private static string Move(string action, int? card, int? target, int? slot) =>
         $"{action} card={card?.ToString() ?? "-"} tgt={target?.ToString() ?? "-"} slot={slot?.ToString() ?? "-"}";
 
-    public static int Check(string builtPath, string repliesPath, string? legacyPath)
+    public static int Check(string builtPath, string repliesPath, string? legacyPath, string[] requireKinds, bool requireMapPotion)
     {
+        // per DecisionKind: frames, v6 + contract ok + usable, best verbs
+        var perKind = new SortedDictionary<string, int[]>();
+        var bestVerbs = new SortedDictionary<string, int>();
+        int mapPotionFrames = 0, mapPotionUsable = 0, mapPotionBest = 0;
         var replies = AdviceByRequest(repliesPath);
         Dictionary<string, JsonElement>? legacy = legacyPath != null ? AdviceByRequest(legacyPath) : null;
         int n = 0, noReply = 0, notV6 = 0, capOk = 0, contractOk = 0, unusable = 0, stale = 0, planSteps = 0, positionFields = 0;
@@ -255,6 +301,15 @@ internal static class RoundTrip
         {
             n++;
             string id = Str(req, "request_id") ?? "?";
+            string kindName = KindName(req.GetProperty("frame").GetProperty("kind").GetInt32());
+            int[] pk = perKind.TryGetValue(kindName, out int[]? have) ? have : perKind[kindName] = new int[2];
+            pk[0]++;
+            bool mapPotion = kindName == "Map" && req.GetProperty("frame").GetProperty("handles").EnumerateArray()
+                .Any(h => h.GetProperty("k").GetInt32() == FrameActionKind.UsePotion);
+            if (mapPotion)
+            {
+                mapPotionFrames++;
+            }
             if (!replies.TryGetValue(id, out JsonElement root))
             {
                 noReply++;
@@ -294,7 +349,10 @@ internal static class RoundTrip
             }
             trackB[tb] = trackB.GetValueOrDefault(tb) + 1;
             positionFields += r.PositionFields.Count;
-            SimAdvice? sa = AdviceV6.ToSimAdvice(r, TableOf(req), new BoardView(req), out string? whyNot, out string? staleWhy);
+            HandleTable table = TableOf(req);
+            SimAdvice? sa = IsFightTurnWithBoard(req)
+                ? AdviceV6.ToSimAdvice(r, table, new BoardView(req), out string? whyNot, out string? staleWhy)
+                : AdviceV6.ToScreenAdvice(r, table, new WireView(), out whyNot, out staleWhy);
             if (sa == null)
             {
                 unusable++;
@@ -308,6 +366,20 @@ internal static class RoundTrip
                 continue;
             }
             planSteps += sa.Plan.Count;
+            if (r.ContractOk == true)
+            {
+                pk[1]++;
+            }
+            string verb = $"{kindName}:{FrameActionKind.Name(table.At(sa.Best.Cand)!.Kind)}";
+            bestVerbs[verb] = bestVerbs.GetValueOrDefault(verb) + 1;
+            if (mapPotion && r.ContractOk == true)
+            {
+                mapPotionUsable++;
+                if (table.At(sa.Best.Cand)!.Kind == FrameActionKind.UsePotion)
+                {
+                    mapPotionBest++;
+                }
+            }
             if (legacy != null && legacy.TryGetValue(id, out JsonElement old) &&
                 old.GetProperty("advice").TryGetProperty("best", out JsonElement ob) && ob.ValueKind == JsonValueKind.Object)
             {
@@ -341,6 +413,11 @@ internal static class RoundTrip
             ["violations"] = violations,
             ["legacy_compared"] = legacy != null ? compared : null,
             ["legacy_same_best"] = legacy != null ? same : null,
+            ["per_kind_frames_ok"] = perKind.ToDictionary(kv => kv.Key, kv => $"{kv.Value[1]}/{kv.Value[0]}"),
+            ["best_moves"] = bestVerbs,
+            ["map_potion_frames"] = mapPotionFrames,
+            ["map_potion_usable"] = mapPotionUsable,
+            ["map_potion_best"] = mapPotionBest,
         };
         Console.WriteLine(JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         foreach (string p in problems.Take(20))
@@ -351,7 +428,17 @@ internal static class RoundTrip
         {
             Console.WriteLine("DIFF " + d);
         }
-        bool ok = n > 0 && noReply == 0 && notV6 == 0 && unusable == 0 && contractOk == n && capOk == n && positionFields == 0;
+        var missingKinds = requireKinds.Where(k => !perKind.TryGetValue(k, out int[]? c) || c[1] == 0).ToList();
+        foreach (string k in missingKinds)
+        {
+            Console.WriteLine($"PROBLEM no answered frame of kind {k}");
+        }
+        if (requireMapPotion && mapPotionUsable == 0)
+        {
+            Console.WriteLine("PROBLEM no map frame with a potion (use_potion_ooc) came back usable");
+        }
+        bool ok = n > 0 && noReply == 0 && notV6 == 0 && unusable == 0 && contractOk == n && capOk == n && positionFields == 0
+                  && missingKinds.Count == 0 && (!requireMapPotion || mapPotionUsable > 0);
         Console.WriteLine(ok ? "V6RoundTrip: OK" : "V6RoundTrip: FAILED");
         return ok ? 0 : 1;
     }
