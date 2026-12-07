@@ -68,6 +68,7 @@ struct Slot {
 }
 
 /// The run being advised: its host and the screens' bookkeeping.
+#[derive(Clone)]
 struct RunTrack {
     /// `(seed, character)` of the run.
     key: Option<(Value, String)>,
@@ -113,14 +114,17 @@ impl Default for RunTrack {
 }
 
 /// The advised run's host: no history, its encoder latches continuing from
-/// `carry` (reset for a new run, [`Host::fresh_after`]) and encoding as the
+/// `carry` (reset for a new run, [`Host::for_live`]) and encoding as the
 /// model was trained ([`MODEL_ROUTE_SUMMARY`]). Every host the advisor
 /// reads with (the lookahead's, a search's, a replayed select's) is a copy
 /// of this one.
 fn advisor_host(carry: fool_alphadefect_adapter::obs::ObsState) -> Host {
-    let mut host = Host::fresh_after(carry);
-    host.obs_state_mut().set_route_summary(MODEL_ROUTE_SUMMARY);
-    host
+    Host::for_live(
+        carry,
+        fool_alphadefect_adapter::LiveKit {
+            route_summary: MODEL_ROUTE_SUMMARY,
+        },
+    )
 }
 
 /// The fight a `combat_action` read: the grafted run as the host observed
@@ -415,6 +419,9 @@ pub struct AlphaDefect {
     last: Mutex<Option<(Pick, Read)>>,
     /// Record the candidates' [`candidate_key`]s on each read.
     keyed: bool,
+    /// The frame lane for the model (opened on first use from the manifest
+    /// beside it; `Err` when there is none or the lane cannot serve it).
+    lane: std::sync::OnceLock<Result<crate::live::Lane, String>>,
 }
 
 impl std::fmt::Debug for AlphaDefect {
@@ -651,7 +658,26 @@ pub struct AdEvaluator<'a> {
     pub block: Option<crate::overrides::Block>,
     /// Record each candidate's [`candidate_key`] on the first read.
     pub keyed: bool,
+    /// The first read's reader in place of the model on the rebuilt frame
+    /// (the frame lane's track B: the kit frame's read, laid over the
+    /// rebuild's candidates). An error from it fails the evaluation.
+    pub root: Option<Box<RootReader<'a>>>,
 }
+
+/// The frame lane's root reader on a fight ([`AlphaDefect::combat_with`]):
+/// the host, its root frame, the board in slot order, the wire, the roster.
+pub type LaneRoot<'a> = dyn FnMut(
+        &Host,
+        &fool_alphadefect_adapter::obs::Frame,
+        &Value,
+        &Value,
+        Option<&Roster>,
+    ) -> Result<Output, String>
+    + 'a;
+
+/// A reader of the rebuild's root ([`AdEvaluator::root`]): given the host
+/// (its candidates) and the frame it encoded, the output to read it with.
+pub type RootReader<'a> = dyn FnMut(&Host, &fool_alphadefect_adapter::obs::Frame) -> Result<Output, String> + 'a;
 
 impl<'a> AdEvaluator<'a> {
     #[must_use]
@@ -668,6 +694,7 @@ impl<'a> AdEvaluator<'a> {
             history: History::default(),
             block: None,
             keyed: false,
+            root: None,
         }
     }
 }
@@ -772,7 +799,10 @@ impl Evaluator for AdEvaluator<'_> {
                 &[("dtype", &decision_type(&f.kind))],
             ));
         }
-        let out = self.model.eval(&f.frame)?;
+        let out = match self.root.take() {
+            Some(mut read) => read(self.host, &f.frame)?,
+            None => self.model.eval(&f.frame)?,
+        };
         let ms_model = t0.elapsed().as_secs_f64() * 1000.0;
         let mut pick = pick_of(self.host, &f.kind, &out, ms_model)?;
         self.after_first = Some(self.host.clone());
@@ -910,6 +940,7 @@ impl AlphaDefect {
             run: Mutex::new(RunTrack::default()),
             last: Mutex::new(None),
             keyed: false,
+            lane: std::sync::OnceLock::new(),
         }
     }
 
@@ -1131,6 +1162,22 @@ impl AlphaDefect {
         state: &Value,
         ctx: Context<'_>,
     ) -> Result<Value, InstinctError> {
+        self.combat_with(model, t, state, ctx, None)
+    }
+
+    /// [`Self::combat`], the root read by `root` when given (the frame
+    /// lane's track B, [`crate::live::tactics`]): it gets the rebuild's
+    /// host and root frame, the board re-listed in the engine's slot order,
+    /// the wire and the slot -> board roster, and answers the output the
+    /// rules and the search start from.
+    fn combat_with(
+        &self,
+        model: &Model,
+        t: &mut RunTrack,
+        state: &Value,
+        ctx: Context<'_>,
+        root: Option<&mut LaneRoot<'_>>,
+    ) -> Result<Value, InstinctError> {
         use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
         let (mut rm, _notes) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)?;
         configure(&mut rm);
@@ -1142,7 +1189,24 @@ impl AlphaDefect {
         crate::turn_history::seed(&mut fight, state);
         let room = room_kind(state);
         enter_live_combat(&mut rm, fight, state, room);
-        let (pick, read) = self.read_fight(model, t, state, &mut rm, room)?;
+        let (pick, read) = match root {
+            None => self.read_fight(model, t, state, &mut rm, room, None)?,
+            Some(root) => {
+                let roster = rm
+                    .combat
+                    .as_ref()
+                    .and_then(|c| Roster::of(c, py::list(state, "enemies")));
+                let slotted = roster
+                    .as_ref()
+                    .zip(rm.combat.as_ref())
+                    .map(|(r, c)| r.engine_board(state, c));
+                let slotted = slotted.as_ref().unwrap_or(state);
+                let mut read_root = |host: &Host, frame: &fool_alphadefect_adapter::obs::Frame| {
+                    root(host, frame, slotted, &wire, roster.as_ref())
+                };
+                self.read_fight(model, t, state, &mut rm, room, Some(&mut read_root))?
+            }
+        };
         t.snap_fight(&rm, state);
         // The board can leave a dead enemy out where the fight keeps its
         // slot (a mirror's carried fight): the answer is worked out on the
@@ -1263,6 +1327,7 @@ impl AlphaDefect {
         state: &Value,
         rm: &mut RunManager,
         room: sts2_core::runstate::RoomType,
+        root: Option<&mut RootReader<'_>>,
     ) -> Result<(Pick, Read), InstinctError> {
         t.last_room = Some(
             match room {
@@ -1278,6 +1343,7 @@ impl AlphaDefect {
         ev.history = history;
         ev.block = crate::overrides::Block::of(state);
         ev.keyed = self.keyed;
+        ev.root = root.map(|r| Box::new(r) as Box<RootReader<'_>>);
         let pick = ev.evaluate(rm, &[]).map_err(unavailable)?;
         t.observed = true;
         let read = ev.first.take().expect("the first evaluation reads");
@@ -1368,7 +1434,7 @@ impl AlphaDefect {
         configure(&mut rm);
         let room = sts2_advisor::instinct_combat::room_kind(state);
         sts2_advisor::instinct_combat::enter_live_combat(&mut rm, fight, state, room);
-        let out = self.read_fight(&model, t, state, &mut rm, room);
+        let out = self.read_fight(&model, t, state, &mut rm, room, None);
         if out.is_ok() {
             t.snap_fight(&rm, state);
         }
@@ -3218,6 +3284,290 @@ fn card_label(c: &Value) -> String {
     "?".into()
 }
 
+/// The advice note's tag on the frame lane.
+const LANE_NOTE_TAG: &str = concat!("AlphaDefect ", model_version!());
+
+impl AlphaDefect {
+    /// The frame lane, opened on first use from the manifest beside the model.
+    ///
+    /// # Errors
+    ///
+    /// Why the lane is off (no manifest, or one the lane cannot serve).
+    pub fn lane(&self) -> Result<&crate::live::Lane, &str> {
+        self.lane
+            .get_or_init(|| crate::live::Lane::open(&self.path))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    /// A `combat_action` request that carries the kit's frame (protocol v6):
+    /// answered from the frame ([`crate::live`]); the old way, with the
+    /// reason on `advice.contract`, when the lane is off or refuses it.
+    fn combat_v6(
+        &self,
+        model: &Model,
+        t: &mut RunTrack,
+        state: &Value,
+        frame: Result<crate::live::wire::FrameReq, crate::live::wire::WireError>,
+        ctx: Context<'_>,
+        log: &mut Vec<(&'static str, String)>,
+    ) -> Result<Value, InstinctError> {
+        use crate::live::contract::Violation;
+        let refused = |advice: Result<Value, InstinctError>, contract: Value| {
+            advice.map(|mut a| {
+                a["contract"] = contract;
+                a
+            })
+        };
+        let lane = match self.lane() {
+            Ok(lane) => lane,
+            Err(why) => {
+                log.push(("warning", format!("alphadefect: frame lane off: {why}")));
+                let why = json!({"ok": false, "lane": "off", "why": why});
+                return refused(self.combat(model, t, state, ctx), why);
+            }
+        };
+        let req = match frame {
+            Ok(req) => req,
+            Err(e) => {
+                let vs = [Violation::new("C-IN-2", e.to_string())];
+                log.push(("warning", format!("alphadefect: frame refused: {e}")));
+                return refused(self.combat(model, t, state, ctx), crate::live::refused(&vs));
+            }
+        };
+        let adm = match lane.admit(&req) {
+            Ok(adm) => adm,
+            Err(vs) => {
+                let why: Vec<String> = vs.iter().map(|v| format!("{} {}", v.id, v.why)).collect();
+                log.push(("warning", format!("alphadefect: frame refused: {}", why.join("; "))));
+                return refused(self.combat(model, t, state, ctx), crate::live::refused(&vs));
+            }
+        };
+        let Context { names, cfg, mirror, session, sims } = ctx;
+        let answered = {
+            let mut runner = LaneTrackB { brain: self, model, t: &mut *t, names, cfg };
+            lane.answer(model, state, &req, adm, Some(&mut runner), LANE_NOTE_TAG)
+        };
+        match answered {
+            Ok(advice) => Ok(advice),
+            Err(e) => {
+                log.push(("warning", format!("alphadefect: frame lane failed: {e}")));
+                let ctx = Context { names, cfg, mirror, session, sims };
+                refused(
+                    self.combat(model, t, state, ctx),
+                    json!({"ok": false, "lane": "failed", "why": e}),
+                )
+            }
+        }
+    }
+}
+
+/// The rebuild's candidates at `host` as keys on the board's UIDs: each as
+/// the board move the advisor would send (`slotted`: the board in the
+/// engine's slot order), its target turned back to the board's numbering
+/// (`roster`), then named through `map`.
+pub fn engine_keys(
+    host: &Host,
+    wire: &Value,
+    slotted: &Value,
+    roster: Option<&Roster>,
+    map: &crate::live::sync::EntityMap,
+) -> Vec<Result<crate::live::sync::ActionKey, String>> {
+    (0..host.actions().len())
+        .map(|i| {
+            let mut mv = crate::rules35::step_of(host, wire, slotted, i)
+                .ok_or_else(|| format!("engine candidate {i} has no board form"))?;
+            if let Some(r) = roster {
+                r.retarget(&mut mv);
+            }
+            map.key_of_move(&mv)
+        })
+        .collect()
+}
+
+/// The rebuild's root of a fight board, without the model (the frame
+/// lane's shadow comparison, W0-5): the frame the advisor's host encodes
+/// and its candidates keyed onto the board's UIDs.
+pub struct LiveProbe {
+    pub frame: fool_alphadefect_adapter::obs::Frame,
+    pub kind: String,
+    pub keys: Vec<Result<crate::live::sync::ActionKey, String>>,
+}
+
+impl AlphaDefect {
+    /// [`LiveProbe`] of a `combat_action` board on the run's track, as
+    /// track B's rebuild reads it (no mirror; the request's history and
+    /// `alphadefect` block, as [`AdEvaluator::evaluate`]'s first read).
+    ///
+    /// # Errors
+    ///
+    /// The board does not map onto UIDs, or the rebuild fails.
+    pub fn live_probe(&self, state: &Value) -> Result<LiveProbe, String> {
+        use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
+        let map = crate::live::sync::EntityMap::of_board(state).map_err(|e| e.to_string())?;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let mut guard = lock(&self.run);
+        let t = Self::track_for(&mut guard, state);
+        t.note_request(state, "combat_action");
+        let got = std::panic::catch_unwind(AssertUnwindSafe(|| -> Result<LiveProbe, String> {
+            let (mut rm, _) = graft::graft_run(state, FOOL_EXTERNAL_GAME_VERSION)
+                .map_err(|e| rebuild_reason(&InstinctError::from(e)))?;
+            configure(&mut rm);
+            let (mut fight, wire, _) =
+                combat_fight_remapped(state, &RecommendConfig::default(), None)
+                    .map_err(|e| format!("rebuild: {e}"))?;
+            restore_pets(&mut fight, state);
+            crate::turn_history::seed(&mut fight, state);
+            let room = room_kind(state);
+            enter_live_combat(&mut rm, fight, state, room);
+            let history = t.history(state);
+            history.apply(&mut rm);
+            let block = crate::overrides::Block::of(state);
+            if let Some(b) = &block {
+                b.apply_run(&mut rm, t.host.obs_state_mut());
+            }
+            let mut f = t.host.observe(&mut rm, t.observed)?;
+            if let Some(b) = &block {
+                b.apply_frame(&mut f.frame);
+            }
+            t.observed = true;
+            let roster = rm
+                .combat
+                .as_ref()
+                .and_then(|c| Roster::of(c, py::list(state, "enemies")));
+            let slotted = roster
+                .as_ref()
+                .zip(rm.combat.as_ref())
+                .map(|(r, c)| r.engine_board(state, c));
+            let keys = engine_keys(
+                &t.host,
+                &wire,
+                slotted.as_ref().unwrap_or(state),
+                roster.as_ref(),
+                &map,
+            );
+            Ok(LiveProbe { frame: f.frame, kind: f.kind, keys })
+        }));
+        t.last_screen = Some("combat_action".into());
+        got.unwrap_or_else(|_| Err("engine_panic".into()))
+    }
+}
+
+/// Why track B's rebuild failed, as `advice.track_b.why` names it.
+fn rebuild_reason(e: &InstinctError) -> String {
+    let m = match e {
+        InstinctError::Unavailable(m) => m.clone(),
+        InstinctError::Failed(kind, m) => format!("{kind}: {m}"),
+    };
+    let lower = m.to_lowercase();
+    if lower.contains("unknown") || lower.contains("not a known") || lower.contains("no such") {
+        format!("unknown_id: {m}")
+    } else {
+        format!("rebuild: {m}")
+    }
+}
+
+/// Track B's answer as the lane reads it ([`crate::live::tactics::Line`]).
+fn lane_line(advice: &Value, gate: Value) -> crate::live::tactics::Line {
+    let best = advice["best"].clone();
+    let plan = advice
+        .get("plan")
+        .and_then(Value::as_array)
+        .filter(|p| p.first().is_some_and(|s| sts2_advisor::turn_plan::same_move(s, &best)))
+        .cloned()
+        .unwrap_or_else(|| vec![best.clone()]);
+    let mut records = Map::new();
+    for k in ["dominance", "reordered", "rules", "search", "draw_first"] {
+        if let Some(v) = advice.get(k) {
+            records.insert(k.into(), v.clone());
+        }
+    }
+    crate::live::tactics::Line {
+        by_rule: advice.pointer("/search/changed") != Some(&json!(true)),
+        best,
+        plan,
+        records,
+        note: advice.get("note").and_then(Value::as_str).map(str::to_string),
+        timing: advice.get("timing_ms").cloned().unwrap_or(Value::Null),
+        gate,
+    }
+}
+
+/// Track B on the frame lane: the advisor's fight path ([`AlphaDefect::combat_with`])
+/// on the stateless rebuild of the board (no mirror), its root read as track
+/// A's policy laid over the rebuild's candidates when they pair one to one
+/// with the frame's handles (`G-B1`).
+struct LaneTrackB<'r> {
+    brain: &'r AlphaDefect,
+    model: &'r Model,
+    t: &'r mut RunTrack,
+    names: &'r sts2_advisor::display_names::Names,
+    cfg: Option<&'r RecommendConfig>,
+}
+
+impl crate::live::tactics::Runner for LaneTrackB<'_> {
+    fn run(
+        &mut self,
+        root: &crate::live::tactics::Root<'_>,
+        board: &Value,
+        twin: bool,
+    ) -> crate::live::tactics::TrackB {
+        use crate::live::{gate, instinct, tactics::TrackB};
+        let mut gate_rec = Value::Null;
+        let mut gate_why: Option<String> = None;
+        let mut scratch;
+        let t: &mut RunTrack = if twin {
+            scratch = self.t.clone();
+            &mut scratch
+        } else {
+            &mut *self.t
+        };
+        let got = {
+            let mut read = |host: &Host,
+                            frame: &fool_alphadefect_adapter::obs::Frame,
+                            slotted: &Value,
+                            wire: &Value,
+                            roster: Option<&Roster>|
+             -> Result<Output, String> {
+                let engine = engine_keys(host, wire, slotted, roster, root.map);
+                match gate::bijection(&engine, root.keys) {
+                    Ok(order) => {
+                        let diff = gate::frame_diff(frame, root.frame, Some(&order));
+                        gate_rec = json!({"cand": "bijection", "tok_diff": diff.tok_cells, "diff": diff.to_value()});
+                        Ok(instinct::reordered(&root.track_a.out, &order))
+                    }
+                    Err(fail) => {
+                        let diff = gate::frame_diff(frame, root.frame, None);
+                        gate_rec = json!({"cand": fail.to_value(), "tok_diff": diff.tok_cells, "diff": diff.to_value()});
+                        gate_why = Some(format!("G-B1: {}", fail.reason()));
+                        Err(format!("G-B1: {}", fail.reason()))
+                    }
+                }
+            };
+            let ctx = Context { names: self.names, cfg: self.cfg, mirror: None, session: None, sims: None };
+            let brain = self.brain;
+            let model = self.model;
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                brain.combat_with(model, t, board, ctx, Some(&mut read))
+            }))
+        };
+        match got {
+            Ok(Ok(advice)) => TrackB::Ran(lane_line(&advice, gate_rec)),
+            Ok(Err(e)) => TrackB::Skipped {
+                why: gate_why.unwrap_or_else(|| rebuild_reason(&e)),
+                gate: gate_rec,
+            },
+            Err(_) => {
+                if !twin {
+                    let key = self.t.key.clone();
+                    self.t.restart(key);
+                }
+                TrackB::Skipped { why: "engine_panic".into(), gate: gate_rec }
+            }
+        }
+    }
+}
+
 impl ExternalBrain for AlphaDefect {
     fn capabilities(&self, log: &mut Vec<(&'static str, String)>) -> Vec<Value> {
         if self.model(log).is_ok() {
@@ -3248,9 +3598,16 @@ impl ExternalBrain for AlphaDefect {
         let mut guard = lock(&self.run);
         let t = Self::track_for(&mut guard, state);
         t.note_request(state, advice_for);
+        let mut lane_log = Vec::new();
         let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if advice_for == "combat_action" {
+                if let Some(frame) = crate::live::wire::frame_of(state) {
+                    return self.combat_v6(&model, t, state, frame, ctx, &mut lane_log);
+                }
+            }
             self.dispatch(&model, t, state, advice_for, ctx)
         }));
+        log.append(&mut lane_log);
         match out {
             Ok(r) => {
                 t.last_screen = Some(advice_for.to_string());
@@ -3272,7 +3629,14 @@ impl ExternalBrain for AlphaDefect {
         }
     }
 
+    fn frame_lane(&self) -> Option<Value> {
+        self.lane().ok().map(|_| crate::live::wire::capability())
+    }
+
     fn reset(&self, reason: &str) -> Option<String> {
+        if let Some(Ok(lane)) = self.lane.get() {
+            lane.reset();
+        }
         let mut t = lock(&self.run);
         let had = t.key.is_some();
         t.restart(None);
@@ -3784,6 +4148,67 @@ mod tests {
         assert_eq!(seen, aimed.len());
         assert_eq!(advice["plan"][0]["target_index"], json!(0));
         assert!(named(&advice["plan"][0]), "{}", advice["plan"][0]);
+    }
+
+    /// Bug 4 on the frame lane: with The Lost dead, the rebuild's fight
+    /// keeps its slot and aims at slot 1, the board lists The Forgotten
+    /// alone; every aimed move keys onto The Forgotten's UID, and the keys
+    /// pair one to one with handles that name it.
+    #[test]
+    fn a_dead_enemys_slot_keys_onto_the_living_targets_uid() {
+        use crate::live::{gate, sync::EntityMap, wire::Handle};
+        use sts2_advisor::instinct_combat::combat_fight_remapped;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        sts2_advisor::serve::install_engine();
+        let enemy = |id: &str, hp: i64, combat_id: i64| {
+            json!({"id": id, "name": id, "hp": hp, "max_hp": 60, "block": 0,
+                   "is_alive": true, "powers": [],
+                   "intents": [{"intent_type": "Attack", "damage": 6, "hits": 1}],
+                   "combat_id": combat_id})
+        };
+        let full = fixture_board(json!([enemy("THE_LOST", 20, 1), enemy("THE_FORGOTTEN", 45, 2)]));
+        let (mut fight, _, _) =
+            combat_fight_remapped(&full, &RecommendConfig::default(), None).expect("a fight");
+        let dead = fight.enemy_uids[0];
+        let c = fight.creatures.iter_mut().find(|c| c.id == dead.0).expect("The Lost");
+        c.current_hp = 0;
+        c.intent = None;
+        let mut board = fixture_board(json!([enemy("THE_FORGOTTEN", 45, 2)]));
+        let hand_len = py::list(&board, "hand").len();
+        for i in 0..hand_len {
+            board["hand"][i]["uid"] = json!(100 + i);
+        }
+        let (_, wire, _) =
+            combat_fight_remapped(&board, &RecommendConfig::default(), None).expect("a fight");
+        let snap = read_board(&board, Some(fight));
+        let st = snap.rm.combat.as_ref().expect("the fight");
+        let roster = Roster::of(st, py::list(&board, "enemies")).expect("the numberings part");
+        let slotted = roster.engine_board(&board, st);
+        let map = EntityMap::of_board(&board).expect("uids");
+        let keys = engine_keys(&snap.host, &wire, &slotted, Some(&roster), &map);
+        let mut aimed = 0;
+        for (i, a) in snap.host.actions().iter().enumerate() {
+            let k = keys[i].as_ref().expect("a key");
+            if let RunAction::PlayCard { target: Some(slot), .. } = a {
+                assert_eq!(*slot, 1, "the engine aims at the living slot");
+                assert_eq!(k.tgt, Some(2), "{k:?}");
+                aimed += 1;
+            }
+        }
+        assert!(aimed > 0);
+        // The frame's handles, in another order: the bijection pairs them.
+        let mut handles: Vec<Handle> = keys
+            .iter()
+            .map(|k| {
+                let k = k.as_ref().expect("a key");
+                Handle { k: k.kind, card: k.card, tgt: k.tgt, slot: k.slot }
+            })
+            .collect();
+        handles.reverse();
+        let frame_keys: Vec<_> = handles.iter().map(|h| map.key_of_handle(h)).collect();
+        let order = gate::bijection(&keys, &frame_keys).expect("one to one");
+        let n = order.len();
+        assert!(order.iter().enumerate().all(|(i, &c)| c == n - 1 - i));
     }
 
     #[test]
