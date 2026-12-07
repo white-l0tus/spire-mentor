@@ -1432,6 +1432,7 @@ version = "0.0.1"
 dependencies = [
  "fool-alphadefect-adapter",
  "mimalloc",
+ "rayon",
  "serde_json",
  "sim-advisor",
  "smallvec",
