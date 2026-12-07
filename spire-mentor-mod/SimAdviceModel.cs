@@ -111,6 +111,16 @@ internal sealed class SimBestAction
     public int Index = -1;
 
     public string Label = "";
+
+    /// <summary>
+    /// Direct Frame Bridge v6 (AdviceV6): the candidate number this best
+    /// names in <see cref="Frame"/>, the request's handle table. With a
+    /// table the takeover executes the handle by reference (HandleExec);
+    /// the indices above are then display-only, computed for the HUD.
+    /// -1 / null on every other reply.
+    /// </summary>
+    public int Cand = -1;
+    public HandleTable? Frame;
 }
 
 /// <summary>One node of the projected route (advice `path[]`).</summary>
@@ -141,6 +151,10 @@ internal sealed class SimAdvice
     public bool LowConfidence;
     public SimBestAction? Best;
     public readonly List<SimAdviceOption> Options = new();
+
+    /// <summary>The v6 reply this advice was converted from (AdviceV6), for
+    /// the log; null on every other reply.</summary>
+    public AdviceV6Reply? V6;
     public readonly List<string> Pv = new();
 
     /// <summary>The turn's play order (`plan[]`): step 1 is `best`.</summary>

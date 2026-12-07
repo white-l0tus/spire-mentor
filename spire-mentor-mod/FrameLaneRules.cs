@@ -27,10 +27,27 @@ internal enum FrameLaneMode
     Shadow,
 
     /// <summary>
-    /// Use the kit's frame for advice (Wave 1). Until that lands it runs as
-    /// <see cref="Shadow"/> and says so once.
+    /// Use the kit's frame for combat-turn advice (Wave 1, wire v6): the
+    /// request carries the frame and its handles, the reply names a
+    /// candidate, and the mod executes that candidate's handle by reference.
+    /// Runs as <see cref="Shadow"/> while the advisor has not advertised
+    /// `capabilities.frame`, and the whole lane falls back to today's path
+    /// when the kit cannot load (GameCompat, build, purity).
     /// </summary>
     On,
+}
+
+/// <summary>What the lane does for one combat-turn request.</summary>
+internal enum FrameRoute
+{
+    /// <summary>Today's request only; the kit is not touched.</summary>
+    Legacy,
+
+    /// <summary>Capture and log the frame; the request is today's.</summary>
+    Shadow,
+
+    /// <summary>Capture the frame and send it (v6); act on the reply's candidate.</summary>
+    V6,
 }
 
 internal static class FrameLaneRules
@@ -109,6 +126,29 @@ internal static class FrameLaneRules
         string[] b = kitBuild.Split('.');
         return a.Length >= 2 && b.Length >= 2 && a[0] == b[0] && a[1] == b[1];
     }
+
+    /// <summary>
+    /// The route of one combat-turn request. <paramref name="laneOff"/>: the
+    /// kit failed to load or switched itself off this session (today's path,
+    /// nothing captured). <paramref name="advisorCapability"/>: the
+    /// advisor's last `capabilities.frame`. <paramref name="v6Suspended"/>:
+    /// too many v6 replies in a row could not be used this session.
+    /// </summary>
+    public static FrameRoute Route(FrameLaneMode mode, bool laneOff, int advisorCapability, bool v6Suspended)
+    {
+        if (mode == FrameLaneMode.Off || laneOff)
+        {
+            return FrameRoute.Legacy;
+        }
+        if (mode == FrameLaneMode.Shadow || advisorCapability < FrameWire.ModCapability || v6Suspended)
+        {
+            return FrameRoute.Shadow;
+        }
+        return FrameRoute.V6;
+    }
+
+    /// <summary>Unusable v6 replies in a row before the session drops to shadow.</summary>
+    public const int MaxV6FailuresInARow = 3;
 
     /// <summary>One candidate's handle as the shadow log (and wire v6) carries it.</summary>
     public readonly record struct HandleRow(int Kind, uint? Card, uint? Target, int? Slot);
