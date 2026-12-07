@@ -1523,6 +1523,7 @@ L10nTests.Run(Check);
 CoachL10nTests.Run(Check);
 FrameLaneRulesTests.Run(Check);
 FrameV6Tests.Run(Check);
+FrameScreenTests.Run(Check);
 
 if (OperatingSystem.IsWindows())
 {

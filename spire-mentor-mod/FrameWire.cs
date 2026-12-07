@@ -50,7 +50,8 @@ internal sealed record FrameCapture(
     IReadOnlyList<FrameHandle> Handles,
     int? CombatUid,
     int Round,
-    int Turn);
+    int Turn,
+    string Screen = "Combat");
 
 internal static class FrameWire
 {
@@ -68,7 +69,8 @@ internal static class FrameWire
 
     /// <summary>
     /// The request's `frame` object (appendix A), in field order:
-    /// v, kit, kind, n_tok, n_cand, b64, crc32, expect_route, handles, labels, combat.
+    /// v, kit, kind, n_tok, n_cand, b64, crc32, expect_route, handles, labels,
+    /// and combat in a fight.
     /// A handle carries `k` and, when present, `card` / `tgt` (UIDs) and `slot`.
     /// </summary>
     public static Dictionary<string, object?> FrameObject(FrameCapture c)
@@ -93,7 +95,7 @@ internal static class FrameWire
             handles.Add(row);
             labels.Add(h.Label);
         }
-        return new Dictionary<string, object?>
+        var frame = new Dictionary<string, object?>
         {
             ["v"] = LaneVersion,
             ["kit"] = KitObject(c.Kit),
@@ -105,13 +107,19 @@ internal static class FrameWire
             ["expect_route"] = c.ExpectRoute,
             ["handles"] = handles,
             ["labels"] = labels,
-            ["combat"] = new Dictionary<string, object?>
+        };
+        // `combat` names the fight a frame stands in: every fight turn, and a
+        // card select opened in a fight. A screen out of a fight has none.
+        if (c.CombatUid != null || c.Kind == FrameDecisionKind.Combat)
+        {
+            frame["combat"] = new Dictionary<string, object?>
             {
                 ["combat_uid"] = c.CombatUid,
                 ["round"] = c.Round,
                 ["turn"] = c.Turn,
-            },
-        };
+            };
+        }
+        return frame;
     }
 
     /// <summary>
@@ -148,7 +156,7 @@ internal static class FrameWire
     }
 
     /// <summary>
-    /// Adds the lane to a built combat advice_request: `frame`, and
+    /// Adds the lane to a built advice_request (a fight turn or a screen): `frame`, and
     /// `exclude` when a re-ask must skip refused candidates. The caller has
     /// already put `capabilities` (with <see cref="CapabilityKey"/>) on it.
     /// </summary>

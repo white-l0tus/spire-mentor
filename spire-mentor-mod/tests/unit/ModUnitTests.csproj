@@ -58,6 +58,7 @@
     <Compile Include="../../FrameLaneRules.cs" Link="FrameLaneRules.cs" />
     <Compile Include="../../FrameWire.cs" Link="FrameWire.cs" />
     <Compile Include="../../FrameHandles.cs" Link="FrameHandles.cs" />
+    <Compile Include="../../FrameKitReader.cs" Link="FrameKitReader.cs" />
     <Compile Include="../../AdviceV6.cs" Link="AdviceV6.cs" />
     <Compile Include="../../SimAdviceModel.cs" Link="SimAdviceModel.cs" />
   </ItemGroup>

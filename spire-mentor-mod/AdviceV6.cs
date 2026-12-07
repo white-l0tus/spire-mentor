@@ -47,6 +47,26 @@ internal interface ICombatIndexView
     string StepLabel(int kind, uint? cardUid, string? cardId, uint? targetUid, int? slot);
 }
 
+/// <summary>
+/// The live screen as the screen converter needs it (HandleExec.ScreenView
+/// in game): where each handle's object is on the screen the player looks
+/// at now. Every lookup is by the handle's object reference.
+/// </summary>
+internal interface IScreenOptionView
+{
+    /// <summary>The screen's option index of the handle's object (the HUD's ring and option row); null when the handle has none (a potion, a way out).</summary>
+    int? OptionIndex(FrameHandle h);
+
+    /// <summary>A map move's node coordinate (the map marker); null for other handles.</summary>
+    (int Col, int Row)? MapCoord(FrameHandle h);
+
+    /// <summary>A potion handle's belt slot now; null when it is not on the belt.</summary>
+    int? PotionSlot(FrameHandle h);
+
+    /// <summary>Why the handle's object is no longer on the screen (null: it still is).</summary>
+    string? Gone(FrameHandle h);
+}
+
 /// <summary>One `advice.options[]` row of a v6 reply.</summary>
 internal sealed record V6Option(int Cand, double? Prob, double? Dv, double? Ev, double? DHp, string? EvAt, bool IsBest);
 
@@ -74,6 +94,9 @@ internal sealed class AdviceV6Reply
     public readonly List<string> Violations = new();
     public bool? SearchRan;
     public bool? SearchChanged;
+
+    /// <summary>`advice.path` (the annotation lane's map route preview, display only).</summary>
+    public readonly List<SimPathNode> Path = new();
 
     /// <summary>
     /// Position fields the reply should not have carried (C-OUT-6:
@@ -175,6 +198,23 @@ internal static class AdviceV6
         {
             r.SearchRan = ReadBool(search, "ran");
             r.SearchChanged = ReadBool(search, "changed");
+        }
+        if (el.TryGetProperty("path", out JsonElement path) && path.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement p in path.EnumerateArray())
+            {
+                if (p.ValueKind == JsonValueKind.Object && ReadInt(p, "col") is int col && ReadInt(p, "row") is int row)
+                {
+                    r.Path.Add(new SimPathNode
+                    {
+                        Col = col,
+                        Row = row,
+                        Type = ReadString(p, "type") ?? "",
+                        Hop = ReadInt(p, "hop") ?? r.Path.Count,
+                        Hp = ReadInt(p, "hp"),
+                    });
+                }
+            }
         }
         return r;
     }
@@ -281,6 +321,112 @@ internal static class AdviceV6
             Frame = table,
         };
         BuildPlan(r, table, view, advice, best);
+        return advice;
+    }
+
+    /// <summary>
+    /// The SimAdvice for a v6 reply to a SCREEN frame (a card select in a
+    /// fight, every decision out of one; design 7 W2-3) against the handles
+    /// of the request it answers. Main thread (the view reads the live
+    /// screen).
+    /// <para>Every option row is a handle: its label is the mod's (HandleExec
+    /// labels each handle when the frame is captured), its `index` the
+    /// screen option the HUD rings, `col`/`row` a map move's node, `slot` a
+    /// potion's belt slot. The best is executed by its handle
+    /// (<see cref="SimBestAction.Frame"/>, HandleExec.ExecuteScreen), never
+    /// by the index.</para>
+    /// <para>Null, with <paramref name="why"/>, when the reply cannot be used
+    /// (no `best.cand`, one outside the frame, a kind no screen frame
+    /// carries); a usable reply whose best object is gone now renders with
+    /// no executable best and <paramref name="stale"/> says why.</para>
+    /// </summary>
+    public static SimAdvice? ToScreenAdvice(
+        AdviceV6Reply r, HandleTable table, IScreenOptionView view, out string? why, out string? stale)
+    {
+        why = null;
+        stale = null;
+        if (r.BestCand is not int bestCand)
+        {
+            why = "v6 reply without best.cand";
+            return null;
+        }
+        FrameHandle? bestHandle = table.At(bestCand);
+        if (bestHandle == null)
+        {
+            why = $"best.cand {bestCand} outside the frame's {table.Count} candidates";
+            return null;
+        }
+        if (FrameActionKind.ScreenVerb(bestHandle.Kind) is not string bestVerb)
+        {
+            why = $"best.cand {bestCand} is kind {bestHandle.Kind}, not a screen move";
+            return null;
+        }
+        var advice = new SimAdvice
+        {
+            Note = r.Note,
+            HandBack = r.HandBack,
+            Brain = r.Brain,
+            InstinctUnavailable = r.InstinctUnavailable,
+            Estimate = r.Estimate,
+            Value = r.Value,
+            V6 = r,
+        };
+        advice.Path.AddRange(r.Path);
+
+        var seen = new HashSet<int>();
+        var rows = new List<V6Option>();
+        foreach (V6Option o in r.Options)
+        {
+            if (table.At(o.Cand) is FrameHandle h && FrameActionKind.ScreenVerb(h.Kind) != null && seen.Add(o.Cand))
+            {
+                rows.Add(o);
+            }
+        }
+        if (seen.Add(bestCand))
+        {
+            rows.Add(new V6Option(bestCand, null, null, null, null, null, true));
+        }
+        rows = rows
+            .OrderByDescending(o => o.Cand == bestCand)
+            .ThenByDescending(o => o.Prob ?? double.NegativeInfinity)
+            .ThenBy(o => o.Cand)
+            .ToList();
+        for (int rank = 0; rank < rows.Count; rank++)
+        {
+            V6Option o = rows[rank];
+            FrameHandle h = table.At(o.Cand)!;
+            (int Col, int Row)? at = view.MapCoord(h);
+            advice.Options.Add(new SimAdviceOption
+            {
+                Label = h.Label,
+                Action = FrameActionKind.ScreenVerb(h.Kind)!,
+                Index = view.OptionIndex(h),
+                Slot = FrameActionKind.ScreenVerb(h.Kind) == "potion" ? view.PotionSlot(h) : null,
+                Col = at?.Col,
+                Row = at?.Row,
+                VisitShare = o.Prob,
+                Ev = o.Ev,
+                Dv = o.Dv,
+                EvAt = o.EvAt,
+                IsBest = o.Cand == bestCand,
+                PickRank = rank,
+            });
+        }
+
+        if (view.Gone(bestHandle) is string gone)
+        {
+            stale = $"cand {bestCand} ({bestHandle.Label}): {gone}";
+            return advice;
+        }
+        advice.Best = new SimBestAction
+        {
+            Action = bestVerb,
+            Index = view.OptionIndex(bestHandle) ?? -1,
+            Slot = bestVerb == "potion" ? view.PotionSlot(bestHandle) ?? -1 : -1,
+            Label = bestHandle.Label,
+            Cand = bestCand,
+            Frame = table,
+        };
         return advice;
     }
 

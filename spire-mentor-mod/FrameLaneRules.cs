@@ -133,10 +133,13 @@ internal static class FrameLaneRules
     /// nothing captured). <paramref name="advisorCapability"/>: the
     /// advisor's last `capabilities.frame`. <paramref name="v6Suspended"/>:
     /// too many v6 replies in a row could not be used this session.
+    /// <paramref name="kindOn"/>: the decision's kind is in
+    /// <c>frame_lane_kinds</c> (a kind taken out is today's path, nothing
+    /// captured: the per-kind rollback of design 7 Wave 2).
     /// </summary>
-    public static FrameRoute Route(FrameLaneMode mode, bool laneOff, int advisorCapability, bool v6Suspended)
+    public static FrameRoute Route(FrameLaneMode mode, bool laneOff, int advisorCapability, bool v6Suspended, bool kindOn = true)
     {
-        if (mode == FrameLaneMode.Off || laneOff)
+        if (mode == FrameLaneMode.Off || laneOff || !kindOn)
         {
             return FrameRoute.Legacy;
         }
@@ -147,11 +150,85 @@ internal static class FrameLaneRules
         return FrameRoute.V6;
     }
 
+    /// <summary>
+    /// The decision kinds the lane covers, by the kit's LiveScreen names
+    /// (Sts2LiveFrame/LiveContext.cs), in its enum order.
+    /// </summary>
+    public static readonly string[] AllKinds =
+    {
+        "Combat", "CardSelect", "CardReward", "Bundle", "Rewards", "CrystalSphere",
+        "Event", "Rest", "Shop", "Treasure", "Map",
+    };
+
+    /// <summary>
+    /// <c>frame_lane_kinds</c> in SpireMentor.conf: which decision kinds go
+    /// through the lane (design 7: the per-kind rollback). Absent or blank =
+    /// every kind; "none" = no kind; otherwise names separated by commas,
+    /// spaces or semicolons, as the kit spells them ("CardSelect") or in
+    /// snake case ("card_select"), case-insensitive, with the wire's
+    /// advice_for names accepted too ("card_bundle", "reward_screen",
+    /// "crystal_sphere", "rest_site", "map_select", "combat_action").
+    /// Unknown names are dropped with a note (never guessed).
+    /// </summary>
+    public static IReadOnlySet<string> ParseKinds(string? raw, out string? note)
+    {
+        note = null;
+        var all = new HashSet<string>(AllKinds, StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return all;
+        }
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
+        var unknown = new List<string>();
+        foreach (string part in raw.Split(new[] { ',', ' ', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string key = part.Trim().Replace("_", "").Replace("-", "").ToLowerInvariant();
+            if (key is "none" or "off")
+            {
+                continue;
+            }
+            if (key is "all" or "on")
+            {
+                kinds.UnionWith(all);
+                continue;
+            }
+            string? kind = key switch
+            {
+                "combataction" or "fight" => "Combat",
+                "cardbundle" => "Bundle",
+                "rewardscreen" or "reward" or "potionswap" => "Rewards",
+                "minigame" => "CrystalSphere",
+                "restsite" => "Rest",
+                "mapselect" => "Map",
+                "bossrelic" => "Treasure",
+                _ => Array.Find(AllKinds, k => k.ToLowerInvariant() == key),
+            };
+            if (kind == null)
+            {
+                unknown.Add(part.Trim());
+            }
+            else
+            {
+                kinds.Add(kind);
+            }
+        }
+        if (unknown.Count > 0)
+        {
+            note = $"frame_lane_kinds: unknown kind(s) {string.Join(", ", unknown)} ignored (kinds: {string.Join(", ", AllKinds)}).";
+        }
+        return kinds;
+    }
+
     /// <summary>Unusable v6 replies in a row before the session drops to shadow.</summary>
     public const int MaxV6FailuresInARow = 3;
 
     /// <summary>One candidate's handle as the shadow log (and wire v6) carries it.</summary>
-    public readonly record struct HandleRow(int Kind, uint? Card, uint? Target, int? Slot);
+    /// <para>The wire carries <c>k</c>, <c>card</c>, <c>tgt</c> and the potion
+    /// <c>slot</c>; the log also keeps the screen position (<c>at</c>), a card
+    /// reward alternative's <c>key</c> and the F0-F2 floats (<c>f</c>), so a
+    /// recorded screen decision can be replayed (design 6.4).</para>
+    public readonly record struct HandleRow(
+        int Kind, uint? Card, uint? Target, int? Slot, int? At = null, string? Key = null, float F0 = 0, float F1 = 0, float F2 = 0);
 
     /// <summary>
     /// One shadow-log line for a captured frame: the wire v6 `frame` object
@@ -161,7 +238,9 @@ internal static class FrameLaneRules
         DateTime utc, long stateId, int turn, int kind, int nTok, int nCand, int format, uint crc32,
         byte[] bytes, IReadOnlyList<HandleRow> handles, IReadOnlyList<string> labels,
         int? combatUid, int round, string drawTop, double encodeMs, double laneMs,
-        bool purityChecked, bool purityOk, IReadOnlyList<string> purityDiffs, int vocabMissing, int step)
+        bool purityChecked, bool purityOk, IReadOnlyList<string> purityDiffs, int vocabMissing, int step,
+        string screen = "Combat", string? adviceFor = null, bool expectRoute = false, string? budgetWarning = null,
+        double rulesMs = 0)
     {
         using var ms = new MemoryStream();
         using (var w = new Utf8JsonWriter(ms))
@@ -171,6 +250,11 @@ internal static class FrameLaneRules
             w.WriteString("ts", utc.ToString("O"));
             w.WriteNumber("state_id", stateId);
             w.WriteNumber("turn", turn);
+            w.WriteString("screen", screen);
+            if (adviceFor != null)
+            {
+                w.WriteString("advice_for", adviceFor);
+            }
             w.WriteStartObject("frame");
             w.WriteNumber("v", 1);
             w.WriteNumber("kind", kind);
@@ -179,7 +263,7 @@ internal static class FrameLaneRules
             w.WriteNumber("n_cand", nCand);
             w.WriteString("b64", Convert.ToBase64String(bytes));
             w.WriteNumber("crc32", crc32);
-            w.WriteBoolean("expect_route", false);
+            w.WriteBoolean("expect_route", expectRoute);
             w.WriteStartArray("handles");
             foreach (HandleRow h in handles)
             {
@@ -196,6 +280,22 @@ internal static class FrameLaneRules
                 if (h.Slot is int s)
                 {
                     w.WriteNumber("slot", s);
+                }
+                if (h.At is int at)
+                {
+                    w.WriteNumber("at", at);
+                }
+                if (h.Key != null)
+                {
+                    w.WriteString("key", h.Key);
+                }
+                if (h.F0 != 0 || h.F1 != 0 || h.F2 != 0)
+                {
+                    w.WriteStartArray("f");
+                    w.WriteNumberValue(h.F0);
+                    w.WriteNumberValue(h.F1);
+                    w.WriteNumberValue(h.F2);
+                    w.WriteEndArray();
                 }
                 w.WriteEndObject();
             }
@@ -233,6 +333,11 @@ internal static class FrameLaneRules
             w.WriteEndArray();
             w.WriteNumber("vocab_missing", vocabMissing);
             w.WriteNumber("step", step);
+            w.WriteNumber("rules_ms", Math.Round(rulesMs, 3));
+            if (budgetWarning != null)
+            {
+                w.WriteString("budget_warning", budgetWarning);
+            }
             w.WriteEndObject();
             w.WriteEndObject();
         }
