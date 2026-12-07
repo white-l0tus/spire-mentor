@@ -1,0 +1,212 @@
+// FrameLaneRules.cs -- game-free pieces of the Direct Frame Bridge lane
+// (FrameLane.cs): the frame_lane conf value, where the kit lives, whether the
+// running game may load it, and the shadow-log record shape.
+//
+// Kept free of sts2.dll / Godot so tests/unit links and checks it
+// (design: research_notes/fable_simadvisor_direct_frame_design_20261207.md,
+// sections 4.2.1, 4.3.1 and 7 W0-2).
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+
+namespace SpireMentor;
+
+/// <summary>frame_lane in SpireMentor.conf: off (default) / shadow / on.</summary>
+internal enum FrameLaneMode
+{
+    /// <summary>Today's path only; the lane is never touched (one field read).</summary>
+    Off,
+
+    /// <summary>
+    /// Encode each settled combat turn with the in-process kit and write the
+    /// frame to a log file. Advice still comes from today's path.
+    /// </summary>
+    Shadow,
+
+    /// <summary>
+    /// Use the kit's frame for advice (Wave 1). Until that lands it runs as
+    /// <see cref="Shadow"/> and says so once.
+    /// </summary>
+    On,
+}
+
+internal static class FrameLaneRules
+{
+    /// <summary>The game build the kit (Sts2LiveFrame.dll) is compiled for.</summary>
+    public const string KitGameBuild = "v0.114.0";
+
+    /// <summary>Kit folder inside the mod: next to the AlphaDefect model data.</summary>
+    public static readonly string[] KitSubdir = { "SimAdvisor", "data", "alphadefect", "kit" };
+
+    public const string KitDllName = "Sts2LiveFrame.dll";
+
+    /// <summary>
+    /// Parses the conf value. Unknown values fall back to Off with a note
+    /// (never guessed into a lane that runs code in the game).
+    /// </summary>
+    public static FrameLaneMode Parse(string? raw, out string? note)
+    {
+        note = null;
+        string v = (raw ?? "").Trim().ToLowerInvariant();
+        switch (v)
+        {
+            case "":
+            case "off":
+            case "false":
+                return FrameLaneMode.Off;
+            case "shadow":
+                return FrameLaneMode.Shadow;
+            case "on":
+            case "true":
+                return FrameLaneMode.On;
+            default:
+                note = $"frame_lane \"{raw}\" is not off, shadow or on; using off.";
+                return FrameLaneMode.Off;
+        }
+    }
+
+    /// <summary>
+    /// The kit folder: the conf's frame_kit_dir when set, else
+    /// &lt;mod dir&gt;/SimAdvisor/data/alphadefect/kit. Null when neither is known.
+    /// </summary>
+    public static string? KitDir(string? modDir, string? confKitDir)
+    {
+        if (!string.IsNullOrWhiteSpace(confKitDir))
+        {
+            return confKitDir.Trim();
+        }
+        if (string.IsNullOrEmpty(modDir))
+        {
+            return null;
+        }
+        string dir = modDir;
+        foreach (string part in KitSubdir)
+        {
+            dir = Path.Combine(dir, part);
+        }
+        return dir;
+    }
+
+    /// <summary>
+    /// Whether the running build may load the kit: its own build, or a hotfix
+    /// of it (same vX.Y; user decision 9.3-6 — the kit's GameCompat
+    /// self-check then has the final say). Null/unknown builds do not load.
+    /// </summary>
+    public static bool BuildMayLoadKit(string? runningWire, string kitBuild = KitGameBuild)
+    {
+        if (string.IsNullOrEmpty(runningWire))
+        {
+            return false;
+        }
+        if (runningWire == kitBuild)
+        {
+            return true;
+        }
+        string[] a = runningWire.Split('.');
+        string[] b = kitBuild.Split('.');
+        return a.Length >= 2 && b.Length >= 2 && a[0] == b[0] && a[1] == b[1];
+    }
+
+    /// <summary>One candidate's handle as the shadow log (and wire v6) carries it.</summary>
+    public readonly record struct HandleRow(int Kind, uint? Card, uint? Target, int? Slot);
+
+    /// <summary>
+    /// One shadow-log line for a captured frame: the wire v6 `frame` object
+    /// (design 4.3.1 / appendix A) plus the mod's request ids and timings.
+    /// </summary>
+    public static string FrameRecord(
+        DateTime utc, long stateId, int turn, int kind, int nTok, int nCand, int format, uint crc32,
+        byte[] bytes, IReadOnlyList<HandleRow> handles, IReadOnlyList<string> labels,
+        int? combatUid, int round, string drawTop, double encodeMs, double laneMs,
+        bool purityChecked, bool purityOk, IReadOnlyList<string> purityDiffs, int vocabMissing, int step)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new Utf8JsonWriter(ms))
+        {
+            w.WriteStartObject();
+            w.WriteString("type", "frame");
+            w.WriteString("ts", utc.ToString("O"));
+            w.WriteNumber("state_id", stateId);
+            w.WriteNumber("turn", turn);
+            w.WriteStartObject("frame");
+            w.WriteNumber("v", 1);
+            w.WriteNumber("kind", kind);
+            w.WriteNumber("obs_format", format);
+            w.WriteNumber("n_tok", nTok);
+            w.WriteNumber("n_cand", nCand);
+            w.WriteString("b64", Convert.ToBase64String(bytes));
+            w.WriteNumber("crc32", crc32);
+            w.WriteBoolean("expect_route", false);
+            w.WriteStartArray("handles");
+            foreach (HandleRow h in handles)
+            {
+                w.WriteStartObject();
+                w.WriteNumber("k", h.Kind);
+                if (h.Card is uint c)
+                {
+                    w.WriteNumber("card", c);
+                }
+                if (h.Target is uint t)
+                {
+                    w.WriteNumber("tgt", t);
+                }
+                if (h.Slot is int s)
+                {
+                    w.WriteNumber("slot", s);
+                }
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+            w.WriteStartArray("labels");
+            foreach (string l in labels)
+            {
+                w.WriteStringValue(l);
+            }
+            w.WriteEndArray();
+            w.WriteStartObject("combat");
+            if (combatUid is int cu)
+            {
+                w.WriteNumber("combat_uid", cu);
+            }
+            else
+            {
+                w.WriteNull("combat_uid");
+            }
+            w.WriteNumber("round", round);
+            w.WriteNumber("turn", turn);
+            w.WriteEndObject();
+            w.WriteEndObject();
+            w.WriteStartObject("meta");
+            w.WriteString("drawtop", drawTop);
+            w.WriteNumber("encode_ms", Math.Round(encodeMs, 3));
+            w.WriteNumber("lane_ms", Math.Round(laneMs, 3));
+            w.WriteBoolean("purity_checked", purityChecked);
+            w.WriteBoolean("purity_ok", purityOk);
+            w.WriteStartArray("purity_diffs");
+            foreach (string d in purityDiffs)
+            {
+                w.WriteStringValue(d);
+            }
+            w.WriteEndArray();
+            w.WriteNumber("vocab_missing", vocabMissing);
+            w.WriteNumber("step", step);
+            w.WriteEndObject();
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    /// <summary>A shadow-log line for a lane event (kit info, kit disabled, error).</summary>
+    public static string EventRecord(DateTime utc, string type, IReadOnlyDictionary<string, object?> fields)
+    {
+        var doc = new Dictionary<string, object?> { ["type"] = type, ["ts"] = utc.ToString("O") };
+        foreach (KeyValuePair<string, object?> kv in fields)
+        {
+            doc[kv.Key] = kv.Value;
+        }
+        return JsonSerializer.Serialize(doc);
+    }
+}

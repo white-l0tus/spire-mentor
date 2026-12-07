@@ -1397,6 +1397,11 @@ internal sealed class SimAdvisor
             _unsettledRetries = 0;
 
             long stateId = state.TryGetValue("state_id", out object? sidObj) && sidObj is long sid ? sid : -1;
+            // Direct Frame Bridge W0 shadow lane: with frame_lane = shadow the
+            // in-process kit encodes this same settled turn and logs the frame;
+            // the request below is unchanged. frame_lane = off (default) returns
+            // on the lane's first line.
+            FrameLane.ShadowCombat(stateId, turnNumber);
             state["type"] = "advice_request";
             state["advice_for"] = "combat_action";
             // The game's own combat log since the last decision -- the rows the

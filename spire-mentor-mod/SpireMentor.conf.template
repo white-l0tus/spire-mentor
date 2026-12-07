@@ -22,5 +22,7 @@
   "overlay": true,
   "stall_timeout_seconds": 300,
   "think_fps": 10,
-  "run_timeout_minutes": 360
+  "run_timeout_minutes": 360,
+  "_frame_lane": "Development only: \"off\" (default) keeps today's advice path untouched. \"shadow\" also encodes each combat turn with the in-game frame kit and writes it to logs/frames; advice does not change.",
+  "frame_lane": "off"
 }
