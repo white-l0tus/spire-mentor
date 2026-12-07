@@ -2509,13 +2509,28 @@ fn source_norm(s: &str) -> String {
         .to_uppercase()
 }
 
+/// [`Opened::opener`] of a choice the enemies' turn opened.
+const END_TURN_OPENER: &str = "end_turn";
+
+/// One of the fight's enemies is the select's `source_model`
+/// ([`source_norm`]ed): a monster's move on the enemies' turn opened it.
+fn enemy_named(st: &sts2_core::CombatState, source: &str) -> bool {
+    st.enemy_uids
+        .iter()
+        .filter_map(|u| st.creatures.iter().find(|c| c.id == u.0))
+        .any(|c| {
+            source_norm(c.monster_id.0) == source
+                || c.species.is_some_and(|k| source_norm(k.python_name()) == source)
+        })
+}
+
 /// A move of the last board that opened the mod's select, replayed.
 struct Opened {
     host: Host,
     rm: RunManager,
     /// Engine option -> position in the request's `cards`.
     map: Vec<usize>,
-    /// What opened it (`card:ID` / `potion:ID`, `hook:ID`).
+    /// What opened it (`card:ID` / `potion:ID`, `hook:ID`, `end_turn`).
     opener: String,
     /// The board the opener was replayed from (the host as it observed it)
     /// and the opener as a move: what the fewest-actions check starts from
@@ -2940,7 +2955,9 @@ impl AlphaDefect {
 
     /// The move of `snap`'s board that opens the select offering `want`:
     /// each play and potion the host offers there (those `source` names,
-    /// at `target`, when the mod names them) replayed on a copy; the one
+    /// at `target`, when the mod names them), and its end of turn (a
+    /// monster's move on the enemies' turn: no source, or the monster's),
+    /// replayed on a copy; the one
     /// whose engine choice offers the same cards. Several different moves
     /// that open the same choice are a guess, not an answer.
     fn replay_opener(
@@ -3014,10 +3031,19 @@ impl AlphaDefect {
                     };
                     format!("potion:{}", k.python_name())
                 }
+                // The enemies' turn after it: a monster's move opens the
+                // choice there (the Knowledge Demon's Curse of Knowledge,
+                // a choose-a-card screen the mod sends with no source).
+                RunAction::EndTurn => END_TURN_OPENER.to_string(),
                 _ => continue,
             };
             let id = opener.split(':').nth(1).unwrap_or("");
-            if source.is_some_and(|s| source_norm(id) != s) {
+            let named = match source {
+                None => true,
+                Some(s) if *a == RunAction::EndTurn => enemy_named(st, s),
+                Some(s) => source_norm(id) == s,
+            };
+            if !named {
                 continue;
             }
             let mut host = snap.host.clone();
@@ -3034,7 +3060,12 @@ impl AlphaDefect {
             else {
                 continue;
             };
-            let from = taken_of(&snap.rm, *a).map(|t| (snap.host.clone(), snap.rm.clone(), t));
+            // The fewest-actions check plays a turn's moves; the enemies'
+            // turn is none of them.
+            let from = (*a != RunAction::EndTurn)
+                .then(|| taken_of(&snap.rm, *a))
+                .flatten()
+                .map(|t| (snap.host.clone(), snap.rm.clone(), t));
             if let Some(at) = found.iter().position(|f| f.opener == opener) {
                 // Another target of the same opener: it stands in when only
                 // it leaves the enemies as the select shows them.
@@ -3358,6 +3389,119 @@ mod tests {
             .map(|o| (o.card_id, o.upgraded))
             .collect();
         assert_eq!(ids, want, "the offer replaces the rebuild's roll");
+    }
+
+    /// The first case's board of `tests/fixtures/dominance_cases.jsonl` (a
+    /// Fool `combat_action` request), with `enemies`.
+    fn fixture_board(enemies: Value) -> Value {
+        let case: Value = serde_json::from_str(
+            include_str!("../tests/fixtures/dominance_cases.jsonl")
+                .lines()
+                .next()
+                .expect("a case"),
+        )
+        .expect("json");
+        let mut board = case["board"].clone();
+        board["enemies"] = enemies;
+        board
+    }
+
+    /// What a `combat_action` read of `board` keeps ([`RunTrack::snap_fight`]):
+    /// the run grafted as [`AlphaDefect::combat`] grafts it, on `fight` (a
+    /// mirror's carried fight) or else the fight built from the board, and
+    /// the advisor's host after it observed the fight.
+    fn read_board(board: &Value, fight: Option<sts2_core::CombatState>) -> FightSnap {
+        use sts2_advisor::instinct_combat::{combat_fight_remapped, enter_live_combat, room_kind};
+        sts2_advisor::serve::install_engine();
+        let (mut rm, _) = graft::graft_run(board, FOOL_EXTERNAL_GAME_VERSION).expect("a graft");
+        configure(&mut rm);
+        let (built, _, _) =
+            combat_fight_remapped(board, &RecommendConfig::default(), None).expect("a fight");
+        enter_live_combat(&mut rm, fight.unwrap_or(built), board, room_kind(board));
+        let mut host = RunTrack::default().host;
+        let f = host.observe(&mut rm, false).expect("a frame");
+        assert_eq!(f.kind, "Combat");
+        FightSnap {
+            rm,
+            host,
+            floor: get(board, "floor").as_i64().unwrap_or(-1),
+            board: board.clone(),
+        }
+    }
+
+    fn idents(ids: &[&str]) -> Vec<Ident> {
+        ids.iter()
+            .map(|id| mod_ident(&json!({"id": id, "upgrade_level": 0})).expect("a known card"))
+            .collect()
+    }
+
+    /// The game sends the Knowledge Demon's Sloth curse as `SLOTH`; the
+    /// engine names the card `SLOTH_STATUS` (the power is `SLOTH`). The
+    /// offer and the grafted deck both know it.
+    #[test]
+    fn the_demons_sloth_curse_is_a_known_card() {
+        use sts2_core::cards::CardId as C;
+        for id in ["SLOTH", "CARD.SLOTH", "Sloth", "SLOTH_STATUS"] {
+            assert_eq!(mod_ident(&json!({"id": id})), Some((C::SlothStatus, false)), "{id}");
+            assert_eq!(
+                sts2_wire::graft::resolve_card_id(id, GameVersion::V0_114_0),
+                Some(C::SlothStatus),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            idents(&["DISINTEGRATION", "SLOTH", "MIND_ROT", "WASTE_AWAY"]),
+            [
+                (C::Disintegration, false),
+                (C::SlothStatus, false),
+                (C::MindRot, false),
+                (C::WasteAway, false)
+            ]
+        );
+    }
+
+    /// The Knowledge Demon's Curse of Knowledge opens its choose-a-card
+    /// screen on the enemies' turn, after the player's end of turn: the mod
+    /// asks with no source (`card_reward`, `source_model: null`). The end
+    /// of turn replayed from the fight's last board opens it, its options
+    /// taking the offered curses.
+    #[test]
+    fn a_choice_the_enemies_turn_opens_replays_from_the_end_of_turn() {
+        use sts2_core::cards::CardId as C;
+        let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        let board = fixture_board(json!([{
+            "id": "KNOWLEDGE_DEMON", "name": "Knowledge Demon", "hp": 300, "max_hp": 300,
+            "block": 0, "is_alive": true, "powers": [],
+            "intents": [{"intent_type": "Debuff", "damage": null, "hits": null}],
+            "next_move_id": "CURSE_OF_KNOWLEDGE", "combat_id": 1
+        }]));
+        let snap = read_board(&board, None);
+        assert!(snap.host.actions().contains(&RunAction::EndTurn));
+        for (offer, alt) in [
+            (["DISINTEGRATION", "MIND_ROT"], C::MindRot),
+            (["DISINTEGRATION", "SLOTH"], C::SlothStatus),
+        ] {
+            let want = idents(&offer);
+            for source in [None, Some("KNOWLEDGEDEMON")] {
+                let opened = AlphaDefect::replay_opener(&snap, &want, source, None, &board)
+                    .unwrap_or_else(|e| panic!("{offer:?} from {source:?}: {e:?}"));
+                assert_eq!(opened.opener, END_TURN_OPENER);
+                assert!(opened.from.is_none());
+                assert_eq!(opened.map, [0, 1]);
+                let pc = opened
+                    .rm
+                    .combat
+                    .as_ref()
+                    .and_then(|c| c.pending_choice.as_ref())
+                    .expect("the curse choice");
+                assert_eq!(pc.kind, sts2_core::ChoiceKind::MonsterCurseSelect);
+                let ids: Vec<C> = pc.options.iter().map(|o| o.card_id).collect();
+                assert_eq!(ids, [C::Disintegration, alt]);
+            }
+            // A source no enemy of the fight is: not the enemies' turn.
+            assert!(AlphaDefect::replay_opener(&snap, &want, Some("STRIKEFOOL"), None, &board)
+                .is_err());
+        }
     }
 
     #[test]
