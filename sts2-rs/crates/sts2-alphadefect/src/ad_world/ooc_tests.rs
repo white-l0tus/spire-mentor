@@ -507,6 +507,93 @@ fn t2_twins_get_the_same_world() {
     assert!(legacy_differs > 0, "the legacy reseed never leaked");
 }
 
+/// Overwrite everything hidden with values unrelated to the truth (not a
+/// permutation or re-roll of it): the seed and streams, the queue tails, the
+/// later acts' rooms, the order of events and relic bags.
+fn destroy_truth(rm: &mut RunManager) {
+    let rs = &mut rm.run_state;
+    let v = rs.game_version;
+    rm.seed = -1;
+    rs.rewards_rng_seed = 1;
+    rs.rng = RunRngSet::new_for(v, 1);
+    let cur = usize::from(rs.act_index.max(1)) - 1;
+    let (m, e) = (
+        rs.monster_combats_this_act as usize,
+        rs.elite_combats_this_act as usize,
+    );
+    for (i, g) in rs.generated_rooms.iter_mut().enumerate() {
+        if i > cur {
+            *g = Default::default();
+        } else if i == cur {
+            for x in g.normal_encounters.iter_mut().skip(m) {
+                *x = "DESTROYED";
+            }
+            for x in g.elite_encounters.iter_mut().skip(e) {
+                *x = "DESTROYED";
+            }
+        }
+    }
+    // The upcoming events and the bags keep their contents (public: what is
+    // left), in sorted-reversed order.
+    for (i, g) in rs.generated_rooms.iter_mut().enumerate().skip(cur) {
+        let ev = rs.acts.get(i).map_or(0, |a| a.events_visited as usize);
+        if i == cur && ev < g.events_shuffled.len() {
+            g.events_shuffled[ev..].sort_unstable_by(|a, b| b.cmp(a));
+        }
+    }
+    for a in rs.acts.iter_mut().skip(cur) {
+        let ev = a.events_visited as usize;
+        if ev < a.event_ids_shuffled.len() {
+            a.event_ids_shuffled[ev..].sort_unstable_by(|a, b| b.cmp(a));
+        }
+    }
+    for b in rs
+        .relic_grab_bag_by_rarity
+        .values_mut()
+        .chain(rs.shared_relic_grab_bag_by_rarity.values_mut())
+    {
+        b.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    rs.relic_grab_bag_fallback.sort_unstable_by(|a, b| b.cmp(a));
+    rs.boss_relic_pool.sort_unstable_by(|a, b| b.cmp(a));
+    rs.relic_grab_bag.sort_unstable_by(|a, b| b.cmp(a));
+}
+
+/// Destroying the hidden state and then reseeding gives, to the bit, the run
+/// that reseeding the truth gives (every field of it, the remaining acts
+/// included), and another seed gives another one. Every out-of-combat
+/// decision outside events of three runs.
+#[test]
+fn t2_reseed_after_destruction_is_bit_identical() {
+    let mut checked = 0usize;
+    let mut acts = std::collections::BTreeSet::new();
+    for seed in ["OOC_T2_0", "OOC_T2_1", "OOC_T2_2"] {
+        walk(seed, 4000, |_, rm, f| {
+            if in_combat(f) || rm.run_state.current_event.is_some() {
+                return true;
+            }
+            acts.insert(rm.run_state.act_index);
+            let mut broken = rm.clone();
+            destroy_truth(&mut broken);
+            assert_ne!(broken.run_state, rm.run_state);
+            let after = |r: &RunManager, w: u32| {
+                let mut r = r.clone();
+                reseed_ooc(&mut r, w);
+                r
+            };
+            let (a, b, other) = (after(rm, 9), after(&broken, 9), after(rm, 10));
+            assert_eq!(a.run_state, b.run_state, "{seed} {}", f.kind);
+            assert_eq!(a.seed, b.seed);
+            assert_eq!(run_hash(&a), run_hash(&b));
+            assert_ne!(a.run_state, other.run_state);
+            checked += 1;
+            true
+        });
+    }
+    eprintln!("destroyed and reseeded {checked} decisions in acts {acts:?}");
+    assert!(checked >= 300 && acts.len() >= 2, "{checked} {acts:?}");
+}
+
 /// The first fight decision after the root's first candidate: its frame
 /// (the encounter and the first hand) and the encounter's index.
 fn next_fight(host: &Host, rm: &RunManager, w: u32, legacy: bool) -> (Option<usize>, Public) {
