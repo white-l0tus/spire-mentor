@@ -1,12 +1,20 @@
 //! `CombatReplay v1`: one floor's fight, turn by turn. The [`Recorder`] only
 //! reads the run, which [`crate::replay`]'s loop drives as for the scenes.
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
-use sts2_core::{card_by_uid, creature_by_id, CombatState, CreatureUid};
+use sts2_core::{card_by_uid, creature_by_id, CombatState, CreatureUid, PowerUid};
 use sts2_wire::emit::run_action_to_value;
 
 use crate::scene::{self, game_id, monster_id, potion_id};
+
+/// An active buff or debuff on the player or an enemy (`amount != 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PowerSnap {
+    pub id: String,
+    pub amount: i32,
+}
 
 struct Turn {
     number: u16,
@@ -91,6 +99,13 @@ impl Recorder {
             e["hp"] = json!(c.player.current_hp.max(0));
             e["block"] = json!(c.player.block);
             e["energy"] = json!(c.player.energy);
+            e["hand"] = json!(hand_names(c));
+            e["draw_count"] = json!(c.player.draw.len());
+            e["discard_count"] = json!(c.player.discard.len());
+            let powers = player_powers(c);
+            if !powers.is_empty() {
+                e["powers"] = json!(powers);
+            }
             e["enemies"] = enemies(c);
         }
         turn.events.push(e);
@@ -109,11 +124,16 @@ impl Recorder {
             return;
         };
         let end = c.map(|c| {
-            json!({
+            let mut v = json!({
                 "hp": c.player.current_hp.max(0),
                 "block": c.player.block,
                 "enemies": enemies(c),
-            })
+            });
+            let powers = player_powers(c);
+            if !powers.is_empty() {
+                v["powers"] = json!(powers);
+            }
+            v
         });
         self.turns
             .push(json!({"turn": t.number, "start": t.start, "events": t.events, "end": end}));
@@ -158,6 +178,54 @@ fn card_name(c: &sts2_core::cards::Card) -> String {
     scene::levelled(&id, u8::from(c.upgraded).saturating_add(c.extra_upgrades))
 }
 
+/// The player's current hand as `ID`, `ID+`, `ID+2` strings.
+fn hand_names(c: &CombatState) -> Vec<String> {
+    c.player
+        .hand
+        .iter()
+        .filter_map(|&u| card_by_uid(&c.cards, u))
+        .map(card_name)
+        .collect()
+}
+
+/// Active non-zero powers for a power uid list.
+fn power_snaps(c: &CombatState, uids: &[PowerUid]) -> Vec<PowerSnap> {
+    let mut out = Vec::new();
+    for uid in uids {
+        if let Some(p) = c.powers.iter().find(|p| p.id == uid.0) {
+            if p.amount != 0 {
+                out.push(PowerSnap {
+                    id: p.kind.python_name().to_string(),
+                    amount: p.amount,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Active non-zero powers on the player (union of mirror creature and legacy
+/// `player.powers`, deduped by arena id).
+fn player_powers(c: &CombatState) -> Vec<PowerSnap> {
+    let creature_powers = c
+        .player
+        .creature_uid
+        .and_then(|uid| creature_by_id(&c.creatures, uid.0))
+        .map(|cr| cr.powers.as_slice());
+    match creature_powers {
+        Some(cp) => {
+            let mut merged: Vec<PowerUid> = cp.to_vec();
+            for uid in &c.player.powers {
+                if !merged.iter().any(|u| u.0 == uid.0) {
+                    merged.push(*uid);
+                }
+            }
+            power_snaps(c, &merged)
+        }
+        None => power_snaps(c, &c.player.powers),
+    }
+}
+
 /// The enemies, in the order a `target` counts them.
 fn enemies(c: &CombatState) -> Value {
     c.enemy_uids
@@ -178,7 +246,7 @@ fn enemies(c: &CombatState) -> Value {
                 }
                 None => (Value::Null, None, None),
             };
-            json!({
+            let mut v = json!({
                 "id": e.species.map(monster_id),
                 "hp": hp.max(0),
                 "max_hp": max_hp,
@@ -186,33 +254,37 @@ fn enemies(c: &CombatState) -> Value {
                 "intent": kind,
                 "intent_dmg": damage,
                 "intent_hits": hits,
-            })
+            });
+            let powers = power_snaps(c, &e.powers);
+            if !powers.is_empty() {
+                v["powers"] = json!(powers);
+            }
+            v
         })
         .collect()
 }
 
 fn start(c: &CombatState) -> Value {
     let p = &c.player;
-    let hand: Vec<String> = p
-        .hand
-        .iter()
-        .filter_map(|&u| card_by_uid(&c.cards, u))
-        .map(card_name)
-        .collect();
     let max_energy = sts2_core::combat_loop::effective_max_energy(c)
         + sts2_content::relics::shop_event::paels_flesh_max_energy_bonus(c);
-    json!({
+    let mut v = json!({
         "hp": p.current_hp.max(0),
         "max_hp": p.max_hp,
         "block": p.block,
         "energy": p.energy,
         "max_energy": max_energy,
-        "hand": hand,
+        "hand": hand_names(c),
         "draw_count": p.draw.len(),
         "discard_count": p.discard.len(),
         "exhaust_count": p.exhaust.len(),
         "enemies": enemies(c),
-    })
+    });
+    let powers = player_powers(c);
+    if !powers.is_empty() {
+        v["powers"] = json!(powers);
+    }
+    v
 }
 
 /// What `action` is about to do, read before it is taken.

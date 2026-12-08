@@ -94,17 +94,18 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
 
 `turns[]`: `{turn, start, events[], end}`.
 
-- `start`: `hp`, `max_hp`, `block`, `energy`, `max_energy`, `hand[]`, `draw_count`, `discard_count`, `exhaust_count`, `enemies[]`. 턴 시작 선택(도구 상자 등)이 있으면 선택을 마친 뒤의 상태다.
+- `start`: `hp`, `max_hp`, `block`, `energy`, `max_energy`, `hand[]`, `draw_count`, `discard_count`, `exhaust_count`, `powers[]?`, `enemies[]`. 턴 시작 선택(도구 상자 등)이 있으면 선택을 마친 뒤의 상태다.
 - `hand`의 카드는 `deck_diff`처럼 `ID`, `ID+`, `ID+2`로 쓴다.
 - `events[]`: 결정 1개당 1개.
   - `play_card`: `card`(접미사 없음), `upgraded`, `target`
   - `drink_potion`: `potion`, `target`
   - `choose`: 전투 중 선택. `card`(`null`은 건너뛰기·확정), `upgraded`. 여러 장을 한 번에 고르는 행동은 `cards[]`
   - `end_turn`: 다른 필드 없음
-  - `end_turn` 외에는 행동 **직후**의 `hp`, `block`, `energy`, `enemies[]`가 붙는다
+  - `end_turn` 외에는 행동 **직후**의 `hp`, `block`, `energy`, `hand[]`, `draw_count`, `discard_count`, `powers[]?`, `enemies[]`가 붙는다
 - `target`은 행동 **직전** `enemies` 배열의 인덱스(없으면 `null`).
-- `end`: `hp`, `block`, `enemies[]`. 턴이 넘어간 첫 시점이므로 적의 행동뿐 아니라 다음 턴 시작 효과까지 반영되고, `intent`는 다음 턴의 것이다.
-- `enemies[]`: `{id, hp, max_hp, block, intent, intent_dmg, intent_hits}`. 죽은 적도 `hp: 0`으로 남는다. `intent`는 `Attack`, `Defend`, `Buff`, `Debuff`, `DebuffStrong`, `StatusCard`, `Summon`, `Heal`, `Sleep`, `Stun`, `Escape`, `DeathBlow`, `Unknown` 중 하나이며 복합 의도는 첫 번째만 나온다. `intent_dmg`는 보정이 반영된 타격당 피해로, 공격이 아니면 `intent_hits`와 함께 `null`이다.
+- `end`: `hp`, `block`, `powers[]?`, `enemies[]`. 턴이 넘어간 첫 시점이므로 적의 행동뿐 아니라 다음 턴 시작 효과까지 반영되고, `intent`는 다음 턴의 것이다.
+- `powers[]?`: 활성 버프·디버프 `{id, amount}` 배열(`amount == 0` 제외, 비어 있으면 키 생략). `id`는 대문자 게임 파워 ID(`WEAK`, `VULNERABLE`, `STRENGTH`, `AIM` 등).
+- `enemies[]`: `{id, hp, max_hp, block, intent, intent_dmg, intent_hits, powers[]?}`. 죽은 적도 `hp: 0`으로 남는다. `intent`는 `Attack`, `Defend`, `Buff`, `Debuff`, `DebuffStrong`, `StatusCard`, `Summon`, `Heal`, `Sleep`, `Stun`, `Escape`, `DeathBlow`, `Unknown` 중 하나이며 복합 의도는 첫 번째만 나온다. `intent_dmg`는 보정이 반영된 타격당 피해로, 공격이 아니면 `intent_hits`와 함께 `null`이다.
 
 ## 테이프와 엔진 버전
 

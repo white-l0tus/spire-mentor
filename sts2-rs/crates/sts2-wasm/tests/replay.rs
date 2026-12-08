@@ -425,6 +425,10 @@ fn ids_are_the_games() {
                 for e in list(&turn["events"]) {
                     check("card", &e["card"]);
                     check("potion", &e["potion"]);
+                    for c in list(&e["hand"]) {
+                        let id = c.as_str().expect("card").split('+').next();
+                        check("card", &json!(id));
+                    }
                 }
             }
         }
@@ -711,4 +715,105 @@ fn non_summary_scenes_have_deck_snapshot_and_consistent_diff() {
             }
         }
     }
+}
+
+#[test]
+fn combat_replays_emit_post_action_hand_and_powers() {
+    let mut hand_grew_after_play = 0usize;
+    let mut player_powers = std::collections::BTreeSet::<String>::new();
+    let mut enemy_powers = std::collections::BTreeSet::<String>::new();
+
+    let check_powers = |obj: &Value, sink: &mut std::collections::BTreeSet<String>, ctx: &str| {
+        if let Some(arr) = obj.get("powers") {
+            let list = arr
+                .as_array()
+                .unwrap_or_else(|| panic!("{ctx}: powers not array"));
+            assert!(!list.is_empty(), "{ctx}: empty powers must be omitted");
+            for p in list {
+                let id = p["id"].as_str().expect("power id");
+                let amt = p["amount"].as_i64().expect("power amount");
+                assert!(!id.is_empty(), "{ctx}: empty power id");
+                assert_eq!(id, id.to_ascii_uppercase(), "{ctx}: non-uppercase power {id}");
+                assert_ne!(amt, 0, "{ctx}: zero-amount power {id} must be omitted");
+                sink.insert(id.to_string());
+            }
+        }
+    };
+
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        for s in scenes(&doc).iter().filter(|s| fight_of(s).is_some()) {
+            let floor = s["floor"].as_u64().expect("floor");
+            let what = format!("{seed} floor {floor}");
+            let c = combat(seed, "FOOL", dread, &record["actions"], floor);
+            assert_eq!(c["error"], Value::Null, "{what}");
+            for t in list(&c["turns"]) {
+                let start = &t["start"];
+                check_powers(start, &mut player_powers, &format!("{what} start"));
+                for en in list(&start["enemies"]) {
+                    check_powers(&en, &mut enemy_powers, &format!("{what} start enemy"));
+                }
+                let mut prev_hand_len = start["hand"].as_array().expect("start hand").len();
+                for e in list(&t["events"]) {
+                    let act = e["action"].as_str().expect("action");
+                    if act == "end_turn" {
+                        assert!(e.get("hand").is_none(), "{what}: end_turn has hand");
+                        assert!(e.get("draw_count").is_none(), "{what}: end_turn has draw_count");
+                        assert!(
+                            e.get("discard_count").is_none(),
+                            "{what}: end_turn has discard_count"
+                        );
+                        assert!(e.get("powers").is_none(), "{what}: end_turn has powers");
+                        continue;
+                    }
+                    let hand = e["hand"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{what}: {act} missing hand"));
+                    assert!(e["draw_count"].is_u64(), "{what}: {act} missing draw_count");
+                    assert!(
+                        e["discard_count"].is_u64(),
+                        "{what}: {act} missing discard_count"
+                    );
+                    if act == "play_card" && hand.len() >= prev_hand_len {
+                        // Playing a card consumes 1 card from hand, so keeping or
+                        // increasing hand size proves cards were drawn or generated.
+                        hand_grew_after_play += 1;
+                    }
+                    prev_hand_len = hand.len();
+                    check_powers(&e, &mut player_powers, &format!("{what} {act}"));
+                    for en in list(&e["enemies"]) {
+                        check_powers(&en, &mut enemy_powers, &format!("{what} {act} enemy"));
+                    }
+                }
+                if !t["end"].is_null() {
+                    check_powers(&t["end"], &mut player_powers, &format!("{what} end"));
+                    for en in list(&t["end"]["enemies"]) {
+                        check_powers(&en, &mut enemy_powers, &format!("{what} end enemy"));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        hand_grew_after_play > 0,
+        "expected at least one play_card event that drew/generated cards into hand"
+    );
+    assert!(
+        !player_powers.is_empty(),
+        "expected active player powers across fixture fights"
+    );
+    assert!(
+        !enemy_powers.is_empty(),
+        "expected active enemy powers across fixture fights"
+    );
+    eprintln!(
+        "hand_grew_after_play={hand_grew_after_play}, player_powers({}): {:?}, enemy_powers({}): {:?}",
+        player_powers.len(),
+        player_powers.iter().take(15).collect::<Vec<_>>(),
+        enemy_powers.len(),
+        enemy_powers.iter().take(15).collect::<Vec<_>>(),
+    );
 }
