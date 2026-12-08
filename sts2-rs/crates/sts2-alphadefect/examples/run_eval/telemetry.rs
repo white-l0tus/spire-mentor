@@ -10,12 +10,17 @@
 //!   the Smiths taken (one Smith can upgrade more than one card).
 //! * `removed_cards`: cards removed in a shop room (the removal service, and a
 //!   removal picked there for a relic).
+//! * `smith_events` / `remove_events`: `smith_cards` / `removed_cards`, entry
+//!   for entry, as `{card, act, floor}`.
 //! * `shop_bought_relics`: relics bought in a shop room, or taken there by
 //!   Lord's Parasol. The Fake Merchant is an event, not a shop.
 //! * `events_seen`: events in the order first met; Neow, as an Ancient, is left
 //!   to `ancient_offers`.
 //!
 //! Ids are the engine's `SCREAMING_SNAKE` model ids, without upgrade marks.
+//! `act` and `floor` (in `card_offers` too) are 1-based and say where the
+//! choice was made; `floor` counts over the whole run, as the record's `floor`
+//! does.
 
 use fool_alphadefect_adapter::run::RunChoice;
 use serde_json::{json, Value};
@@ -25,8 +30,37 @@ use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::runstate::{RestSiteOption, RoomType};
 use sts2_core::RelicId;
 
+/// Where a choice was made, both 1-based.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct At {
+    act: u8,
+    /// The game's floor (the frame header's), not `total_floor`.
+    floor: u32,
+}
+
+fn at(rm: &RunManager) -> At {
+    let rs = &rm.run_state;
+    let floor = rs.total_floor + i32::from(rs.act_index) - i32::from(rm.awaiting_ancient_entry());
+    At {
+        act: rs.act_index,
+        floor: floor.max(0) as u32,
+    }
+}
+
+/// A card upgraded by a Smith, or removed in a shop.
+struct CardEvent {
+    card: &'static str,
+    at: At,
+}
+
+fn events(list: &[CardEvent]) -> Vec<Value> {
+    list.iter()
+        .map(|e| json!({"card": e.card, "act": e.at.act, "floor": e.at.floor}))
+        .collect()
+}
+
 struct CardOffer {
-    floor: i32,
+    at: At,
     cards: Vec<&'static str>,
     picked: Option<&'static str>,
 }
@@ -37,6 +71,7 @@ type Deck = Vec<(CardId, u32)>;
 /// What [`Telemetry::after`] compares the run with after the step.
 #[derive(Default)]
 struct Before {
+    at: At,
     smith: Option<Deck>,
     removal: Option<Deck>,
     parasol_relics: Option<Vec<RelicId>>,
@@ -50,6 +85,8 @@ pub struct Telemetry {
     ancient_offers: Vec<(Vec<&'static str>, Option<&'static str>)>,
     smith_cards: Vec<&'static str>,
     removed_cards: Vec<&'static str>,
+    smith_events: Vec<CardEvent>,
+    remove_events: Vec<CardEvent>,
     shop_bought_relics: Vec<&'static str>,
     events_seen: Vec<String>,
     rest_count: usize,
@@ -116,7 +153,10 @@ impl Telemetry {
     /// `choice` (the engine's `action`, when it has one) is about to be taken.
     pub fn before(&mut self, rm: &RunManager, choice: &RunChoice, action: Option<&RunAction>) {
         let rs = &rm.run_state;
-        let mut b = Before::default();
+        let mut b = Before {
+            at: at(rm),
+            ..Before::default()
+        };
         match choice {
             RunChoice::CardPick(i) => self.card_offer(rm, Some(*i)),
             RunChoice::CardSkip | RunChoice::CardReroll | RunChoice::CardSacrifice => {
@@ -192,7 +232,9 @@ impl Telemetry {
             let mut any = false;
             for ((id, was), (now_id, now)) in old.into_iter().zip(deck(rm)) {
                 if id == now_id && now > was {
-                    self.smith_cards.push(id.to_python_name());
+                    let card = id.to_python_name();
+                    self.smith_cards.push(card);
+                    self.smith_events.push(CardEvent { card, at: b.at });
                     any = true;
                 }
             }
@@ -208,7 +250,11 @@ impl Telemetry {
                     Some(i) => {
                         left.swap_remove(i);
                     }
-                    None => self.removed_cards.push(id.to_python_name()),
+                    None => {
+                        let card = id.to_python_name();
+                        self.removed_cards.push(card);
+                        self.remove_events.push(CardEvent { card, at: b.at });
+                    }
                 }
             }
         }
@@ -236,30 +282,29 @@ impl Telemetry {
             .map(|c| c.to_python_name())
             .collect();
         let picked = pick.and_then(|i| cards.get(i).copied());
-        let floor = rm.run_state.total_floor;
+        let at = at(rm);
         // A skipped reward can be opened again from the reward screen: one offer.
         match self.card_offers.last_mut() {
-            Some(o) if o.floor == floor && o.picked.is_none() && o.cards == cards => {
+            Some(o) if o.at == at && o.picked.is_none() && o.cards == cards => {
                 o.picked = picked;
             }
-            _ => self.card_offers.push(CardOffer {
-                floor,
-                cards,
-                picked,
-            }),
+            _ => self.card_offers.push(CardOffer { at, cards, picked }),
         }
     }
 
     pub fn to_value(&self, rm: &RunManager, elites_visited: usize) -> Value {
         json!({
             "card_offers": self.card_offers.iter()
-                .map(|o| json!({"cards": o.cards, "picked": o.picked}))
+                .map(|o| json!({"cards": o.cards, "picked": o.picked,
+                                "act": o.at.act, "floor": o.at.floor}))
                 .collect::<Vec<_>>(),
             "ancient_offers": self.ancient_offers.iter()
                 .map(|(offered, picked)| json!({"offered": offered, "picked": picked}))
                 .collect::<Vec<_>>(),
             "smith_cards": self.smith_cards,
             "removed_cards": self.removed_cards,
+            "smith_events": events(&self.smith_events),
+            "remove_events": events(&self.remove_events),
             "shop_bought_relics": self.shop_bought_relics,
             "events_seen": self.events_seen,
             "relics": rm.run_state.relics.iter().map(|r| r.to_python_name()).collect::<Vec<_>>(),
@@ -316,6 +361,24 @@ mod tests {
                     assert!(offered.contains(&o["picked"]), "{o}");
                 }
                 assert!(list("smith_cards").len() >= t["smith_count"].as_u64().unwrap() as usize);
+                for (events, cards) in [
+                    ("smith_events", "smith_cards"),
+                    ("remove_events", "removed_cards"),
+                ] {
+                    let names: Vec<Value> =
+                        list(events).iter().map(|e| e["card"].clone()).collect();
+                    assert_eq!(names, list(cards), "run {n}: {events}");
+                }
+                for k in ["card_offers", "smith_events", "remove_events"] {
+                    let mut last = (1, 1);
+                    for e in list(k) {
+                        let act = e["act"].as_u64().expect("act");
+                        let floor = e["floor"].as_u64().expect("floor");
+                        assert!((1..=3).contains(&act), "{k}: {e}");
+                        assert!(act >= last.0 && floor >= last.1, "{k}: {e} after {last:?}");
+                        last = (act, floor);
+                    }
+                }
                 for (i, k) in [
                     "card_offers",
                     "smith_cards",
@@ -376,6 +439,14 @@ mod tests {
             }
             if let Some(t) = &mut tel {
                 t.at_decision(&rm);
+                // The frame's act is 0-based.
+                let h = &f.frame.header;
+                let here = at(&rm);
+                assert_eq!(
+                    (i32::from(here.act), here.floor as i32),
+                    (h[6] + 1, h[7]),
+                    "run {n}"
+                );
             }
             x ^= x << 13;
             x ^= x >> 7;
