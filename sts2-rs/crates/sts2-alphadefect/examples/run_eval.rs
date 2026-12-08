@@ -53,6 +53,11 @@
 //! Ancient offers with the picks, smithed, removed and bought items, events,
 //! final relics, room counts; see `run_eval/telemetry.rs`).
 //!
+//! `--record-actions`: each run's record gets its `actions` tape, the
+//! candidate index of every step (`Host::step`'s argument), which
+//! `sts2-wasm`'s `replay_run_json` replays, and the `engine` source hashes
+//! it holds for.
+//!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
 //! turn plan on the host's own run) and the draw-first rule checks it
@@ -206,6 +211,8 @@ struct Args {
     game_mode: GameMode,
     /// `--telemetry`: the record's `telemetry` object.
     telemetry: bool,
+    /// `--record-actions`: the record's `actions` tape.
+    record_actions: bool,
     /// `--ooc-search`: the out-of-combat lookahead and its settings.
     ooc: Option<ooc_search::Cfg>,
 }
@@ -219,7 +226,7 @@ fn usage() -> ! {
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [--telemetry] [-v] \
+         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -280,6 +287,7 @@ fn parse_from(v: Vec<String>) -> Args {
         },
         game_mode: GameMode::Standard,
         telemetry: false,
+        record_actions: false,
         ooc: None,
     };
     let mut ooc = ooc_search::Cfg::default();
@@ -507,6 +515,11 @@ fn parse_from(v: Vec<String>) -> Args {
             }
             "--telemetry" => {
                 a.telemetry = true;
+                i += 1;
+                continue;
+            }
+            "--record-actions" => {
+                a.record_actions = true;
                 i += 1;
                 continue;
             }
@@ -887,6 +900,7 @@ fn play_run(
     let mut tm = Laps::new(model);
     let mut ooc_tally = ooc_search::Tally::default();
     let mut tel = args.telemetry.then(telemetry::Telemetry::default);
+    let mut tape: Vec<usize> = Vec::new();
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
@@ -1333,6 +1347,7 @@ fn play_run(
             t.after(&rm);
         }
         stepped = true;
+        tape.push(act);
         tm.lap(model, "step");
         steps += 1;
         if steps >= args.max_steps {
@@ -1500,6 +1515,11 @@ fn play_run(
     if let Some(t) = &tel {
         let elites = fights.iter().filter(|f| f.room == "Elite").count();
         record["telemetry"] = t.to_value(&rm, elites);
+    }
+    if args.record_actions {
+        record["actions"] = json!(tape);
+        record["engine"] =
+            json!({"core": sts2_core::SRC_HASH, "content": sts2_content::SRC_HASH});
     }
     record
 }
