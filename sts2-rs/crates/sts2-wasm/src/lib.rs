@@ -1,7 +1,8 @@
 //! In-browser run replay for sts2bench.com: replays an action tape on the
-//! engine and returns a `SceneReplay v1` JSON document (`README.md` has the
-//! action format and the schema).
+//! engine and returns a `SceneReplay v1` JSON document, or one fight of it as
+//! `CombatReplay v1` (`README.md` has the action format and the schemas).
 
+mod combat;
 pub mod replay;
 mod scene;
 pub mod verify;
@@ -28,4 +29,21 @@ pub fn replay_run_json(seed: &str, character: &str, dread: bool, actions_json: &
     #[cfg(target_arch = "wasm32")]
     console_error_panic_hook::set_once();
     replay::replay(seed, character, dread, actions_json).to_string()
+}
+
+/// Replay as [`replay_run_json`] does, up to the end of the fight on
+/// `target_floor` (the scenes' `floor`), and return that fight turn by turn as
+/// compact `CombatReplay v1` JSON. A floor without a fight, and any other
+/// failure, is reported in its `error` field.
+#[wasm_bindgen]
+pub fn replay_combat_json(
+    seed: &str,
+    character: &str,
+    dread: bool,
+    actions_json: &str,
+    target_floor: u32,
+) -> String {
+    #[cfg(target_arch = "wasm32")]
+    console_error_panic_hook::set_once();
+    replay::replay_combat(seed, character, dread, actions_json, target_floor).to_string()
 }

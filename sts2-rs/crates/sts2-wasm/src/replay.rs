@@ -12,9 +12,11 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sts2_core::potions::CharacterId;
 use sts2_core::run_manager::{ActionResult, Phase, RunAction, RunManager};
-use sts2_core::{GameMode, GameVersion};
+use sts2_core::runstate::RoomType;
+use sts2_core::{GameMode, GameVersion, RelicId};
 use sts2_wire::emit::run_action_to_value;
 
+use crate::combat::{self, Recorder};
 use crate::scene;
 use crate::telemetry::Telemetry;
 
@@ -231,10 +233,9 @@ fn character_id(name: &str) -> Option<CharacterId> {
     })
 }
 
-/// Give the last scene its `deck_diff` against the run's deck now, which is
+/// Give the last scene its `deck_diff` against the deck `now`, which is
 /// returned.
-fn close_scene(scenes: &mut [Value], before: &scene::Deck, rm: &RunManager) -> scene::Deck {
-    let now = scene::deck(rm);
+fn close_scene(scenes: &mut [Value], before: &scene::Deck, now: scene::Deck) -> scene::Deck {
     if let Some(last) = scenes.last_mut() {
         if let Some(diff) = scene::deck_diff(before, &now) {
             last["deck_diff"] = diff;
@@ -243,8 +244,56 @@ fn close_scene(scenes: &mut [Value], before: &scene::Deck, rm: &RunManager) -> s
     now
 }
 
+/// The Treasure room the run is in, whose scene is still to be filled in.
+struct Chest {
+    scene: usize,
+    relics: Vec<RelicId>,
+    gold: i32,
+}
+
+impl Chest {
+    fn close(self, scenes: &mut [Value], rm: &RunManager) {
+        scene::treasure_left(&mut scenes[self.scene], rm, &self.relics, self.gold);
+    }
+}
+
+/// Write the outcome of the fight whose scene is at `at`.
+fn close_fight(scenes: &mut [Value], at: usize, won: bool) {
+    let s = &mut scenes[at];
+    let screen = if s["screen"] == "boss" {
+        "boss"
+    } else {
+        "combat"
+    };
+    s[screen]["won"] = json!(won);
+}
+
 /// The `SceneReplay v1` document of a tape.
 pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> Value {
+    drive(seed, character, dread, actions_json, None)
+}
+
+/// The `CombatReplay v1` document of the fight on `target_floor`.
+pub fn replay_combat(
+    seed: &str,
+    character: &str,
+    dread: bool,
+    actions_json: &str,
+    target_floor: u32,
+) -> Value {
+    let rec = Recorder::new(target_floor);
+    drive(seed, character, dread, actions_json, Some(rec))
+}
+
+/// The one loop behind both documents. With a recorder it builds no scenes
+/// and stops once the recorder is done.
+fn drive(
+    seed: &str,
+    character: &str,
+    dread: bool,
+    actions_json: &str,
+    mut rec: Option<Recorder>,
+) -> Value {
     let mut doc = json!({
         "format": "SceneReplay",
         "v": 1,
@@ -259,16 +308,25 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
         "steps": 0,
         "scenes": [],
     });
-    let fail = |mut doc: Value, error: String| {
+    if rec.is_some() {
+        doc["format"] = json!("CombatReplay");
+        for k in ["status", "steps", "scenes"] {
+            doc.as_object_mut().map(|o| o.remove(k));
+        }
+    }
+    let fail = |mut doc: Value, error: String, rec: Option<Recorder>| {
         doc["error"] = json!(error);
-        doc
+        match rec {
+            Some(rec) => rec.into_document(doc, None),
+            None => doc,
+        }
     };
     let Some(cid) = character_id(character) else {
-        return fail(doc, format!("unknown character {character:?}"));
+        return fail(doc, format!("unknown character {character:?}"), rec);
     };
     let tape: Vec<Act> = match serde_json::from_str(actions_json) {
         Ok(t) => t,
-        Err(e) => return fail(doc, format!("actions: {e}")),
+        Err(e) => return fail(doc, format!("actions: {e}"), rec),
     };
     let mode = if dread {
         GameMode::Dread
@@ -278,7 +336,7 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
     let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
     let (mut driver, mut rm) = match Driver::new_run(seed, cid, mode) {
         Ok(x) => x,
-        Err(e) => return fail(doc, e),
+        Err(e) => return fail(doc, e, rec),
     };
 
     let mut scenes: Vec<Value> = Vec::new();
@@ -291,6 +349,9 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
     let mut in_fight = false;
     // The encounter of the fight last entered, and its floor.
     let mut fight: Option<(&'static str, i32)> = None;
+    // Where the scene of the fight under way is.
+    let mut fight_scene: Option<usize> = None;
+    let mut chest: Option<Chest> = None;
     let (status, error) = loop {
         let pos = match driver.observe(&mut rm, steps > 0) {
             Ok(p) => p,
@@ -304,6 +365,17 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
         if new_fight {
             fight = sts2_wire::emit::run_manager::combat_encounter_id(&rm)
                 .map(|id| (id, rm.run_state.total_floor));
+        }
+        if !fighting {
+            if let Some(at) = fight_scene.take() {
+                close_fight(&mut scenes, at, !combat::died(&rm));
+            }
+        }
+        if let Some(rec) = &mut rec {
+            rec.at_decision(&rm, new_fight, fighting);
+            if rec.done() {
+                break ("incomplete", None);
+            }
         }
         if pos.over {
             let left = tape_iter.len();
@@ -320,7 +392,10 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
                 ("defeat", None)
             };
         }
-        let mut scene = scene::decision(&rm, &driver, &pos, new_fight);
+        let mut scene = match rec {
+            Some(_) => None,
+            None => scene::decision(&rm, &driver, &pos, new_fight),
+        };
         let next = tape_iter
             .next()
             .map(|act| (act, driver.resolve(act, pos.n)));
@@ -329,8 +404,11 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
                 json!({"index": i, "action": driver.actions().get(*i).map(run_action_to_value)});
         }
         if let Some(mut s) = scene {
-            deck = close_scene(&mut scenes, &deck, &rm);
+            deck = close_scene(&mut scenes, &deck, scene::deck(&rm));
             s["step"] = json!(steps);
+            if new_fight {
+                fight_scene = Some(scenes.len());
+            }
             scenes.push(s);
         }
         let i = match next {
@@ -341,20 +419,72 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
         // The telemetry reads the host's candidate only for its offer lists,
         // which the summary does not use; the engine driver has none.
         let choice = pos.choices.get(i).unwrap_or(&RunChoice::RewardLeave);
-        tel.before(&rm, choice, driver.actions().get(i));
+        let action = driver.actions().get(i).copied();
+        tel.before(&rm, choice, action.as_ref());
+        if let Some(rec) = &mut rec {
+            rec.before_step(&rm, action.as_ref());
+        }
+        // A map move may open a chest, so the room it enters is shown as the
+        // run was before it.
+        let moving = rec.is_none() && matches!(action, Some(RunAction::Move { .. }));
+        let before = moving.then(|| {
+            if let Some(chest) = chest.take() {
+                chest.close(&mut scenes, &rm);
+            }
+            let owned = (rm.run_state.relics.to_vec(), rm.run_state.gold);
+            let floor = scene::floor(&rm);
+            (scene::treasure(&rm), scene::deck(&rm), owned, floor)
+        });
         if let Err(e) = driver.step(&mut rm, i) {
             break ("error", Some(format!("step {steps}: {e}")));
         }
         tel.after(&rm);
+        if let Some((mut s, deck_before, (relics, gold), floor)) = before {
+            let entered = rm
+                .run_state
+                .current_room
+                .is_some_and(|r| r.room_type == RoomType::Treasure);
+            if entered && scene::floor(&rm) != floor {
+                scene::treasure_entered(&mut s, &rm);
+                s["step"] = json!(steps);
+                deck = close_scene(&mut scenes, &deck, deck_before);
+                chest = Some(Chest {
+                    scene: scenes.len(),
+                    relics,
+                    gold,
+                });
+                scenes.push(s);
+            }
+        }
         steps += 1;
+        if let Some(rec) = &mut rec {
+            rec.after_step(&rm);
+            if rec.done() {
+                break ("incomplete", None);
+            }
+        }
     };
+
+    if let Some(rec) = rec {
+        doc["error"] = json!(error);
+        return rec.into_document(doc, Some(&rm));
+    }
+    if let Some(chest) = chest {
+        chest.close(&mut scenes, &rm);
+    }
+    // A tape that ends in a fight leaves its outcome open.
+    if let Some(at) = fight_scene {
+        if rm.phase() != Phase::Combat {
+            close_fight(&mut scenes, at, !combat::died(&rm));
+        }
+    }
 
     let death = fight
         .filter(|(_, floor)| status == "defeat" && *floor == rm.run_state.total_floor)
         .map(|(id, _)| id);
     let mut summary = scene::summary(&rm, status, &tel.to_value(&rm, 0), death);
     summary["step"] = json!(steps);
-    close_scene(&mut scenes, &deck, &rm);
+    close_scene(&mut scenes, &deck, scene::deck(&rm));
     scenes.push(summary);
     doc["status"] = json!(status);
     doc["error"] = json!(error);

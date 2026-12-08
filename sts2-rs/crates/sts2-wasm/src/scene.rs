@@ -10,6 +10,7 @@ use fool_alphadefect_adapter::run::RunChoice;
 use serde_json::{json, Value};
 use sts2_core::cards::Card;
 use sts2_core::events::{EventId, EventVar};
+use sts2_core::monsters::MonsterKind;
 use sts2_core::potions::PotionKind;
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::runstate::{RestSiteOption, RunState};
@@ -18,7 +19,7 @@ use sts2_core::RelicId;
 use crate::replay::{Driver, Position};
 
 /// The game's id for the engine's name in vocabulary category `cat`.
-fn game_id(cat: &'static str, name: &str) -> String {
+pub(crate) fn game_id(cat: &'static str, name: &str) -> String {
     // An exact key first: the fallback ignores suffixes such as `_CARD`.
     if vocab::id_quiet(&format!("{cat}.{name}")) != vocab::UNKNOWN {
         return name.to_string();
@@ -47,8 +48,17 @@ fn relic_id(r: RelicId) -> String {
     game_id("RELIC", r.to_python_name())
 }
 
-fn potion_id(p: PotionKind) -> String {
+pub(crate) fn potion_id(p: PotionKind) -> String {
     game_id("POTION", p.python_name())
+}
+
+/// The Decimillipede's three segments share one name in the game's table.
+pub(crate) fn monster_id(m: MonsterKind) -> String {
+    let id = game_id("MONSTER", m.python_name());
+    if id.starts_with("DECIMILLIPEDE_SEGMENT") {
+        return "DECIMILLIPEDE_SEGMENT".into();
+    }
+    id
 }
 
 fn card(c: &Card) -> Value {
@@ -76,16 +86,20 @@ pub fn deck(rm: &RunManager) -> Deck {
     deck
 }
 
+/// A card id with its upgrade level: `ID`, `ID+`, `ID+2`.
+pub(crate) fn levelled(id: &str, level: u8) -> String {
+    match level {
+        0 => id.to_string(),
+        1 => format!("{id}+"),
+        n => format!("{id}+{n}"),
+    }
+}
+
 /// What turns `before` into `after`, or `None` if nothing does. Per card id,
 /// copies at the same level cancel; a leftover copy that can pair with a
 /// leftover higher one is `upgraded` (the bare id), and the rest are `added`
 /// or `removed` (`ID`, `ID+`, `ID+2`). Empty lists are left out.
 pub fn deck_diff(before: &Deck, after: &Deck) -> Option<Value> {
-    let name = |id: &str, level: u8| match level {
-        0 => id.to_string(),
-        1 => format!("{id}+"),
-        n => format!("{id}+{n}"),
-    };
     let (mut added, mut removed, mut upgraded) = (Vec::new(), Vec::new(), Vec::new());
     let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for id in ids {
@@ -104,10 +118,10 @@ pub fn deck_diff(before: &Deck, after: &Deck) -> Option<Value> {
                 old.remove(0);
                 upgraded.push(id.clone());
             } else {
-                added.push(name(id, level));
+                added.push(levelled(id, level));
             }
         }
-        removed.extend(old.into_iter().map(|level| name(id, level)));
+        removed.extend(old.into_iter().map(|level| levelled(id, level)));
     }
     let diff: serde_json::Map<String, Value> = [
         ("added", added),
@@ -255,7 +269,45 @@ fn scene(rm: &RunManager, screen: &str, payload: Value) -> Value {
     v
 }
 
-/// The snapshot before this decision, if it is one the replay shows: a boss
+/// A Treasure room's scene, taken before the move into it (the chest is
+/// opened by that move). [`treasure_entered`] moves it to the room and
+/// [`treasure_left`] fills in what the chest gave.
+pub fn treasure(rm: &RunManager) -> Value {
+    scene(
+        rm,
+        "treasure",
+        json!({"relics_gained": [], "gold_gained": 0}),
+    )
+}
+
+pub fn treasure_entered(s: &mut Value, rm: &RunManager) {
+    let now = base(rm, "treasure");
+    for k in ["floor", "act", "act_id"] {
+        s[k] = now[k].clone();
+    }
+    s["room"] = json!("Treasure");
+}
+
+/// The relics and gold the run has now beyond `relics` and `gold`.
+pub fn treasure_left(s: &mut Value, rm: &RunManager, relics: &[RelicId], gold: i32) {
+    let mut had = relics.to_vec();
+    let gained: Vec<String> = rm
+        .run_state
+        .relics
+        .iter()
+        .filter(|&&r| match had.iter().position(|&x| x == r) {
+            Some(i) => {
+                had.swap_remove(i);
+                false
+            }
+            None => true,
+        })
+        .map(|&r| relic_id(r))
+        .collect();
+    s["treasure"] = json!({"relics_gained": gained, "gold_gained": rm.run_state.gold - gold});
+}
+
+/// The snapshot before this decision, if it is one the replay shows: a
 /// fight's first decision, an Ancient, a card reward, a shop, a rest site or
 /// an event.
 pub fn decision(
@@ -270,7 +322,10 @@ pub fn decision(
     }
     let rs = &rm.run_state;
     if let Some(c) = live_combat(rm) {
-        return (new_fight && c.is_boss).then(|| scene(rm, "boss", boss(rm, c)));
+        return new_fight.then(|| {
+            let screen = if c.is_boss { "boss" } else { "combat" };
+            scene(rm, screen, fight(rm, c))
+        });
     }
     let actions = driver.actions();
     let has = |f: fn(&RunAction) -> bool| actions.iter().any(f);
@@ -312,7 +367,8 @@ pub fn decision(
     }
 }
 
-fn boss(rm: &RunManager, c: &sts2_core::CombatState) -> Value {
+/// A fight as it starts. `won` is filled in when it ends.
+fn fight(rm: &RunManager, c: &sts2_core::CombatState) -> Value {
     let rs = &rm.run_state;
     let encounter = sts2_wire::emit::run_manager::combat_encounter_id(rm);
     let second = rs
@@ -326,7 +382,7 @@ fn boss(rm: &RunManager, c: &sts2_core::CombatState) -> Value {
         .filter_map(|u| c.creatures.iter().find(|e| e.id == u.0))
         .map(|e| {
             json!({
-                "id": e.species.map(|k| game_id("MONSTER", k.python_name())),
+                "id": e.species.map(monster_id),
                 "hp": e.current_hp,
                 "max_hp": e.max_hp,
             })
@@ -334,12 +390,16 @@ fn boss(rm: &RunManager, c: &sts2_core::CombatState) -> Value {
         .collect();
     // The HUD's HP already has the start-of-combat heals; the run's is the HP
     // the room was entered with (`run_eval`'s `hp0`).
-    json!({
+    let mut v = json!({
         "encounter": encounter,
-        "second": second,
+        "won": null,
         "entry_hp": rs.current_hp,
         "enemies": enemies,
-    })
+    });
+    if c.is_boss {
+        v["second"] = json!(second);
+    }
+    v
 }
 
 fn card_reward(rm: &RunManager) -> Value {

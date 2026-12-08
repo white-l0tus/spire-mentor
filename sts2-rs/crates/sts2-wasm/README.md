@@ -1,14 +1,17 @@
 # sts2-wasm
 
-sts2bench.com의 브라우저 내 리플레이용 WebAssembly 크레이트다. 시드와 행동 테이프를 받아 엔진에서 런을 다시 진행하고 `SceneReplay v1` JSON을 돌려준다.
+sts2bench.com의 브라우저 내 리플레이용 WebAssembly 크레이트다. 시드와 행동 테이프를 받아 엔진에서 런을 다시 진행하고 `SceneReplay v1` JSON을 돌려준다. 한 층의 전투만 턴 단위로 보려면 `replay_combat_json`을 쓴다(`CombatReplay v1`).
 
 ```ts
-import init, { replay_run_json } from "./pkg/sts2_wasm.js";
+import init, { replay_run_json, replay_combat_json } from "./pkg/sts2_wasm.js";
 await init();
 const doc = JSON.parse(replay_run_json(seed, "FOOL", dread, JSON.stringify(actions)));
+const fight = JSON.parse(replay_combat_json(seed, "FOOL", dread, JSON.stringify(actions), 17));
 ```
 
 `replay_run_json(seed: string, character: string, dread: boolean, actions_json: string): string`
+
+`replay_combat_json(seed: string, character: string, dread: boolean, actions_json: string, target_floor: number): string`
 
 - 항상 승천 10, 게임 버전 v0.114.0.
 - `character`: `FOOL`, `IRONCLAD`, `SILENT`, `DEFECT`, `REGENT`, `NECROBINDER`.
@@ -63,7 +66,9 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
 | `shop` | 상점의 결정마다 | `cards[{id, upgraded, price, colorless, sale}]`(`shop_buy_card`의 idx 순서), `relics[{id, price}]`, `potions[{id, price}]`, `removal_price`, `removal_used`. 팔린 항목은 `price: null` |
 | `rest` | 휴식 장소 선택 | `options[{id, enabled}]`, `heal` |
 | `event` | 이벤트 선택지마다 | `id`, `page`, `options[{key, label, enabled, vars?}]` |
-| `boss` | 보스전 첫 결정 | `encounter`, `second`, `entry_hp`, `enemies[{id, hp, max_hp}]` |
+| `boss` | 보스전 첫 결정 | `encounter`, `won`, `second`, `entry_hp`, `enemies[{id, hp, max_hp}]` |
+| `combat` | 보스가 아닌 모든 전투(일반·엘리트·이벤트)의 첫 결정 | `encounter`, `won`, `entry_hp`, `enemies[{id, hp, max_hp}]` |
+| `treasure` | 보물 방 진입 | `relics_gained[]`, `gold_gained` |
 | `summary` | 항상 마지막 | `result`, `death`(패배한 전투의 encounter), `deck`, `relics`, `smith_cards`, `removed_cards` |
 
 해석 시 주의:
@@ -72,7 +77,32 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
 - `act`는 1부터지만 `run_eval` 레코드의 `act`는 0부터다. `floor`는 둘이 같다.
 - 보스의 `hp`는 전투 시작 회복이 반영된 화면 값이고, `entry_hp`가 `run_eval`의 `hp0`다.
 - `smith_cards`는 휴식 장소 제련으로 강화한 카드, `removed_cards`는 **상점 방에서** 제거한 카드만 센다(`run_eval --telemetry`와 같은 정의).
-- 카드 묶음·"1장 고르기" 화면, 보상·보물·지도·덱 선택 화면은 scene을 만들지 않는다.
+- `won`: 전투가 끝난 뒤의 결과. 테이프가 전투 중에 끝나면 `null`이다. 첫 결정 전에 끝나는 전투는 scene이 없다.
+- `treasure` scene은 결정이 아니므로 `choice`가 없다. HUD와 `step`은 상자를 여는 **지도 이동 직전**이고, `floor`·`act`·`room`은 보물 방의 것이다. `room`은 다른 scene과 달리 `"Treasure"`(대문자 시작)다. `relics_gained`·`gold_gained`는 그 이동부터 다음 지도 이동까지의 증가분이라, 상자 외에 방 진입 효과와 퀘스트 보상 골드(전리품 지도 등)도 포함한다. 유물을 거절하면 목록이 비어 있다.
+- 카드 묶음·"1장 고르기" 화면, 보상·지도·덱 선택 화면은 scene을 만들지 않는다.
+
+## CombatReplay v1
+
+`target_floor`(scene의 `floor`)에서 처음 벌어진 전투를 같은 루프로 재생하고, 그 전투가 끝나면 멈춘다. 일반·엘리트·보스·이벤트 전투 모두 가능하다.
+
+최상위: `format: "CombatReplay"`, `v: 1`, `seed`, `character`, `dread`, `ascension`, `game_version`, `engine`, `error`, `floor`, `act`, `room`(`Monster` / `Elite` / `Boss` / `Event`), `encounter`, `won`, `turns[]`.
+
+- `error`: 입력 오류, 테이프 불일치, `no combat on floor N`. 이때 `turns`는 거기까지의 것만 담긴다.
+- `won`: 테이프가 전투 중에 끝나면 `null`.
+
+`turns[]`: `{turn, start, events[], end}`.
+
+- `start`: `hp`, `max_hp`, `block`, `energy`, `max_energy`, `hand[]`, `draw_count`, `discard_count`, `exhaust_count`, `enemies[]`. 턴 시작 선택(도구 상자 등)이 있으면 선택을 마친 뒤의 상태다.
+- `hand`의 카드는 `deck_diff`처럼 `ID`, `ID+`, `ID+2`로 쓴다.
+- `events[]`: 결정 1개당 1개.
+  - `play_card`: `card`(접미사 없음), `upgraded`, `target`
+  - `drink_potion`: `potion`, `target`
+  - `choose`: 전투 중 선택. `card`(`null`은 건너뛰기·확정), `upgraded`. 여러 장을 한 번에 고르는 행동은 `cards[]`
+  - `end_turn`: 다른 필드 없음
+  - `end_turn` 외에는 행동 **직후**의 `hp`, `block`, `energy`, `enemies[]`가 붙는다
+- `target`은 행동 **직전** `enemies` 배열의 인덱스(없으면 `null`).
+- `end`: `hp`, `block`, `enemies[]`. 턴이 넘어간 첫 시점이므로 적의 행동뿐 아니라 다음 턴 시작 효과까지 반영되고, `intent`는 다음 턴의 것이다.
+- `enemies[]`: `{id, hp, max_hp, block, intent, intent_dmg, intent_hits}`. 죽은 적도 `hp: 0`으로 남는다. `intent`는 `Attack`, `Defend`, `Buff`, `Debuff`, `DebuffStrong`, `StatusCard`, `Summon`, `Heal`, `Sleep`, `Stun`, `Escape`, `DeathBlow`, `Unknown` 중 하나이며 복합 의도는 첫 번째만 나온다. `intent_dmg`는 보정이 반영된 타격당 피해로, 공격이 아니면 `intent_hits`와 함께 `null`이다.
 
 ## 테이프와 엔진 버전
 

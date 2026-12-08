@@ -10,8 +10,8 @@ use sts2_core::potions::CharacterId;
 use sts2_core::run_manager::{Phase, RunManager};
 use sts2_core::{GameMode, GameVersion};
 use sts2_wasm::replay::Driver;
-use sts2_wasm::replay_run_json;
 use sts2_wasm::verify::check_record;
+use sts2_wasm::{replay_combat_json, replay_run_json};
 
 const FIXTURES: [(&str, bool); 2] = [
     (include_str!("fixtures/fool_standard_win.json"), false),
@@ -30,6 +30,22 @@ const CHARACTERS: [(&str, CharacterId); 6] = [
 fn replay(seed: &str, character: &str, dread: bool, tape: &Value) -> Value {
     let text = replay_run_json(seed, character, dread, &tape.to_string());
     serde_json::from_str(&text).expect("a JSON document")
+}
+
+fn combat(seed: &str, character: &str, dread: bool, tape: &Value, floor: u64) -> Value {
+    let floor = u32::try_from(floor).expect("floor");
+    let text = replay_combat_json(seed, character, dread, &tape.to_string(), floor);
+    serde_json::from_str(&text).expect("a JSON document")
+}
+
+fn list(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+/// A fight's scene and its payload.
+fn fight_of(scene: &Value) -> Option<&Value> {
+    let screen = scene["screen"].as_str()?;
+    matches!(screen, "combat" | "boss").then(|| &scene[screen])
 }
 
 fn scenes(doc: &Value) -> &[Value] {
@@ -125,6 +141,8 @@ fn real_runs_replay_as_run_eval_recorded_them() {
             "rest",
             "event",
             "boss",
+            "combat",
+            "treasure",
             "summary",
         ] {
             assert!(
@@ -157,33 +175,42 @@ fn every_scene_shows_the_runs_hud() {
     }
 }
 
+/// A run of random decisions, as [`drive`] returns it.
+fn random_run(
+    seed: &str,
+    character: CharacterId,
+    dread: bool,
+    n: u64,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    drive(seed, character, dread, 600, |_, count, d| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // Play cards more often than not, so that fights are won.
+        let plays: Vec<usize> = d
+            .actions()
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| {
+                *i < count && matches!(a, sts2_core::run_manager::RunAction::PlayCard { .. })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        Some(match plays.get((x >> 8) as usize % plays.len().max(1)) {
+            Some(&i) if !x.is_multiple_of(8) => i,
+            _ => (x >> 8) as usize % count,
+        })
+    })
+}
+
 #[test]
 fn every_character_replays_in_both_modes() {
     for (name, character) in CHARACTERS {
         for dread in [false, true] {
             for n in 0..3u64 {
                 let seed = format!("WASM{n}");
-                let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-                let (tape, keys, huds) = drive(&seed, character, dread, 600, |_, count, d| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
-                    // Play cards more often than not, so that fights are won.
-                    let plays: Vec<usize> = d
-                        .actions()
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, a)| {
-                            *i < count
-                                && matches!(a, sts2_core::run_manager::RunAction::PlayCard { .. })
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    Some(match plays.get((x >> 8) as usize % plays.len().max(1)) {
-                        Some(&i) if !x.is_multiple_of(8) => i,
-                        _ => (x >> 8) as usize % count,
-                    })
-                });
+                let (tape, keys, huds) = random_run(&seed, character, dread, n);
                 let doc = replay(&seed, name, dread, &json!(tape));
                 let what = format!("{name} {seed} dread={dread}: {}", doc["error"]);
                 assert!(
@@ -308,7 +335,6 @@ fn ids_are_the_games() {
             }
         }
     };
-    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     for (text, dread) in FIXTURES {
         let record: Value = serde_json::from_str(text).expect("fixture");
         let doc = replay(
@@ -342,10 +368,15 @@ fn ids_are_the_games() {
             }
             check("ancient", &s["ancient"]["id"]);
             check("event", &s["event"]["id"]);
-            check("encounter", &s["boss"]["encounter"]);
-            list(&s["boss"]["enemies"])
+            for k in ["boss", "combat"] {
+                check("encounter", &s[k]["encounter"]);
+                list(&s[k]["enemies"])
+                    .iter()
+                    .for_each(|e| check("monster", &e["id"]));
+            }
+            list(&s["treasure"]["relics_gained"])
                 .iter()
-                .for_each(|e| check("monster", &e["id"]));
+                .for_each(|r| check("relic", r));
             list(&s["shop"]["relics"])
                 .iter()
                 .for_each(|r| check("relic", &r["id"]));
@@ -359,6 +390,241 @@ fn ids_are_the_games() {
                 list(&s["summary"][k]).iter().for_each(|c| check("card", c));
             }
         }
+        let seed = record["seed"].as_str().expect("seed");
+        for floor in scenes(&doc)
+            .iter()
+            .filter(|s| fight_of(s).is_some())
+            .filter_map(|s| s["floor"].as_u64())
+        {
+            for turn in list(&combat(seed, "FOOL", dread, &record["actions"], floor)["turns"]) {
+                for c in list(&turn["start"]["hand"]) {
+                    let id = c.as_str().expect("card").split('+').next();
+                    check("card", &json!(id));
+                }
+                list(&turn["end"]["enemies"])
+                    .iter()
+                    .for_each(|e| check("monster", &e["id"]));
+                for e in list(&turn["events"]) {
+                    check("card", &e["card"]);
+                    check("potion", &e["potion"]);
+                }
+            }
+        }
     }
     assert!(unknown.is_empty(), "{unknown:?}");
+}
+
+/// The fixed chests of floors 10, 26 and 41 are scenes, whose gold and relics
+/// are what the run gained between the move into the room and the next
+/// decision.
+#[test]
+fn treasure_rooms_show_what_the_chest_gave() {
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let tape: Vec<usize> = serde_json::from_value(record["actions"].clone()).expect("tape");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        let (_, keys, huds) = drive(seed, CharacterId::Fool, dread, tape.len() + 1, |s, _, _| {
+            tape.get(s).copied()
+        });
+        let chests: Vec<&Value> = scenes(&doc)
+            .iter()
+            .filter(|s| s["screen"] == "treasure")
+            .collect();
+        let floors: Vec<u64> = chests.iter().filter_map(|s| s["floor"].as_u64()).collect();
+        for floor in [10, 26, 41] {
+            assert!(floors.contains(&floor), "{seed}: chests on {floors:?}");
+        }
+        for s in chests {
+            let what = format!("{seed} floor {}", s["floor"]);
+            assert_eq!(s["room"], "Treasure", "{what}");
+            let step = s["step"].as_u64().expect("step") as usize;
+            assert_eq!(keys[step]["action"], "move", "{what}");
+            let (before, after) = (&huds[step], &huds[step + 1]);
+            let gold = after["gold"].as_i64().zip(before["gold"].as_i64());
+            let gold = gold.map(|(a, b)| a - b);
+            assert_eq!(s["treasure"]["gold_gained"].as_i64(), gold, "{what}");
+            let had = list(&before["relics"]);
+            let new: Vec<Value> = list(&after["relics"])
+                .into_iter()
+                .filter(|r| !had.contains(r))
+                .collect();
+            let gained: Vec<Value> = list(&s["treasure"]["relics_gained"])
+                .iter()
+                .map(|r| json!(letters(r.as_str().expect("relic"))))
+                .collect();
+            assert!(!gained.is_empty(), "{what}");
+            assert_eq!(gained, new, "{what}");
+        }
+    }
+}
+
+/// Every floor a tape fights on has one fight scene, and its `CombatReplay`
+/// holds that fight: one event per decision, turns that follow on, and the
+/// boss records' HP at the end.
+#[test]
+fn combat_replays_hold_every_decision_of_every_fight() {
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let tape: Vec<usize> = serde_json::from_value(record["actions"].clone()).expect("tape");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        // The combat decisions per floor, from the run itself.
+        let mut decisions = std::collections::BTreeMap::<u64, usize>::new();
+        drive(seed, CharacterId::Fool, dread, tape.len() + 1, |s, _, d| {
+            let i = tape.get(s).copied()?;
+            use sts2_core::run_manager::RunAction as A;
+            if matches!(
+                d.actions().get(i),
+                Some(
+                    A::PlayCard { .. }
+                        | A::EndTurn
+                        | A::DrinkPotion { .. }
+                        | A::CombatResolveChoice { .. }
+                        | A::CombatResolveChoiceTakeFirst { .. }
+                )
+            ) {
+                let scene = scenes(&doc)
+                    .iter()
+                    .rfind(|x| fight_of(x).is_some() && x["step"].as_u64() <= Some(s as u64));
+                let floor = scene.expect("a fight scene")["floor"].as_u64();
+                *decisions.entry(floor.expect("floor")).or_default() += 1;
+            }
+            Some(i)
+        });
+        let fights: Vec<&Value> = scenes(&doc)
+            .iter()
+            .filter(|s| fight_of(s).is_some())
+            .collect();
+        let floors: Vec<u64> = fights.iter().filter_map(|s| s["floor"].as_u64()).collect();
+        assert_eq!(
+            floors,
+            decisions.keys().copied().collect::<Vec<_>>(),
+            "{seed}"
+        );
+        for room in ["monster", "elite", "boss"] {
+            assert!(fights.iter().any(|s| s["room"] == room), "{seed}: {room}");
+        }
+        let (mut cards, mut attacks) = (0, 0);
+        for s in fights {
+            let floor = s["floor"].as_u64().expect("floor");
+            let what = format!("{seed} floor {floor}");
+            let fight = fight_of(s).expect("payload");
+            assert_eq!(fight["won"], true, "{what}");
+            let c = combat(seed, "FOOL", dread, &record["actions"], floor);
+            assert_eq!(c["format"], "CombatReplay", "{what}");
+            assert_eq!(c["error"], Value::Null, "{what}");
+            assert_eq!(c["won"], true, "{what}");
+            assert_eq!(c["encounter"], fight["encounter"], "{what}");
+            assert_eq!(c["act"], s["act"], "{what}");
+            let room = c["room"].as_str().expect("room").to_ascii_lowercase();
+            assert_eq!(s["room"], room.as_str(), "{what}");
+            let turns = list(&c["turns"]);
+            let events: Vec<Value> = turns.iter().flat_map(|t| list(&t["events"])).collect();
+            assert_eq!(events.len(), decisions[&floor], "{what}");
+            assert_eq!(turns[0]["turn"], 1, "{what}");
+            assert_eq!(turns[0]["start"]["hp"], s["hp"], "{what}");
+            for t in &turns {
+                assert!(t["start"]["max_energy"].as_u64() > Some(0), "{what}");
+                assert!(!list(&t["start"]["enemies"]).is_empty(), "{what}");
+                assert!(!list(&t["events"]).is_empty(), "{what}");
+            }
+            for pair in turns.windows(2) {
+                assert!(
+                    pair[0]["turn"].as_u64() < pair[1]["turn"].as_u64(),
+                    "{what}"
+                );
+                assert_eq!(pair[0]["end"]["hp"], pair[1]["start"]["hp"], "{what}");
+            }
+            for e in &events {
+                match e["action"].as_str().expect("action") {
+                    "play_card" => {
+                        assert!(e["card"].is_string(), "{what}: {e}");
+                        let n = list(&e["enemies"]).len() as u64;
+                        assert!(e["target"].as_u64().is_none_or(|t| t < n), "{what}: {e}");
+                        cards += 1;
+                    }
+                    "drink_potion" => assert!(e["potion"].is_string(), "{what}: {e}"),
+                    "end_turn" | "choose" => {}
+                    other => panic!("{what}: {other}"),
+                }
+                for enemy in list(&e["enemies"]) {
+                    attacks += usize::from(enemy["intent_dmg"].as_i64() > Some(0));
+                }
+            }
+            let boss = list(&record["bosses"])
+                .into_iter()
+                .find(|b| b["floor"] == floor);
+            if let Some(b) = boss {
+                assert_eq!(turns.last().expect("turn")["end"]["hp"], b["hp1"], "{what}");
+            }
+        }
+        assert!(cards > 100 && attacks > 100, "{cards} {attacks}");
+    }
+}
+
+/// A fight the run dies in has a scene with `won: false`, whatever the
+/// character; a tape that stops inside a fight leaves `won` open.
+#[test]
+fn lost_and_unfinished_fights() {
+    let mut lost = 0;
+    for (name, character) in [
+        ("FOOL", CharacterId::Fool),
+        ("IRONCLAD", CharacterId::Ironclad),
+    ] {
+        for n in 0..3u64 {
+            let seed = format!("WASM{n}");
+            let (tape, _, _) = random_run(&seed, character, false, n);
+            let doc = replay(&seed, name, false, &json!(tape));
+            let death = &scenes(&doc).last().expect("summary")["summary"]["death"];
+            if death.is_null() {
+                continue;
+            }
+            let s = scenes(&doc).iter().rfind(|s| fight_of(s).is_some());
+            let s = s.expect("a fight scene");
+            assert_eq!(fight_of(s).expect("payload")["encounter"], *death);
+            assert_eq!(fight_of(s).expect("payload")["won"], false);
+            let floor = s["floor"].as_u64().expect("floor");
+            let c = combat(&seed, name, false, &json!(tape), floor);
+            assert_eq!(c["error"], Value::Null);
+            assert_eq!(c["won"], false);
+            let turns = list(&c["turns"]);
+            assert_eq!(turns.last().expect("turn")["end"]["hp"], 0);
+            lost += 1;
+
+            // Stop two decisions into that fight.
+            let cut = s["step"].as_u64().expect("step") as usize + 2;
+            let part = json!(tape[..cut]);
+            let doc = replay(&seed, name, false, &part);
+            let s = scenes(&doc).iter().rfind(|s| fight_of(s).is_some());
+            assert_eq!(
+                fight_of(s.expect("scene")).expect("payload")["won"],
+                Value::Null
+            );
+            let c = combat(&seed, name, false, &part, floor);
+            assert_eq!(c["error"], Value::Null);
+            assert_eq!(c["won"], Value::Null);
+            let events: usize = list(&c["turns"])
+                .iter()
+                .map(|t| list(&t["events"]).len())
+                .sum();
+            assert_eq!(events, 2);
+        }
+    }
+    assert!(lost > 0, "no random run died in a fight");
+}
+
+#[test]
+fn combat_replay_reports_bad_input_and_floors_without_a_fight() {
+    let record: Value = serde_json::from_str(FIXTURES[0].0).expect("fixture");
+    let seed = record["seed"].as_str().expect("seed");
+    for floor in [1, 10, 999] {
+        let c = combat(seed, "FOOL", false, &record["actions"], floor);
+        assert_eq!(c["error"], format!("no combat on floor {floor}"));
+        assert_eq!(c["turns"], json!([]));
+    }
+    let error = |c: Value| c["error"].as_str().expect("error").to_string();
+    assert!(error(combat("A", "WATCHER", false, &json!([]), 2)).contains("unknown character"));
+    assert!(error(combat("A", "FOOL", false, &json!("x"), 2)).starts_with("actions:"));
+    assert!(error(combat("A", "FOOL", false, &json!([99]), 2)).contains("index 99 outside"));
 }
