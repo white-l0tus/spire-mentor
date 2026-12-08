@@ -1,0 +1,26 @@
+[package]
+name = "sts2-trace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "S2T v1 trace segment codec: append-only zstd containers of seed + decision-index run traces with summary metadata. No engine dependency. Byte layout in FORMAT.md."
+
+[dependencies]
+blake2 = "0.10"
+crc32c = "0.6"
+prost = "0.14"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# libzstd is built from the vendored source (cross-builds included). The
+# default features (legacy formats, dictionary builder) are not used.
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
