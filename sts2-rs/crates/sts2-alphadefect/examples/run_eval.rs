@@ -46,6 +46,13 @@
 //! `--ooc-reseed legacy` (L), `--ooc-reseed public` (P), plus
 //! `--ooc-reseed legacy --ooc-no-event` (L').
 //!
+//! `--dread` (`--game-mode dread`): Dread A10 runs; the searches walk copies
+//! of the run, so they play the same mode and dominion.
+//!
+//! `--telemetry`: each run's record gets a `telemetry` object (card and
+//! Ancient offers with the picks, smithed, removed and bought items, events,
+//! final relics, room counts; see `run_eval/telemetry.rs`).
+//!
 //! `--draw-first` (greedy mode): at a fight turn the model's greedy plan
 //! for the turn is rolled out (`backend::draw_first_pick`, the advisor's
 //! turn plan on the host's own run) and the draw-first rule checks it
@@ -119,6 +126,9 @@ use sts2_alphadefect::segment::{self, NetCfg};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::GameMode;
 use sts2_core::GameVersion;
+
+#[path = "run_eval/telemetry.rs"]
+mod telemetry;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -194,6 +204,8 @@ struct Args {
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
+    /// `--telemetry`: the record's `telemetry` object.
+    telemetry: bool,
     /// `--ooc-search`: the out-of-combat lookahead and its settings.
     ooc: Option<ooc_search::Cfg>,
 }
@@ -207,7 +219,7 @@ fn usage() -> ! {
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [-v] \
+         [--game-mode standard|dread | --dread] [--telemetry] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -267,6 +279,7 @@ fn parse_from(v: Vec<String>) -> Args {
             ..NetCfg::default()
         },
         game_mode: GameMode::Standard,
+        telemetry: false,
         ooc: None,
     };
     let mut ooc = ooc_search::Cfg::default();
@@ -489,6 +502,11 @@ fn parse_from(v: Vec<String>) -> Args {
             }
             "--dread" => {
                 a.game_mode = GameMode::Dread;
+                i += 1;
+                continue;
+            }
+            "--telemetry" => {
+                a.telemetry = true;
                 i += 1;
                 continue;
             }
@@ -868,6 +886,7 @@ fn play_run(
     let mut ad = AdStats::default();
     let mut tm = Laps::new(model);
     let mut ooc_tally = ooc_search::Tally::default();
+    let mut tel = args.telemetry.then(telemetry::Telemetry::default);
     let ad_cfg = sts2_alphadefect::ad_search::Cfg {
         sims: args.ad_sims,
         width: args.ad_width,
@@ -888,6 +907,9 @@ fn play_run(
             }
         };
         tm.lap(model, "observe");
+        if let Some(t) = &mut tel {
+            t.at_decision(&rm);
+        }
         let n = f.frame.header.len().min(header.len());
         header[..n].copy_from_slice(&f.frame.header[..n]);
         // The host walks the ending screens after the last boss (C# does):
@@ -1300,9 +1322,15 @@ fn play_run(
                        "keeps": keeps, "rules": trace_rules})
             );
         }
+        if let (Some(t), Some(choice)) = (&mut tel, f.choices.get(act)) {
+            t.before(&rm, choice, host.actions().get(act));
+        }
         if let Err(e) = host.step(&mut rm, act) {
             err = Some(format!("step failed: {e}"));
             break;
+        }
+        if let Some(t) = &mut tel {
+            t.after(&rm);
         }
         stepped = true;
         tm.lap(model, "step");
@@ -1468,6 +1496,10 @@ fn play_run(
     // Only with the flag: without it the record is as it was.
     if let Some(cfg) = &args.ooc {
         record["ooc_search"] = ooc_tally.to_value(cfg);
+    }
+    if let Some(t) = &tel {
+        let elites = fights.iter().filter(|f| f.room == "Elite").count();
+        record["telemetry"] = t.to_value(&rm, elites);
     }
     record
 }
@@ -1849,6 +1881,49 @@ mod tests {
         let p = parse("--ooc-search --game-mode standard");
         assert!(p.game_mode == GameMode::Standard && p.ooc.is_some());
         assert!(parse("--game-mode dread").ooc.is_none());
+    }
+
+    #[test]
+    fn telemetry_is_off_unless_asked() {
+        assert!(!parse("--ad --dread").telemetry);
+        let p = parse("--telemetry --dread --ad");
+        assert!(p.telemetry && p.ad && p.game_mode == GameMode::Dread);
+    }
+
+    /// The AD search's worlds are copies of the run: a Dread run's worlds are
+    /// Dread, with the fight's dominion.
+    #[test]
+    fn ad_worlds_of_a_dread_run_are_dread() {
+        use sts2_alphadefect::ad_search::Worlds as _;
+        let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        sts2_core::event_log::arm_new_combats(true);
+        let cfg = RunConfig {
+            seed: "DREADWORLDS".into(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let (mut host, mut rm) =
+            Host::new_run_after_mode(Default::default(), &cfg, GameMode::Dread).expect("a run");
+        let mut stepped = false;
+        for _ in 0..200 {
+            host.observe(&mut rm, stepped).expect("a frame");
+            if rm.phase() == Phase::Combat {
+                break;
+            }
+            host.step(&mut rm, 0).expect("a step");
+            stepped = true;
+        }
+        let dominion = rm.combat.as_ref().expect("a fight").dominion;
+        assert!(dominion.is_some());
+        let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+        for seed in [1, 2] {
+            let w = ws.start(seed, 0).expect("a world");
+            let (_, world) = ws.host_rm(&w);
+            assert!(world.run_state.game_mode.is_dread());
+            assert_eq!(world.combat.as_ref().expect("a fight").dominion, dominion);
+        }
     }
 
     #[test]
