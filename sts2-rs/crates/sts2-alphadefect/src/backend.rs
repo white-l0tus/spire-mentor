@@ -3824,6 +3824,9 @@ impl ExternalBrain for AlphaDefect {
 }
 
 #[cfg(test)]
+mod dread_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
