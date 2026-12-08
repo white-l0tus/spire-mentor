@@ -363,6 +363,24 @@ fn ids_are_the_games() {
                     check("card", &json!(id));
                 }
             }
+            for e in list(&s["deck_diff"]["enchanted"]) {
+                let id = e["card"].as_str().expect("card").split('+').next();
+                check("card", &json!(id));
+                check("enchantment", &e["enchantment"]);
+            }
+            for c in list(&s["deck"]) {
+                let tag = c.as_str().expect("deck tag");
+                let (card_part, ench_part) = match tag.split_once('@') {
+                    Some((a, b)) => (a, Some(b)),
+                    None => (tag, None),
+                };
+                let id = card_part.split('+').next();
+                check("card", &json!(id));
+                if let Some(ench) = ench_part {
+                    let eid = ench.split(':').next();
+                    check("enchantment", &json!(eid));
+                }
+            }
             for o in list(&s["ancient"]["options"]) {
                 check("relic", &o["relic"]);
             }
@@ -627,4 +645,70 @@ fn combat_replay_reports_bad_input_and_floors_without_a_fight() {
     assert!(error(combat("A", "WATCHER", false, &json!([]), 2)).contains("unknown character"));
     assert!(error(combat("A", "FOOL", false, &json!("x"), 2)).starts_with("actions:"));
     assert!(error(combat("A", "FOOL", false, &json!([99]), 2)).contains("index 99 outside"));
+}
+
+#[test]
+fn non_summary_scenes_have_deck_snapshot_and_consistent_diff() {
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        let all = scenes(&doc);
+        assert!(all.len() >= 2);
+        let summary = all.last().expect("summary");
+        assert_eq!(summary["screen"], "summary");
+        assert!(summary.get("deck").is_none());
+
+        for (idx, s) in all[..all.len() - 1].iter().enumerate() {
+            let deck = s["deck"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{seed} scene {idx} missing deck"));
+            assert!(!deck.is_empty(), "{seed} scene {idx} empty deck");
+            for entry in deck {
+                let tag = entry.as_str().expect("string card tag");
+                assert!(!tag.is_empty());
+                if let Some((_, ench)) = tag.split_once('@') {
+                    if let Some((_, amt)) = ench.split_once(':') {
+                        let n: i32 = amt.parse().expect("positive enchant amount");
+                        assert!(n > 0, "{seed} scene {idx} tag {tag}");
+                    }
+                }
+            }
+
+            let added = list(&s["deck_diff"]["added"]).len();
+            let removed = list(&s["deck_diff"]["removed"]).len();
+            let next_len = if idx + 1 < all.len() - 1 {
+                all[idx + 1]["deck"].as_array().expect("next deck").len()
+            } else {
+                summary["summary"]["deck"]
+                    .as_array()
+                    .expect("summary deck")
+                    .len()
+            };
+            assert_eq!(
+                deck.len() + added - removed,
+                next_len,
+                "{seed} scene {idx} deck length mismatch"
+            );
+
+            for e in list(&s["deck_diff"]["enchanted"]) {
+                let card = e["card"].as_str().expect("enchanted card");
+                let ench = e["enchantment"].as_str().expect("enchantment id");
+                let amt = e["amount"].as_i64().expect("enchantment amount");
+                assert!(!card.is_empty() && !ench.is_empty());
+                if idx + 1 < all.len() - 1 {
+                    let expected_tag = if amt > 0 {
+                        format!("{card}@{ench}:{amt}")
+                    } else {
+                        format!("{card}@{ench}")
+                    };
+                    let next_deck = all[idx + 1]["deck"].as_array().expect("next deck");
+                    assert!(
+                        next_deck.iter().any(|v| v.as_str() == Some(expected_tag.as_str())),
+                        "{seed} scene {idx}: expected {expected_tag} in next scene deck"
+                    );
+                }
+            }
+        }
+    }
 }

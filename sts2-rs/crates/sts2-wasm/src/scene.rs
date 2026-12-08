@@ -72,18 +72,62 @@ fn card(c: &Card) -> Value {
     v
 }
 
-/// The deck as each card id's upgrade levels, one per copy, ascending.
-pub type Deck = BTreeMap<String, Vec<u8>>;
+/// An enchantment gained or changed on an existing card between two scenes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EnchantDiff {
+    pub card: String,
+    pub enchantment: String,
+    pub amount: i32,
+}
+
+/// One copy of a card in the deck: its upgrade level and optional enchantment.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeckEntry {
+    pub level: u8,
+    pub enchantment: Option<(String, i32)>,
+}
+
+/// The deck as each card id's copies (upgrade level and optional enchantment),
+/// sorted ascending.
+pub type Deck = BTreeMap<String, Vec<DeckEntry>>;
 
 pub fn deck(rm: &RunManager) -> Deck {
     let mut deck = Deck::new();
     for c in &rm.run_state.master_deck {
         let level = u8::from(c.upgraded).saturating_add(c.extra_upgrades);
         let id = game_id("CARD", c.card_id.to_python_name());
-        deck.entry(id).or_default().push(level);
+        let enchantment = c
+            .enchantments
+            .first()
+            .map(|(e, amt)| (game_id("ENCHANTMENT", e.python_name()), amt));
+        deck.entry(id)
+            .or_default()
+            .push(DeckEntry { level, enchantment });
     }
-    deck.values_mut().for_each(|levels| levels.sort_unstable());
+    deck.values_mut().for_each(|entries| entries.sort());
     deck
+}
+
+/// Compact card tag for per-scene `deck` snapshots: `ID`, `ID+`, `ID+2`,
+/// optionally suffixed with `@ENCHANT` or `@ENCHANT:AMT` when `amount > 0`.
+fn card_tag(c: &Card) -> String {
+    let id = game_id("CARD", c.card_id.to_python_name());
+    let level = u8::from(c.upgraded).saturating_add(c.extra_upgrades);
+    let mut tag = levelled(&id, level);
+    if let Some((e, amount)) = c.enchantments.first() {
+        let ench = game_id("ENCHANTMENT", e.python_name());
+        tag.push('@');
+        tag.push_str(&ench);
+        if amount > 0 {
+            use std::fmt::Write;
+            let _ = write!(tag, ":{amount}");
+        }
+    }
+    tag
+}
+
+fn deck_snapshot(rm: &RunManager) -> Vec<String> {
+    rm.run_state.master_deck.iter().map(card_tag).collect()
 }
 
 /// A card id with its upgrade level: `ID`, `ID+`, `ID+2`.
@@ -96,42 +140,87 @@ pub(crate) fn levelled(id: &str, level: u8) -> String {
 }
 
 /// What turns `before` into `after`, or `None` if nothing does. Per card id,
-/// copies at the same level cancel; a leftover copy that can pair with a
-/// leftover higher one is `upgraded` (the bare id), and the rest are `added`
-/// or `removed` (`ID`, `ID+`, `ID+2`). Empty lists are left out.
+/// identical `(level, enchantment)` copies cancel; same-level enchantment
+/// changes produce `enchanted`; a leftover copy that can pair with a leftover
+/// higher one is `upgraded` (the bare id, plus `enchanted` if its enchantment
+/// also changed); and the rest are `added` or `removed` (`ID`, `ID+`, `ID+2`).
+/// Empty lists are left out.
 pub fn deck_diff(before: &Deck, after: &Deck) -> Option<Value> {
-    let (mut added, mut removed, mut upgraded) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut added, mut removed, mut upgraded, mut enchanted) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for id in ids {
         let mut old = before.get(id).cloned().unwrap_or_default();
         let mut new = after.get(id).cloned().unwrap_or_default();
-        new.retain(|level| match old.iter().position(|x| x == level) {
+
+        // 1. Exact matches (same level and enchantment) cancel out.
+        new.retain(|entry| match old.iter().position(|x| x == entry) {
             Some(i) => {
                 old.remove(i);
                 false
             }
             None => true,
         });
-        for level in new {
-            // `old` is ascending: its first entry is the lowest left.
-            if old.first().is_some_and(|&x| x < level) {
-                old.remove(0);
+
+        // 2. Same-level enchantment changes (e.g. SELF_HELP_BOOK).
+        new.retain(|entry| {
+            let pos = old
+                .iter()
+                .position(|x| x.level == entry.level && x.enchantment.is_none())
+                .or_else(|| old.iter().position(|x| x.level == entry.level));
+            match pos {
+                Some(i) => {
+                    old.remove(i);
+                    if let Some((ench, amount)) = &entry.enchantment {
+                        enchanted.push(EnchantDiff {
+                            card: levelled(id, entry.level),
+                            enchantment: ench.clone(),
+                            amount: *amount,
+                        });
+                    }
+                    false
+                }
+                None => true,
+            }
+        });
+
+        // 3. Upgrades (old.level < new.level) or newly added copies.
+        for entry in new {
+            let pos = old
+                .iter()
+                .position(|x| x.level < entry.level && x.enchantment == entry.enchantment)
+                .or_else(|| old.iter().position(|x| x.level < entry.level));
+            if let Some(i) = pos {
+                let prev = old.remove(i);
                 upgraded.push(id.clone());
+                if entry.enchantment != prev.enchantment {
+                    if let Some((ench, amount)) = entry.enchantment {
+                        enchanted.push(EnchantDiff {
+                            card: levelled(id, entry.level),
+                            enchantment: ench,
+                            amount,
+                        });
+                    }
+                }
             } else {
-                added.push(levelled(id, level));
+                added.push(levelled(id, entry.level));
             }
         }
-        removed.extend(old.into_iter().map(|level| levelled(id, level)));
+        removed.extend(old.into_iter().map(|entry| levelled(id, entry.level)));
     }
-    let diff: serde_json::Map<String, Value> = [
-        ("added", added),
-        ("removed", removed),
-        ("upgraded", upgraded),
-    ]
-    .into_iter()
-    .filter(|(_, cards)| !cards.is_empty())
-    .map(|(k, cards)| (k.to_string(), json!(cards)))
-    .collect();
+    let mut diff = serde_json::Map::new();
+    if !added.is_empty() {
+        diff.insert("added".to_string(), json!(added));
+    }
+    if !removed.is_empty() {
+        diff.insert("removed".to_string(), json!(removed));
+    }
+    if !upgraded.is_empty() {
+        diff.insert("upgraded".to_string(), json!(upgraded));
+    }
+    if !enchanted.is_empty() {
+        diff.insert("enchanted".to_string(), json!(enchanted));
+    }
     (!diff.is_empty()).then_some(Value::Object(diff))
 }
 
@@ -264,6 +353,9 @@ fn scene(rm: &RunManager, screen: &str, payload: Value) -> Value {
     // The engine's room for an Ancient is an event room.
     if screen == "ancient" {
         v["room"] = json!("ancient");
+    }
+    if screen != "summary" {
+        v["deck"] = json!(deck_snapshot(rm));
     }
     v[screen] = payload;
     v
@@ -562,4 +654,92 @@ pub fn summary(rm: &RunManager, status: &str, telemetry: &Value, death: Option<&
         v["hp"] = json!(0);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sts2_core::cards::{CardId, EnchantmentId};
+
+    fn mk_deck(items: &[(&str, u8, Option<(&str, i32)>)]) -> Deck {
+        let mut d = Deck::new();
+        for &(id, level, ench) in items {
+            d.entry(id.to_string()).or_default().push(DeckEntry {
+                level,
+                enchantment: ench.map(|(e, a)| (e.to_string(), a)),
+            });
+        }
+        d.values_mut().for_each(|v| v.sort());
+        d
+    }
+
+    #[test]
+    fn deck_diff_tracks_enchantments() {
+        // Enchanting an unupgraded card (e.g. SELF_HELP_BOOK -> SWIFT 2)
+        let before = mk_deck(&[("QUIVER", 0, None), ("KI_WHIP", 1, None)]);
+        let after = mk_deck(&[
+            ("QUIVER", 0, Some(("SWIFT", 2))),
+            ("KI_WHIP", 1, Some(("SHARP", 2))),
+        ]);
+        let diff = deck_diff(&before, &after).expect("diff");
+        assert_eq!(
+            diff,
+            json!({
+                "enchanted": [
+                    {"card": "KI_WHIP+", "enchantment": "SHARP", "amount": 2},
+                    {"card": "QUIVER", "enchantment": "SWIFT", "amount": 2},
+                ]
+            })
+        );
+
+        // Identical enchanted deck produces None
+        assert_eq!(deck_diff(&after, &after), None);
+
+        // One of two copies enchanted
+        let before2 = mk_deck(&[("QUIVER", 0, None), ("QUIVER", 0, None)]);
+        let after2 = mk_deck(&[("QUIVER", 0, None), ("QUIVER", 0, Some(("SWIFT", 2)))]);
+        assert_eq!(
+            deck_diff(&before2, &after2),
+            Some(json!({
+                "enchanted": [{"card": "QUIVER", "enchantment": "SWIFT", "amount": 2}]
+            }))
+        );
+
+        // Simultaneous upgrade + enchant on same card
+        let before3 = mk_deck(&[("QUIVER", 0, None)]);
+        let after3 = mk_deck(&[("QUIVER", 1, Some(("SWIFT", 2)))]);
+        assert_eq!(
+            deck_diff(&before3, &after3),
+            Some(json!({
+                "upgraded": ["QUIVER"],
+                "enchanted": [{"card": "QUIVER+", "enchantment": "SWIFT", "amount": 2}]
+            }))
+        );
+
+        // Newly added pre-enchanted card shows up in added, not enchanted
+        let before4 = mk_deck(&[("QUIVER", 0, None)]);
+        let after4 = mk_deck(&[("QUIVER", 0, None), ("QUIVER", 0, Some(("SWIFT", 2)))]);
+        assert_eq!(
+            deck_diff(&before4, &after4),
+            Some(json!({"added": ["QUIVER"]}))
+        );
+    }
+
+    #[test]
+    fn card_tag_formats_upgrade_and_enchantment() {
+        let mut c = Card::pod_defaults();
+        c.card_id = CardId::StrikeFool;
+        assert_eq!(card_tag(&c), "STRIKE_FOOL");
+
+        c.upgraded = true;
+        assert_eq!(card_tag(&c), "STRIKE_FOOL+");
+
+        c.enchantments.set(EnchantmentId::Sharp, 2);
+        assert_eq!(card_tag(&c), "STRIKE_FOOL+@SHARP:2");
+
+        let mut c0 = Card::pod_defaults();
+        c0.card_id = CardId::StrikeFool;
+        c0.enchantments.set(EnchantmentId::Swift, 0);
+        assert_eq!(card_tag(&c0), "STRIKE_FOOL@SWIFT");
+    }
 }
