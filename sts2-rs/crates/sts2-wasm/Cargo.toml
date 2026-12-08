@@ -1,0 +1,39 @@
+[package]
+name = "sts2-wasm"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "In-browser run replay (SceneReplay v1) for sts2bench.com: the engine and the AlphaDefect host as run_eval drives them, on wasm32."
+
+# Not a workspace member (the root `exclude`s it): like sts2-alphadefect it
+# links the AlphaDefect adapter checkout beside spire-mentor.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sts2-core = { path = "../sts2-core" }
+sts2-content = { path = "../sts2-content" }
+sts2-wire = { path = "../sts2-wire" }
+sts2-e2e = { path = "../sts2-e2e" }
+# The host whose candidate list `run_eval`'s action indices point into.
+fool-alphadefect-adapter = { path = "../../../../fool-cloud/alphadefect-rv1/rust-adapter" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.120"
+console_error_panic_hook = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# rand 0.8 (via sts2-core) pulls getrandom 0.2, which needs `js` on
+# wasm32-unknown-unknown. The engine never asks it for entropy.
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
+strip = true

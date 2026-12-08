@@ -1,0 +1,347 @@
+//! Driving a run along an action tape.
+//!
+//! A Fool run is driven through the AlphaDefect [`Host`], the code
+//! `run_eval` itself steps: the same candidate lists, the same automatic
+//! steps (gold, no-downside relics, the stall limit), the same indices. The
+//! host plays only the Fool, so the other characters are driven on the
+//! engine directly ([`Driver::Engine`]).
+
+use fool_alphadefect_adapter::run::{Ending, RunChoice};
+use fool_alphadefect_adapter::{configure, Host, RunConfig};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sts2_core::potions::CharacterId;
+use sts2_core::run_manager::{ActionResult, Phase, RunAction, RunManager};
+use sts2_core::{GameMode, GameVersion};
+use sts2_wire::emit::run_action_to_value;
+
+use crate::scene;
+use crate::telemetry::Telemetry;
+
+/// One tape entry.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Act {
+    /// The index into the decision's candidate list (`run_eval`'s `act`).
+    Index(usize),
+    /// The engine action (`run_action_to_value`'s object).
+    Key(Map<String, Value>),
+}
+
+/// The decision a run rests on.
+pub struct Position {
+    /// The host's decision kind (`Combat`, `CardReward`, `Shop`, ...).
+    pub kind: String,
+    /// The number of candidates.
+    pub n: usize,
+    /// The host's candidates (empty for [`Driver::Engine`]).
+    pub choices: Vec<RunChoice>,
+    pub over: bool,
+    pub won: bool,
+    /// The host cut the run short (its header 15, `run_eval`'s `stuck`).
+    pub cut: bool,
+}
+
+pub enum Driver {
+    Host(Box<Host>),
+    Engine(Vec<RunAction>),
+}
+
+impl Driver {
+    /// A fresh A10 run, built as `Host::new_run_after_mode` builds it.
+    ///
+    /// # Errors
+    ///
+    /// The host refuses the run.
+    pub fn new_run(
+        seed: &str,
+        character: CharacterId,
+        mode: GameMode,
+    ) -> Result<(Self, RunManager), String> {
+        sts2_core::event_log::arm_new_combats(true);
+        if character == CharacterId::Fool {
+            let cfg = RunConfig {
+                seed: seed.to_string(),
+                ascension: 10,
+                stall_turns: 20,
+                loop_cut: true,
+                route_summary: true,
+            };
+            let (host, rm) = Host::new_run_after_mode(Default::default(), &cfg, mode)?;
+            return Ok((Self::Host(Box::new(host)), rm));
+        }
+        let sv = GameVersion::V0_114_0;
+        let hash = sv.run_seed_hash(seed);
+        sts2_e2e::env::ensure_engine_installed();
+        let mut rm = sts2_content::run_callbacks::new_run_manager_for_character_with_ascension(
+            hash as i32,
+            character,
+            10,
+        )
+        .with_game_version(sv)
+        .with_run_seed(hash)
+        .with_game_mode(mode)
+        .with_neow_start();
+        configure(&mut rm);
+        // The Crystal Sphere board is the host's; the engine resolves it here.
+        rm.run_state.interactive_crystal_sphere = false;
+        let mut rm = rm.with_rolled_act1();
+        sts2_content::run_callbacks::initialize_run_setup(&mut rm);
+        Ok((Self::Engine(Vec::new()), rm))
+    }
+
+    /// Come to rest on the next decision.
+    ///
+    /// # Errors
+    ///
+    /// The host cannot encode the position.
+    pub fn observe(&mut self, rm: &mut RunManager, stepped: bool) -> Result<Position, String> {
+        match self {
+            Self::Host(host) => {
+                let f = host.observe(rm, stepped)?;
+                Ok(Position {
+                    n: if f.choices.is_empty() {
+                        0
+                    } else {
+                        host.count()
+                    },
+                    over: f.choices.is_empty() || f.frame.header[4] != 0,
+                    won: f.frame.header[5] != 0 && f.frame.header[15] == 0,
+                    cut: f.frame.header[15] != 0,
+                    kind: f.kind,
+                    choices: f.choices,
+                })
+            }
+            Self::Engine(actions) => {
+                if rm.phase() == Phase::Event {
+                    rm.bind_pending_event();
+                }
+                *actions = rm.get_available_actions();
+                let over = rm.phase() == Phase::RunOver || actions.is_empty();
+                Ok(Position {
+                    kind: engine_kind(rm, actions).into(),
+                    n: actions.len(),
+                    choices: Vec::new(),
+                    over,
+                    won: over && rm.run_state.player_won,
+                    cut: false,
+                })
+            }
+        }
+    }
+
+    /// The engine actions behind the candidates (empty where the candidates
+    /// are not engine actions: the ending screens, the Crystal Sphere).
+    pub fn actions(&self) -> &[RunAction] {
+        match self {
+            Self::Host(h) if h.ending() != Ending::Playing || h.in_crystal_sphere() => &[],
+            Self::Host(h) => h.actions(),
+            Self::Engine(a) => a,
+        }
+    }
+
+    /// The final boss is beaten and the host is on its ending screens.
+    pub fn ending(&self) -> bool {
+        matches!(self, Self::Host(h) if h.ending() != Ending::Playing)
+    }
+
+    /// # Errors
+    ///
+    /// The engine refuses the action.
+    pub fn step(&mut self, rm: &mut RunManager, i: usize) -> Result<(), String> {
+        match self {
+            Self::Host(h) => h.step(rm, i),
+            Self::Engine(actions) => {
+                let a = *actions.get(i).ok_or("action outside frame")?;
+                match rm.take_action(a) {
+                    ActionResult::Advanced | ActionResult::RunOver => Ok(()),
+                    r => Err(format!("rejected {a:?}: {r:?}")),
+                }
+            }
+        }
+    }
+
+    /// The candidate a tape entry names.
+    fn resolve(&self, act: &Act, n: usize) -> Result<usize, String> {
+        match act {
+            Act::Index(i) if *i < n => Ok(*i),
+            Act::Index(i) => Err(format!("index {i} outside {n} candidates")),
+            Act::Key(key) => {
+                // A null field may be left out of a key.
+                let bare = |m: &Map<String, Value>| {
+                    let mut m = m.clone();
+                    m.retain(|_, v| !v.is_null());
+                    m
+                };
+                let want = bare(key);
+                self.actions()
+                    .iter()
+                    .take(n)
+                    .position(|a| {
+                        run_action_to_value(a)
+                            .as_object()
+                            .is_some_and(|m| bare(m) == want)
+                    })
+                    .ok_or_else(|| format!("no candidate is {}", Value::Object(key.clone())))
+            }
+        }
+    }
+}
+
+fn engine_kind(rm: &RunManager, actions: &[RunAction]) -> &'static str {
+    use RunAction as A;
+    let deck_select = actions.iter().any(|a| {
+        matches!(
+            a,
+            A::RemoveDeckCard { .. }
+                | A::UpgradeDeckCard { .. }
+                | A::TransformDeckCard { .. }
+                | A::EnchantDeckCard { .. }
+                | A::GrantDeckCard { .. }
+                | A::SmithCard { .. }
+                | A::ConfirmDeckSelection
+        )
+    });
+    match rm.phase() {
+        Phase::RunOver => "GameOver",
+        Phase::Combat => "Combat",
+        _ if deck_select => "CardSelect",
+        Phase::CardReward if rm.card_reward_bundles().is_some() => "Bundle",
+        Phase::CardReward if rm.card_offer_choose_screen() => "CardSelect",
+        Phase::CardReward => "CardReward",
+        Phase::BossRelic | Phase::Event => "Event",
+        Phase::Shop => "Shop",
+        Phase::RestSite => "RestSite",
+        Phase::Treasure => "Treasure",
+        Phase::Rewards => "Rewards",
+        Phase::MapChoice => "Map",
+    }
+}
+
+fn character_id(name: &str) -> Option<CharacterId> {
+    use CharacterId as C;
+    Some(match name.to_ascii_uppercase().as_str() {
+        "FOOL" => C::Fool,
+        "IRONCLAD" => C::Ironclad,
+        "SILENT" => C::Silent,
+        "DEFECT" => C::Defect,
+        "REGENT" => C::Regent,
+        "NECROBINDER" => C::Necrobinder,
+        _ => return None,
+    })
+}
+
+/// The `SceneReplay v1` document of a tape.
+pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> Value {
+    let mut doc = json!({
+        "format": "SceneReplay",
+        "v": 1,
+        "seed": seed,
+        "character": character.to_ascii_uppercase(),
+        "dread": dread,
+        "ascension": 10,
+        "game_version": "0.114.0",
+        "engine": {"core": sts2_core::SRC_HASH, "content": sts2_content::SRC_HASH},
+        "status": "error",
+        "error": null,
+        "steps": 0,
+        "scenes": [],
+    });
+    let fail = |mut doc: Value, error: String| {
+        doc["error"] = json!(error);
+        doc
+    };
+    let Some(cid) = character_id(character) else {
+        return fail(doc, format!("unknown character {character:?}"));
+    };
+    let tape: Vec<Act> = match serde_json::from_str(actions_json) {
+        Ok(t) => t,
+        Err(e) => return fail(doc, format!("actions: {e}")),
+    };
+    let mode = if dread {
+        GameMode::Dread
+    } else {
+        GameMode::Standard
+    };
+    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+    let (mut driver, mut rm) = match Driver::new_run(seed, cid, mode) {
+        Ok(x) => x,
+        Err(e) => return fail(doc, e),
+    };
+
+    let mut scenes: Vec<Value> = Vec::new();
+    let mut tel = Telemetry::default();
+    let mut tape_iter = tape.iter();
+    let mut steps = 0usize;
+    let mut in_fight = false;
+    // The encounter of the fight last entered, and its floor.
+    let mut fight: Option<(&'static str, i32)> = None;
+    let (status, error) = loop {
+        let pos = match driver.observe(&mut rm, steps > 0) {
+            Ok(p) => p,
+            Err(e) => break ("error", Some(format!("step {steps}: observe failed: {e}"))),
+        };
+        tel.at_decision(&rm);
+        let fighting =
+            rm.phase() == Phase::Combat && rm.combat.as_ref().is_some_and(|c| !c.is_over);
+        let new_fight = fighting && !in_fight;
+        in_fight = fighting;
+        if new_fight {
+            fight = sts2_wire::emit::run_manager::combat_encounter_id(&rm)
+                .map(|id| (id, rm.run_state.total_floor));
+        }
+        if pos.over {
+            let left = tape_iter.len();
+            break if left > 0 {
+                (
+                    "error",
+                    Some(format!("{left} actions left after the run ended")),
+                )
+            } else if pos.won {
+                ("victory", None)
+            } else if pos.cut {
+                ("stuck", None)
+            } else {
+                ("defeat", None)
+            };
+        }
+        let mut scene = scene::decision(&rm, &driver, &pos, new_fight);
+        let next = tape_iter
+            .next()
+            .map(|act| (act, driver.resolve(act, pos.n)));
+        if let (Some(s), Some((_, Ok(i)))) = (&mut scene, &next) {
+            s["choice"] =
+                json!({"index": i, "action": driver.actions().get(*i).map(run_action_to_value)});
+        }
+        if let Some(mut s) = scene {
+            s["step"] = json!(steps);
+            scenes.push(s);
+        }
+        let i = match next {
+            None => break ("incomplete", None),
+            Some((_, Err(e))) => break ("error", Some(format!("step {steps}: {e}"))),
+            Some((_, Ok(i))) => i,
+        };
+        // The telemetry reads the host's candidate only for its offer lists,
+        // which the summary does not use; the engine driver has none.
+        let choice = pos.choices.get(i).unwrap_or(&RunChoice::RewardLeave);
+        tel.before(&rm, choice, driver.actions().get(i));
+        if let Err(e) = driver.step(&mut rm, i) {
+            break ("error", Some(format!("step {steps}: {e}")));
+        }
+        tel.after(&rm);
+        steps += 1;
+    };
+
+    let death = fight
+        .filter(|(_, floor)| status == "defeat" && *floor == rm.run_state.total_floor)
+        .map(|(id, _)| id);
+    let mut summary = scene::summary(&rm, status, &tel.to_value(&rm, 0), death);
+    summary["step"] = json!(steps);
+    scenes.push(summary);
+    doc["status"] = json!(status);
+    doc["error"] = json!(error);
+    doc["steps"] = json!(steps);
+    doc["scenes"] = Value::Array(scenes);
+    doc
+}

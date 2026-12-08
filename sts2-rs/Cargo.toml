@@ -24,7 +24,7 @@ members = [
 # `sts2-alphadefect` links the AlphaDefect adapter, a separate checkout outside
 # this repository (`../fool-cloud/alphadefect-rv1/rust-adapter`); kept out of
 # the workspace so the workspace builds without it. See its src/lib.rs.
-exclude = ["fuzz", "crates/sts2-alphadefect"]
+exclude = ["fuzz", "crates/sts2-alphadefect", "crates/sts2-wasm"]
 
 [workspace.package]
 version = "0.0.1"
