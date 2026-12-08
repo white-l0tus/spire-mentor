@@ -3,6 +3,8 @@
 //! Ids are the game's model ids without their category (`STRIKE_FOOL`,
 //! `AEONGLASS_BOSS`), the `id` column of `localization_kor`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use fool_alphadefect_adapter::obs::{relics as relic_display, vocab};
 use fool_alphadefect_adapter::run::RunChoice;
 use serde_json::{json, Value};
@@ -58,6 +60,65 @@ fn card(c: &Card) -> Value {
         v["enchantment"] = json!({"id": game_id("ENCHANTMENT", e.python_name()), "amount": amount});
     }
     v
+}
+
+/// The deck as each card id's upgrade levels, one per copy, ascending.
+pub type Deck = BTreeMap<String, Vec<u8>>;
+
+pub fn deck(rm: &RunManager) -> Deck {
+    let mut deck = Deck::new();
+    for c in &rm.run_state.master_deck {
+        let level = u8::from(c.upgraded).saturating_add(c.extra_upgrades);
+        let id = game_id("CARD", c.card_id.to_python_name());
+        deck.entry(id).or_default().push(level);
+    }
+    deck.values_mut().for_each(|levels| levels.sort_unstable());
+    deck
+}
+
+/// What turns `before` into `after`, or `None` if nothing does. Per card id,
+/// copies at the same level cancel; a leftover copy that can pair with a
+/// leftover higher one is `upgraded` (the bare id), and the rest are `added`
+/// or `removed` (`ID`, `ID+`, `ID+2`). Empty lists are left out.
+pub fn deck_diff(before: &Deck, after: &Deck) -> Option<Value> {
+    let name = |id: &str, level: u8| match level {
+        0 => id.to_string(),
+        1 => format!("{id}+"),
+        n => format!("{id}+{n}"),
+    };
+    let (mut added, mut removed, mut upgraded) = (Vec::new(), Vec::new(), Vec::new());
+    let ids: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for id in ids {
+        let mut old = before.get(id).cloned().unwrap_or_default();
+        let mut new = after.get(id).cloned().unwrap_or_default();
+        new.retain(|level| match old.iter().position(|x| x == level) {
+            Some(i) => {
+                old.remove(i);
+                false
+            }
+            None => true,
+        });
+        for level in new {
+            // `old` is ascending: its first entry is the lowest left.
+            if old.first().is_some_and(|&x| x < level) {
+                old.remove(0);
+                upgraded.push(id.clone());
+            } else {
+                added.push(name(id, level));
+            }
+        }
+        removed.extend(old.into_iter().map(|level| name(id, level)));
+    }
+    let diff: serde_json::Map<String, Value> = [
+        ("added", added),
+        ("removed", removed),
+        ("upgraded", upgraded),
+    ]
+    .into_iter()
+    .filter(|(_, cards)| !cards.is_empty())
+    .map(|(k, cards)| (k.to_string(), json!(cards)))
+    .collect();
+    (!diff.is_empty()).then_some(Value::Object(diff))
 }
 
 /// The run-level counter the AlphaDefect encoder shows for an owned relic

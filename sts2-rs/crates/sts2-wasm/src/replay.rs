@@ -231,6 +231,18 @@ fn character_id(name: &str) -> Option<CharacterId> {
     })
 }
 
+/// Give the last scene its `deck_diff` against the run's deck now, which is
+/// returned.
+fn close_scene(scenes: &mut [Value], before: &scene::Deck, rm: &RunManager) -> scene::Deck {
+    let now = scene::deck(rm);
+    if let Some(last) = scenes.last_mut() {
+        if let Some(diff) = scene::deck_diff(before, &now) {
+            last["deck_diff"] = diff;
+        }
+    }
+    now
+}
+
 /// The `SceneReplay v1` document of a tape.
 pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> Value {
     let mut doc = json!({
@@ -270,6 +282,9 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
     };
 
     let mut scenes: Vec<Value> = Vec::new();
+    // The deck the last scene showed: what changes until the next one is that
+    // scene's `deck_diff`.
+    let mut deck = scene::Deck::new();
     let mut tel = Telemetry::default();
     let mut tape_iter = tape.iter();
     let mut steps = 0usize;
@@ -314,6 +329,7 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
                 json!({"index": i, "action": driver.actions().get(*i).map(run_action_to_value)});
         }
         if let Some(mut s) = scene {
+            deck = close_scene(&mut scenes, &deck, &rm);
             s["step"] = json!(steps);
             scenes.push(s);
         }
@@ -338,6 +354,7 @@ pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> V
         .map(|(id, _)| id);
     let mut summary = scene::summary(&rm, status, &tel.to_value(&rm, 0), death);
     summary["step"] = json!(steps);
+    close_scene(&mut scenes, &deck, &rm);
     scenes.push(summary);
     doc["status"] = json!(status);
     doc["error"] = json!(error);

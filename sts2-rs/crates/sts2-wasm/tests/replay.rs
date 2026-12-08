@@ -205,6 +205,50 @@ fn every_character_replays_in_both_modes() {
     }
 }
 
+/// A scene's `deck_diff` names the cards its decision changed: the Smiths'
+/// upgrades and the shop removals are those of the summary.
+#[test]
+fn deck_diff_names_the_smithed_and_removed_cards() {
+    let (mut smiths, mut removals, mut events) = (0, 0, 0);
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        let all = scenes(&doc);
+        let summary = &all.last().expect("summary")["summary"];
+        let (mut smithed, mut removed) = (Vec::new(), Vec::new());
+        for s in all {
+            let diff = &s["deck_diff"];
+            if let Some(diff) = diff.as_object() {
+                assert_ne!(s["screen"], "summary");
+                assert!(!diff.is_empty());
+                assert!(diff.values().all(|v| v != &json!([])), "{diff:?}");
+            }
+            let action = &s["choice"]["action"];
+            let idx = action["idx"].as_u64().unwrap_or(0) as usize;
+            if s["screen"] == "rest" && s["rest"]["options"][idx]["id"] == "SMITH" {
+                let cards = diff["upgraded"].as_array().expect("a smithed card");
+                smithed.extend(cards.iter().cloned());
+                smiths += 1;
+            }
+            if action["action"] == "shop_remove_card" {
+                let cards = diff["removed"].as_array().expect("a removed card");
+                assert_eq!(cards.len(), 1, "{seed}: {diff}");
+                let id = cards[0].as_str().expect("id");
+                removed.push(json!(id.trim_end_matches('+')));
+                removals += 1;
+            }
+            events += usize::from(s["screen"] == "event" && !diff.is_null());
+        }
+        assert_eq!(json!(smithed), summary["smith_cards"], "{seed}");
+        assert_eq!(json!(removed), summary["removed_cards"], "{seed}");
+    }
+    assert!(
+        smiths > 0 && removals > 0 && events > 0,
+        "smiths {smiths}, removals {removals}, events {events}"
+    );
+}
+
 /// The mode reaches the engine: a Dread tape does not hold in Standard.
 #[test]
 fn a_dread_tape_needs_the_dread_flag() {
@@ -286,6 +330,12 @@ fn ids_are_the_games() {
             {
                 check("card", &c["id"]);
                 check("enchantment", &c["enchantment"]["id"]);
+            }
+            for k in ["added", "removed", "upgraded"] {
+                for c in list(&s["deck_diff"][k]) {
+                    let id = c.as_str().expect("card").split('+').next();
+                    check("card", &json!(id));
+                }
             }
             for o in list(&s["ancient"]["options"]) {
                 check("relic", &o["relic"]);

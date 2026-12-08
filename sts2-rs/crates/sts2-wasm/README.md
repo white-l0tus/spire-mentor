@@ -50,6 +50,9 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
 - `hp`, `max_hp`, `gold`, `potion_slots`, `potions`(슬롯 순서의 ID 또는 `null`)
 - `relics`: `{id, counter, used, wax?}`. `counter`는 아이콘에 표시되는 숫자(없으면 `null`), `used`는 게임에서 회색 처리되는 상태(소진·비활성·녹은 밀랍)
 - `choice`: `{index, action}`. 이 결정에서 고른 것. 테이프가 여기서 끝나면 없다
+- `deck_diff?`: `{added?, removed?, upgraded?}`. 이 scene부터 **다음 scene**(마지막은 `summary`) 직전까지의 덱 변화. 변화가 없으면 키 자체가 없고, 빈 배열도 생략한다. `summary` scene에는 없다
+  - `added` / `removed`: 카드 ID이며 강화본은 `ID+`(2회 이상은 `ID+2`). `upgraded`: 강화된 카드의 ID(접미사 없음), 장당 1개
+  - 사이에 낀 scene 없는 단계(보상, 보물, 덱 선택 등)의 변화도 포함하므로, 전부가 `choice`의 결과인 것은 아니다. 인챈트만 바뀐 것은 나오지 않는다
 
 `screen` 값과 같은 이름의 키에 화면 내용이 담긴다. `idx`는 `choice.action.idx`를 가리킨다.
 
