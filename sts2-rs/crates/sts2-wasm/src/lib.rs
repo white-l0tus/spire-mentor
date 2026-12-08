@@ -7,6 +7,8 @@ pub mod replay;
 mod scene;
 pub mod verify;
 
+pub use scene::{CombatRewardSummary, PotionRewardEntry};
+
 /// `run_eval`'s own telemetry, so `smith_cards` / `removed_cards` here mean
 /// what they mean in the benchmark records.
 #[path = "../../sts2-alphadefect/examples/run_eval/telemetry.rs"]

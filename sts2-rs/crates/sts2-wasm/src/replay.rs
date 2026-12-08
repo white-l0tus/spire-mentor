@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sts2_core::potions::CharacterId;
 use sts2_core::run_manager::{ActionResult, Phase, RunAction, RunManager};
-use sts2_core::runstate::RoomType;
+use sts2_core::runstate::{RoomType, ScreenReward};
 use sts2_core::{GameMode, GameVersion, RelicId};
 use sts2_wire::emit::run_action_to_value;
 
@@ -257,6 +257,92 @@ impl Chest {
     }
 }
 
+/// The post-combat reward phase under way on a won combat floor.
+struct CombatRewards {
+    floor: i32,
+    gold_before: i32,
+    relics_before: Vec<RelicId>,
+    /// `(reward_screen_entry_index, potion_id, taken)`
+    potions: Vec<(usize, String, bool)>,
+    /// Reward-screen entry index of a potion currently parked for `PotionSwap`.
+    parked_potion: Option<usize>,
+    discarded_potions: Vec<String>,
+    card_reward_scene: Option<usize>,
+}
+
+impl CombatRewards {
+    fn start(rm: &RunManager, floor: i32, gold_before: i32, relics_before: Vec<RelicId>) -> Self {
+        let mut this = Self {
+            floor,
+            gold_before,
+            relics_before,
+            potions: Vec::new(),
+            parked_potion: None,
+            discarded_potions: Vec::new(),
+            card_reward_scene: None,
+        };
+        this.scan_reward_screen(rm);
+        this
+    }
+
+    fn scan_reward_screen(&mut self, rm: &RunManager) {
+        if rm.phase() != Phase::Rewards {
+            return;
+        }
+        for entry in rm.reward_screen().unwrap_or_default() {
+            if let ScreenReward::Potion(kind) = entry.reward {
+                if !self.potions.iter().any(|(idx, _, _)| *idx == entry.index) {
+                    self.potions
+                        .push((entry.index, scene::potion_id(kind), false));
+                }
+            }
+        }
+    }
+
+    fn mark_potion_taken(&mut self, entry_idx: usize) {
+        if let Some((_, _, taken)) = self.potions.iter_mut().find(|(idx, _, _)| *idx == entry_idx) {
+            *taken = true;
+        }
+    }
+
+    fn close(self, scenes: &mut [Value], rm: &RunManager) {
+        let Some(at) = self.card_reward_scene else {
+            return;
+        };
+        let delta = rm.run_state.gold - self.gold_before;
+        let gold = (delta > 0).then_some(delta);
+        let mut had = self.relics_before;
+        let relics: Vec<String> = rm
+            .run_state
+            .relics
+            .iter()
+            .filter(|&&r| match had.iter().position(|&x| x == r) {
+                Some(i) => {
+                    had.swap_remove(i);
+                    false
+                }
+                None => true,
+            })
+            .map(|&r| scene::relic_id(r))
+            .collect();
+        let potions: Vec<scene::PotionRewardEntry> = self
+            .potions
+            .into_iter()
+            .map(|(_, id, taken)| scene::PotionRewardEntry { id, taken })
+            .collect();
+        let summary = scene::CombatRewardSummary {
+            gold,
+            relics,
+            potions,
+            discarded_potions: self.discarded_potions,
+        };
+        if !summary.is_empty() {
+            scenes[at]["rewards"] =
+                serde_json::to_value(&summary).expect("serialize CombatRewardSummary");
+        }
+    }
+}
+
 /// Write the outcome of the fight whose scene is at `at`.
 fn close_fight(scenes: &mut [Value], at: usize, won: bool) {
     let s = &mut scenes[at];
@@ -352,7 +438,16 @@ fn drive(
     // Where the scene of the fight under way is.
     let mut fight_scene: Option<usize> = None;
     let mut chest: Option<Chest> = None;
+    let mut combat_rewards: Option<CombatRewards> = None;
     let (status, error) = loop {
+        let pre_observe_fight = (rec.is_none() && in_fight).then(|| {
+            let gold = rm
+                .combat
+                .as_ref()
+                .filter(|c| rm.phase() == Phase::Combat && !c.is_over)
+                .map_or(rm.run_state.gold, |c| c.gold);
+            (scene::floor(&rm), gold, rm.run_state.relics.to_vec())
+        });
         let pos = match driver.observe(&mut rm, steps > 0) {
             Ok(p) => p,
             Err(e) => break ("error", Some(format!("step {steps}: observe failed: {e}"))),
@@ -369,6 +464,32 @@ fn drive(
         if !fighting {
             if let Some(at) = fight_scene.take() {
                 close_fight(&mut scenes, at, !combat::died(&rm));
+            }
+        }
+        if rec.is_none() {
+            if !fighting && !combat::died(&rm) && combat_rewards.is_none() {
+                if let Some((floor, gold_before, relics_before)) = pre_observe_fight {
+                    combat_rewards = Some(CombatRewards::start(
+                        &rm,
+                        floor,
+                        gold_before,
+                        relics_before,
+                    ));
+                }
+            }
+            if let Some(cr) = &mut combat_rewards {
+                let left_rewards = pos.over
+                    || driver.ending()
+                    || new_fight
+                    || scene::floor(&rm) != cr.floor
+                    || !matches!(rm.phase(), Phase::Rewards | Phase::CardReward);
+                if left_rewards {
+                    if let Some(cr) = combat_rewards.take() {
+                        cr.close(&mut scenes, &rm);
+                    }
+                } else {
+                    cr.scan_reward_screen(&rm);
+                }
             }
         }
         if let Some(rec) = &mut rec {
@@ -409,6 +530,13 @@ fn drive(
             if new_fight {
                 fight_scene = Some(scenes.len());
             }
+            if s["screen"] == "card_reward" {
+                if let Some(cr) = &mut combat_rewards {
+                    if cr.card_reward_scene.is_none() {
+                        cr.card_reward_scene = Some(scenes.len());
+                    }
+                }
+            }
             scenes.push(s);
         }
         let i = match next {
@@ -435,10 +563,75 @@ fn drive(
             let floor = scene::floor(&rm);
             (scene::treasure(&rm), scene::deck(&rm), owned, floor)
         });
+        let reward_step = if rec.is_none() && combat_rewards.is_some() {
+            match action {
+                Some(RunAction::DiscardPotion { potion_slot }) => {
+                    let discarded = rm
+                        .run_state
+                        .potions
+                        .get(potion_slot)
+                        .copied()
+                        .map(scene::potion_id);
+                    Some((discarded, false, None))
+                }
+                Some(RunAction::PotionSwap { discard_slot }) => {
+                    let discarded = discard_slot
+                        .and_then(|slot| rm.run_state.potions.get(slot).copied())
+                        .map(scene::potion_id);
+                    Some((discarded, discard_slot.is_some(), None))
+                }
+                Some(RunAction::TakeReward { idx }) if rm.phase() == Phase::Rewards => {
+                    let is_potion = rm.reward_screen().unwrap_or_default().iter().any(|e| {
+                        e.index == idx && matches!(e.reward, ScreenReward::Potion(_))
+                    });
+                    let take = is_potion.then_some((idx, rm.run_state.potions.len()));
+                    Some((None, false, take))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         if let Err(e) = driver.step(&mut rm, i) {
             break ("error", Some(format!("step {steps}: {e}")));
         }
         tel.after(&rm);
+        if rec.is_none() {
+            let still_fighting =
+                rm.phase() == Phase::Combat && rm.combat.as_ref().is_some_and(|c| !c.is_over);
+            if in_fight && !still_fighting && !combat::died(&rm) {
+                if let Some(prev) = combat_rewards.take() {
+                    prev.close(&mut scenes, &rm);
+                }
+                combat_rewards = Some(CombatRewards::start(
+                    &rm,
+                    scene::floor(&rm),
+                    rm.run_state.gold,
+                    rm.run_state.relics.to_vec(),
+                ));
+            } else if let Some(cr) = &mut combat_rewards {
+                if let Some((discarded, swapped, take_potion)) = reward_step {
+                    if let Some(id) = discarded {
+                        cr.discarded_potions.push(id);
+                    }
+                    if swapped {
+                        if let Some(idx) = cr.parked_potion.take() {
+                            cr.mark_potion_taken(idx);
+                        }
+                    } else if matches!(action, Some(RunAction::PotionSwap { discard_slot: None })) {
+                        cr.parked_potion = None;
+                    }
+                    if let Some((idx, belt_before)) = take_potion {
+                        if rm.run_state.potions.len() > belt_before {
+                            cr.mark_potion_taken(idx);
+                        } else if !rm.run_state.pending_potion_swaps.is_empty() {
+                            cr.parked_potion = Some(idx);
+                        }
+                    }
+                }
+                cr.scan_reward_screen(&rm);
+            }
+        }
         if let Some((mut s, deck_before, (relics, gold), floor)) = before {
             let entered = rm
                 .run_state
@@ -471,6 +664,9 @@ fn drive(
     }
     if let Some(chest) = chest {
         chest.close(&mut scenes, &rm);
+    }
+    if let Some(cr) = combat_rewards {
+        cr.close(&mut scenes, &rm);
     }
     // A tape that ends in a fight leaves its outcome open.
     if let Some(at) = fight_scene {

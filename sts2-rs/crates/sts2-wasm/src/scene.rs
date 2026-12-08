@@ -44,7 +44,7 @@ fn screaming(name: &str) -> String {
     out
 }
 
-fn relic_id(r: RelicId) -> String {
+pub(crate) fn relic_id(r: RelicId) -> String {
     game_id("RELIC", r.to_python_name())
 }
 
@@ -78,6 +78,36 @@ pub struct EnchantDiff {
     pub card: String,
     pub enchantment: String,
     pub amount: i32,
+}
+
+/// One potion offered on a post-combat reward screen and whether it was taken.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PotionRewardEntry {
+    pub id: String,
+    pub taken: bool,
+}
+
+/// Post-combat rewards (gold, relics, potions, discarded potions) attached to
+/// a combat floor's `card_reward` scene as `rewards`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CombatRewardSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gold: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub potions: Vec<PotionRewardEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub discarded_potions: Vec<String>,
+}
+
+impl CombatRewardSummary {
+    pub fn is_empty(&self) -> bool {
+        self.gold.is_none()
+            && self.relics.is_empty()
+            && self.potions.is_empty()
+            && self.discarded_potions.is_empty()
+    }
 }
 
 /// One copy of a card in the deck: its upgrade level and optional enchantment.

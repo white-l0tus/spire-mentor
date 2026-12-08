@@ -817,3 +817,97 @@ fn combat_replays_emit_post_action_hand_and_powers() {
         enemy_powers.iter().take(15).collect::<Vec<_>>(),
     );
 }
+
+#[test]
+fn post_combat_card_rewards_include_combat_reward_summary() {
+    let mut with_gold = 0usize;
+    let mut with_relics = 0usize;
+    let mut potions_taken = 0usize;
+    let mut potions_skipped = 0usize;
+    let mut with_discarded = 0usize;
+    let mut samples: Vec<Value> = Vec::new();
+
+    for (text, dread) in FIXTURES {
+        let record: Value = serde_json::from_str(text).expect("fixture");
+        let seed = record["seed"].as_str().expect("seed");
+        let doc = replay(seed, "FOOL", dread, &record["actions"]);
+        let all = scenes(&doc);
+        let combat_floors: std::collections::BTreeSet<i64> = all
+            .iter()
+            .filter(|s| fight_of(s).is_some())
+            .filter_map(|s| s["floor"].as_i64())
+            .collect();
+
+        let mut seen_combat_reward_floor = std::collections::BTreeSet::new();
+        for s in all.iter().filter(|s| s["screen"] == "card_reward") {
+            let floor = s["floor"].as_i64().expect("floor");
+            let room = s["room"].as_str().unwrap_or("");
+            let is_combat_floor =
+                combat_floors.contains(&floor) && matches!(room, "monster" | "elite" | "boss");
+            let first_on_floor = seen_combat_reward_floor.insert(floor);
+            let Some(rewards) = s.get("rewards") else {
+                assert!(
+                    !(is_combat_floor && first_on_floor),
+                    "{seed} floor {floor} ({room}): first post-combat card_reward missing rewards"
+                );
+                continue;
+            };
+            assert!(
+                first_on_floor,
+                "{seed} floor {floor}: duplicate rewards on second card_reward scene"
+            );
+            let obj = rewards.as_object().expect("rewards object");
+            assert!(!obj.is_empty(), "{seed} floor {floor}: empty rewards object");
+            for (k, v) in obj {
+                assert_ne!(v, &json!([]), "{seed} floor {floor}: empty array for {k}");
+                assert!(!v.is_null(), "{seed} floor {floor}: null for {k}");
+            }
+            if let Some(g) = obj.get("gold").and_then(Value::as_i64) {
+                assert!(g > 0, "{seed} floor {floor}: non-positive gold {g}");
+                with_gold += 1;
+            }
+            if let Some(rs) = obj.get("relics").and_then(Value::as_array) {
+                assert!(rs.iter().all(|r| r.is_string()));
+                with_relics += 1;
+            }
+            if let Some(ps) = obj.get("potions").and_then(Value::as_array) {
+                for p in ps {
+                    assert!(p["id"].is_string(), "{seed} floor {floor}: {p}");
+                    let taken = p["taken"].as_bool().expect("taken bool");
+                    if taken {
+                        potions_taken += 1;
+                    } else {
+                        potions_skipped += 1;
+                    }
+                }
+            }
+            if let Some(ds) = obj.get("discarded_potions").and_then(Value::as_array) {
+                assert!(ds.iter().all(|d| d.is_string()));
+                with_discarded += 1;
+            }
+            if samples.len() < 8
+                && (obj.contains_key("relics")
+                    || obj.contains_key("potions")
+                    || obj.contains_key("discarded_potions"))
+            {
+                samples.push(json!({
+                    "seed": seed,
+                    "floor": floor,
+                    "room": room,
+                    "rewards": rewards,
+                }));
+            }
+        }
+    }
+
+    assert!(with_gold > 0, "expected combat rewards with gold");
+    assert!(with_relics > 0, "expected elite/combat rewards with relics");
+    assert!(potions_taken > 0, "expected taken potion rewards");
+    assert!(potions_skipped > 0, "expected skipped potion rewards");
+    eprintln!(
+        "rewards stats: gold={with_gold} relics={with_relics} potions_taken={potions_taken} potions_skipped={potions_skipped} discarded={with_discarded}"
+    );
+    for sample in &samples {
+        eprintln!("sample: {}", serde_json::to_string(sample).unwrap());
+    }
+}

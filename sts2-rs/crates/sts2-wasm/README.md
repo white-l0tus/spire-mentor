@@ -58,6 +58,7 @@ node scripts/replay_node.mjs DIR         # wasm 출력이 네이티브와 바이
   - `added` / `removed`: 카드 ID이며 강화본은 `ID+`(2회 이상은 `ID+2`). `upgraded`: 강화된 카드의 ID(접미사 없음), 장당 1개
   - `enchanted`: `{card, enchantment, amount}`. 기존 카드에 인챈트가 부여·변경된 항목(`card`는 `ID` / `ID+` / `ID+2`, `enchantment`는 대문자 인챈트 ID, `amount`는 중첩 수치)
   - 사이에 낀 scene 없는 단계(보상, 보물, 덱 선택 등)의 변화도 포함하므로, 전부가 `choice`의 결과인 것은 아니다
+- `rewards?`: 전투 후 `card_reward` scene에만 붙는 `{gold?, relics[]?, potions[{id, taken}]?, discarded_potions[]?}`. 해당 층 보상 단계의 골드·유물·제시된 포션(획득/건너뛰기 여부)·포션 교체를 위해 버린 포션을 요약하며, 비어 있는 필드는 생략한다
 
 `screen` 값과 같은 이름의 키에 화면 내용이 담긴다. `idx`는 `choice.action.idx`를 가리킨다.
 
