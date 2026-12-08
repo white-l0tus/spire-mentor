@@ -76,12 +76,18 @@ class Net:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import torch
         from sts2rl.model import ModelConfig, PolicyValueNet, load_state
-        from sts2rl.features import Ragged, collate_ragged
+        from sts2rl.features import Ragged, collate_ragged, dedup_from_config
+        from sts2rl.greedy import equivalence_classes
         from sts2env import protocol as P
 
         self.torch, self.Ragged, self.collate = torch, Ragged, collate_ragged
+        self._equiv_classes = equivalence_classes
+        self._dk_combat = int(P.DecisionKind.COMBAT)
+        self._dk_game_over = int(P.DecisionKind.GAME_OVER)
+        self._dk_stuck = int(P.DecisionKind.STUCK)
         self.tf_cols, self.cf_cols = P.TOK_FEATS, P.CAND_FEATS        # the parser pads frames to these widths
         blob = torch.load(ckpt, map_location="cpu", weights_only=False)
+        self.dedup = dedup_from_config(blob.get("config"))
         tower = None
         if "layers.4.in_proj.weight" in blob:
             if stage_b is not None:
@@ -179,7 +185,8 @@ class Net:
                   torch.zeros((B, S, TOK_INTS), dtype=torch.long, device=dv),
                   torch.zeros((B, S, TOK_FEATS), device=dv), torch.zeros((B, S, 2), device=dv),
                   torch.zeros((B,), dtype=torch.long, device=dv),
-                  torch.zeros((B, C, CAND_INTS), dtype=torch.long, device=dv), torch.zeros((B, C, CAND_FEATS), device=dv)]
+                  torch.zeros((B, C, CAND_INTS), dtype=torch.long, device=dv), torch.zeros((B, C, CAND_FEATS), device=dv),
+                  torch.ones((B, C), dtype=torch.bool, device=dv), torch.ones((B, C), device=dv)]
         st = torch.cuda.Stream(device=dv)
         st.wait_stream(torch.cuda.current_stream(dv))
         with torch.inference_mode(), torch.cuda.stream(st):
@@ -227,9 +234,10 @@ class Net:
         if free:
             return free.pop()
         torch = self.torch
-        L, F32 = torch.long, torch.float32
+        L, F32, BOOL = torch.long, torch.float32, torch.bool
         shapes = (((B, HEADER_INTS), L), ((B, S, TOK_INTS), L), ((B, S, TOK_FEATS), F32), ((B, S, 2), F32),
-                  ((B,), L), ((B, C, CAND_INTS), L), ((B, C, CAND_FEATS), F32))
+                  ((B,), L), ((B, C, CAND_INTS), L), ((B, C, CAND_FEATS), F32),
+                  ((B, C), BOOL), ((B, C), F32))
         inputs = [torch.zeros(sh, dtype=dt, pin_memory=pinned) for sh, dt in shapes]
         out = torch.zeros(B * C * 6 + 3 * B, dtype=F32, pin_memory=pinned)
         return Stage((B, S, C, pinned), inputs, out)
@@ -251,10 +259,12 @@ class Net:
         else:
             B, S, C = n, max(16, -(-S // 16) * 16), max(8, -(-C // 8) * 8)
         stage = self._stage(B, S, C, use_graph and cuda)
-        hd, ti, tf, tp, nt, ci, cf = stage.views
+        hd, ti, tf, tp, nt, ci, cf, cok, cmult = stage.views
         for a in stage.views:
             a.fill(0)
+        cmult.fill(1.0)
         nt[:n] = ns
+        dedup = self.dedup
         for i, f in enumerate(frames):
             s, c = ns[i], nc[i]
             hd[i] = f[0]
@@ -264,6 +274,32 @@ class Net:
                 tp[i, :s] = f[3]
             ci[i, :c] = f[4]
             cf[i, :c] = f[5]
+            if c == 0:
+                continue
+            do_dedup = False
+            if dedup != "off" and c > 1:
+                if dedup == "all":
+                    do_dedup = True
+                else:
+                    dec = int(f[0][1])
+                    mac = (int(f[0][11]) == 0) and (dec not in (self._dk_combat, self._dk_game_over, self._dk_stuck))
+                    do_dedup = mac if dedup == "ooc" else (not mac)
+            if not do_dedup:
+                cok[i, :c] = True
+            else:
+                class _F:
+                    num_actions = c
+                    tok_ints = f[1]
+                    tok_feats = f[2]
+                    cand_ints = f[4]
+                    cand_feats = f[5]
+                cls = self._equiv_classes(_F)
+                counts: dict[int, int] = {}
+                for rep in cls:
+                    counts[rep] = counts.get(rep, 0) + 1
+                for rep, cnt_r in counts.items():
+                    cok[i, rep] = True
+                    cmult[i, rep] = float(cnt_r)
         with torch.inference_mode():
             if use_graph:
                 graph, static, res = self._graph(B, S, C)
@@ -291,20 +327,24 @@ class Net:
         r = self.Ragged(np.stack([f[0] for f in frames]).astype(np.int32), np.concatenate([f[1] for f in frames]), tf, tp, tl,
                         np.concatenate([f[4] for f in frames]), cf, cl)
         r.mode = np.ones(n, np.int64)      # run mode, as the reference check (`check_framenet.reference`)
-        b = self.collate(r).to(self.device)
+        b = self.collate(r, dedup=self.dedup).to(self.device)
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.autocast):
             lg, v, _, extra = self.net.forward_all(b)
-            out = torch.cat([lg.float().reshape(-1), v.float().reshape(-1), extra["aux"].float().reshape(-1),
-                             extra["fh"].float().reshape(-1)]).cpu().numpy()
-        W = lg.shape[1]
+            W = lg.shape[1]
+            aux_t = extra["aux"] if extra.get("aux") is not None else torch.zeros((n, 2), device=self.device)
+            fh_full = torch.zeros((n, W, 5), device=self.device)
+            if extra.get("fh") is not None:
+                fh_full[b["cand_step"], b["cand_slot"]] = extra["fh"].float()
+            out = torch.cat([lg.float().reshape(-1), v.float().reshape(-1), aux_t.float().reshape(-1),
+                             fh_full.reshape(-1)]).cpu().numpy()
         lg = out[:n * W].reshape(n, W)
         o = n * W
         val = out[o:o + n]
         o += n
         aux = out[o:o + 2 * n].reshape(n, 2)
         o += 2 * n
-        fh = out[o:].reshape(C, -1)
-        return [(lg[i, :cl[i + 1] - cl[i]], float(val[i]), aux[i], fh[cl[i]:cl[i + 1]]) for i in range(n)]
+        fh = out[o:].reshape(n, W, 5)
+        return [(lg[i, :cl[i + 1] - cl[i]], float(val[i]), aux[i], fh[i, :cl[i + 1] - cl[i]]) for i in range(n)]
 
 
 def parse_request(buf: bytes | memoryview, S: int, C: int) -> tuple:
