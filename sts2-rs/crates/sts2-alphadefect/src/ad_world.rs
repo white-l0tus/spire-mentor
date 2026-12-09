@@ -35,7 +35,6 @@ use fool_alphadefect_adapter::obs::Frame;
 use fool_alphadefect_adapter::Host;
 use sts2_core::run_manager::RunManager;
 use sts2_core::run_rng_set::splitmix64;
-use sts2_core::DotNetRng as Rng;
 
 use crate::ad_search::Worlds;
 
@@ -101,28 +100,13 @@ pub mod prof {
 }
 
 /// Redraw the hidden future of `rm` from `seed` (see the module docs).
+///
+/// The single source is the adapter's
+/// [`fool_alphadefect_adapter::reseed::reseed_combat`], which `fool-envd`'s
+/// `restore` with `reseed` also runs, so the ExIt teacher's worlds are the
+/// fight search's.
 pub fn reseed(rm: &mut RunManager, seed: u32) {
-    let s = splitmix64(u64::from(seed) ^ 0xAD5E_ED00_0000_0000);
-    let player = |rng: &mut sts2_core::RunRngSet, s: u64| {
-        let streams = [
-            &mut rng.rewards,
-            &mut rng.shops,
-            &mut rng.transformations,
-            &mut rng.non_combat_generation,
-        ];
-        for (i, r) in streams.into_iter().enumerate() {
-            *r = Rng::from_search_seed(splitmix64(s ^ (0x5EED_0000 + i as u64)));
-        }
-    };
-    if let Some(c) = rm.combat.as_mut() {
-        sts2_core::blindfold::blindfold_root(c, s);
-        player(&mut c.run_rng, s);
-    }
-    player(&mut rm.run_state.rng, s);
-    let mut bag = Rng::from_search_seed(splitmix64(s ^ 0xBA6));
-    for v in rm.run_state.relic_grab_bag_by_rarity.values_mut() {
-        bag.shuffle(v);
-    }
+    fool_alphadefect_adapter::reseed::reseed_combat(rm, seed);
 }
 
 /// Redraw the hidden future of `rm` from `seed` and public information only,
@@ -289,3 +273,6 @@ impl Worlds for EngineWorlds<'_> {
 
 #[cfg(test)]
 mod ooc_tests;
+
+#[cfg(test)]
+mod reseed_tests;
