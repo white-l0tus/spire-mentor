@@ -34,6 +34,7 @@
 #   SEEDS   seed list                     [/root/mcts_eval/seeds/RV1.json]
 #   PY      python with torch             [python]
 #   SERVER_ARGS  extra infer_server.py flags (e.g. "--deadline-ms 3 --max-batch 256")
+#   RUN_ARGS     extra run_eval flags for every variant (e.g. "--dread --telemetry")
 #   SERVER_CPUS  comma list, one CPU per server in launch order: each server is pinned to its CPU, and the workers to
 #                every other CPU but those and their hyperthread siblings (a reply's wakeup otherwise lets the woken
 #                worker take the server's core; see experiments/advisor/throughput_rules_ad.md)
@@ -192,6 +193,8 @@ for v in "${VARIANTS[@]}"; do
     mcts-all) args=(--mode mcts --rooms all) ;;
     *) echo "unknown variant $v" >&2; exit 2 ;;
   esac
+  # shellcheck disable=SC2206
+  args+=(${RUN_ARGS:-})
   mkdir -p "$OUT/$v"
   for ((k = 0; k < K; k++)); do
     if [ "$INFER" = remote ]; then
