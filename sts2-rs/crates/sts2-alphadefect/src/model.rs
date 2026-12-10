@@ -71,6 +71,10 @@ pub(crate) fn frame_key(f: &Frame) -> (u64, u64) {
         for x in &f.cf[f.cand_base * obs::CAND_FEATS..] {
             x.to_bits().hash(&mut h);
         }
+        // The tactical block (empty when off, and then nothing is hashed).
+        for x in f.xg.iter().chain(&f.xc) {
+            x.to_bits().hash(&mut h);
+        }
         h.finish()
     };
     (h(0x5EED_0001), h(0x5EED_0002))
@@ -437,6 +441,18 @@ impl Model {
             _ => Err(format!(
                 "unknown inference backend {spec:?} (tract | ort-cpu | ort-dml | auto | remote:SOCKET)"
             )),
+        }
+    }
+
+    /// The backend takes the tactical extension block: the hosts that encode
+    /// its frames must have it on (`ObsState::set_tactical`). Only a remote
+    /// `ADINFER2` server does.
+    #[must_use]
+    pub fn tactical_calc(&self) -> bool {
+        match &self.backend {
+            #[cfg(unix)]
+            Backend::Remote(r) => r.tactical_calc(),
+            _ => false,
         }
     }
 

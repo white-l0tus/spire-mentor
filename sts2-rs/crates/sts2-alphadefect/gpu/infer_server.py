@@ -1,4 +1,4 @@
-"""Batched GPU inference for `run_eval --infer remote:SOCKET`: the v32260 PolicyValueNet on one GPU behind a Unix socket.
+"""Batched GPU inference for `run_eval --infer remote:SOCKET`: a Fool PolicyValueNet on one GPU behind a Unix socket.
 
 Many run_eval processes (each one run at a time, one synchronous model call at a time) connect to one server. The server
 gathers their frames and runs them as one padded batch through batchnet.BatchFrameNet (FrameNet's graph, as the ONNX export
@@ -7,15 +7,22 @@ connected client is waiting (pending or in flight), when it reaches --max-batch 
 --deadline-ms; up to --inflight batches are queued on the GPU at once. `--impl ref` runs the training stack's
 PolicyValueNet.forward_all over features.Ragged / collate_ragged instead (the reference; slower). See README.md.
 
-usage: python infer_server.py --ckpt v32260_ema.pt --socket /tmp/ad0.sock [--device cuda:0] [--max-batch 256]
-                              [--deadline-ms 2] [--inflight 2] [--dtype fp32|tf32|bf16] [--impl batch|ref] [--no-graphs]
-                              [--alphadefect PATH/AlphaDefect-Public/python]
+Checkpoints with layers BatchFrameNet does not have (POLICY_ONLY, e.g. tactical_calc, domain_calc, xmem_attn) run through
+the training stack's own server instead (`--impl policy`, which `--impl auto` picks for them): sts2eval.policy_batch's
+BatchPolicy, with this file's socket loop. `python -m sts2eval serve` is the same path from the other end.
+
+usage: python infer_server.py --ckpt v32260_ema.pt --socket /tmp/ad0.sock [--device cuda:0] [--max-batch N]
+                              [--deadline-ms 2] [--inflight 2] [--dtype fp32|tf32|bf16] [--impl auto|batch|ref|policy]
+                              [--no-graphs] [--alphadefect PATH/AlphaDefect-Public/python]
        python infer_server.py --ckpt v32260_ema.pt --selftest frames.npy [--device cuda:0]
 
 Wire format (little-endian; `src/remote.rs` is the other end):
   hello (server -> client, on connect): b"ADINFER1", u32 HEADER_INTS=34, u32 TOK_FEATS=22, u32 CAND_FEATS=14
   request:  u32 S, u32 C, i32[34] header, i32[S*5] tok_ints, f32[S*22] tok_feats, i32[C*5] cand_ints, f32[C*14] cand_feats
             (tok_priv is not sent: it is zero, as in the tract model)
+  A checkpoint with tactical_calc = 1 speaks ADINFER2 instead (sts2eval/adinfer.py):
+  hello:    b"ADINFER2", u32 34, 22, 14, TAC_GLOB=24, TAC_CAND=16
+  request:  the ADINFER1 request, then f32[24] tac_glob, f32[C*16] tac_cand (the frame's tactical extension block)
   response: u32 C (0xFFFFFFFF = error, then u32 len + utf-8 message), f32 value, f32 aux[2], f32 logits[C], f32 fh[C*5]
 """
 from __future__ import annotations
@@ -34,7 +41,11 @@ from pathlib import Path
 import numpy as np
 
 HEADER_INTS, TOK_INTS, TOK_FEATS, CAND_INTS, CAND_FEATS = 34, 5, 22, 5, 14
+TAC_GLOB, TAC_CAND = 24, 16
 HELLO = b"ADINFER1" + struct.pack("<III", HEADER_INTS, TOK_FEATS, CAND_FEATS)
+HELLO_TAC = b"ADINFER2" + struct.pack("<IIIII", HEADER_INTS, TOK_FEATS, CAND_FEATS, TAC_GLOB, TAC_CAND)
+# ModelConfig flags whose layers BatchFrameNet does not run: such a checkpoint would be served as another model.
+POLICY_ONLY = ("cand_attn", "unified_cand", "xmem_attn", "typed_stem", "shared_id_emb", "domain_calc", "tactical_calc")
 ERR = 0xFFFFFFFF
 # CUDA-graph buckets: a batch is padded up to the next (frames, tokens, candidates) size; larger shapes run eagerly.
 B_BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256)
@@ -45,7 +56,9 @@ GROUP_COST = 1024       # a graph replay's fixed cost, in padded tokens (batches
 
 def default_alphadefect() -> Path:
     # gpu/ -> sts2-alphadefect -> crates -> sts2-rs -> <checkout> -> <parent>: the layout the crate's path deps assume.
-    return Path(__file__).resolve().parents[5] / "AlphaDefect-Public" / "python"
+    # A copy of this file in a shallow directory (no such parent) still starts: pass --alphadefect or ALPHADEFECT_PY.
+    up = Path(__file__).resolve().parents
+    return (up[5] if len(up) > 5 else up[0]) / "AlphaDefect-Public" / "python"
 
 
 class Job:
@@ -96,6 +109,9 @@ class Net:
         if tower is not None and impl != "batch":
             raise ValueError("Stage B requires --impl batch")
         net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval()
+        unsupported = [k for k in (POLICY_ONLY if impl == "batch" else ("tactical_calc",)) if blob["config"]["model"].get(k)]
+        if unsupported:
+            raise ValueError(f"--impl {impl} does not run {unsupported}: use --impl policy (or auto)")
         load_state(net, blob["state"], blob.get("content_names"))
         if device.startswith("cuda"):
             torch.cuda.set_device(device)       # graph capture and its side stream run on the current device
@@ -307,7 +323,7 @@ class Net:
         return [(lg[i, :cl[i + 1] - cl[i]], float(val[i]), aux[i], fh[cl[i]:cl[i + 1]]) for i in range(n)]
 
 
-def parse_request(buf: bytes | memoryview, S: int, C: int) -> tuple:
+def parse_request(buf: bytes | memoryview, S: int, C: int, tactical_calc: int = 0) -> tuple:
     o = 0
 
     def take(dt, count, shape):
@@ -320,7 +336,17 @@ def parse_request(buf: bytes | memoryview, S: int, C: int) -> tuple:
     tf = take("<f4", S * TOK_FEATS, (S, TOK_FEATS))
     ci = take("<i4", C * CAND_INTS, (C, CAND_INTS))
     cf = take("<f4", C * CAND_FEATS, (C, CAND_FEATS))
-    return h, ti, tf, None, ci, cf
+    if not tactical_calc:
+        return h, ti, tf, None, ci, cf
+    tg = take("<f4", TAC_GLOB, (TAC_GLOB,))
+    tc = take("<f4", C * TAC_CAND, (C, TAC_CAND))
+    return h, ti, tf, None, ci, cf, tg, tc
+
+
+def request_len(S: int, C: int, tactical_calc: int = 0) -> int:
+    """The bytes of a request after its (S, C) words."""
+    ext = TAC_GLOB + C * TAC_CAND if tactical_calc else 0
+    return 4 * (HEADER_INTS + S * (TOK_INTS + TOK_FEATS) + C * (CAND_INTS + CAND_FEATS) + ext)
 
 
 def encode_response(lg, v, aux, fh) -> bytes:
@@ -340,11 +366,20 @@ class Conn:
         self.sock, self.buf, self.need, self.hdr = sock, bytearray(), 8, None
 
 
+def server_tactical_calc(net) -> int:
+    """1 when the net takes the tactical block: BatchPolicy's contract, read from the checkpoint
+    (config.model.tactical_calc). Net refuses such checkpoints, so it is 0 there."""
+    contract = getattr(getattr(net, "policy", None), "contract", None)
+    return int(bool(getattr(contract, "tactical_calc", 0)))
+
+
 def serve(a, net: Net) -> None:
     """The event loop: read requests from every client, submit a batch when every client is waiting (pending or in flight)
     or the batch is full or its oldest frame is --deadline-ms old, and answer a batch when the device is done with it.
     Up to --inflight batches are queued on the device at once, so the next batch is gathered while one runs."""
     path = a.socket
+    tac = server_tactical_calc(net)
+    hello = HELLO_TAC if tac else HELLO
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -373,7 +408,7 @@ def serve(a, net: Net) -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     print(f"infer_server: listening on {path} ({a.device}, {a.dtype}, max batch {a.max_batch}, deadline {a.deadline_ms} ms, "
-          f"{a.inflight} in flight)", flush=True)
+          f"{a.inflight} in flight, {hello[:8].decode()})", flush=True)
 
     def drop(c: Conn):
         try:
@@ -402,7 +437,7 @@ def serve(a, net: Net) -> None:
                 S, C = struct.unpack_from("<II", c.buf)
                 c.hdr = (S, C)
                 del c.buf[:8]
-                c.need = 4 * (HEADER_INTS + S * (TOK_INTS + TOK_FEATS) + C * (CAND_INTS + CAND_FEATS))
+                c.need = request_len(S, C, tac)
             else:
                 S, C = c.hdr
                 body = bytes(c.buf[:c.need])
@@ -410,7 +445,7 @@ def serve(a, net: Net) -> None:
                 c.hdr, c.need = None, 8
                 if not pending:
                     oldest = time.perf_counter()
-                pending.append((c, parse_request(body, S, C)))
+                pending.append((c, parse_request(body, S, C, tac)))
         sub["read.parse"] += time.perf_counter() - t_p
 
     def send(c: Conn, data: bytes):
@@ -490,7 +525,7 @@ def serve(a, net: Net) -> None:
                     except BlockingIOError:
                         continue
                     s.setblocking(True)
-                    s.sendall(HELLO)
+                    s.sendall(hello)
                     s.setblocking(False)
                     c = Conn(s)
                     conns[id(c)] = c
@@ -566,24 +601,62 @@ def selftest(a, net: Net) -> None:
         print(f"batch {bs:4d}: {dt * 1000:7.2f} ms/batch, {bs / dt:8.0f} frames/s")
 
 
+def policy_only(ckpt: str) -> list[str]:
+    """The checkpoint's POLICY_ONLY flags. A file with no model config (a Stage B tower) or one that does not load has none:
+    the batch path reads or refuses it."""
+    try:
+        import torch
+        cfg = torch.load(ckpt, map_location="cpu", weights_only=False, mmap=True)["config"]["model"]
+    except Exception:
+        return []
+    return [k for k in POLICY_ONLY if cfg.get(k)]
+
+
+def serve_policy(a) -> None:
+    """sts2eval.policy_batch.serve with this file's socket loop: PolicyRunner + BucketNet answer, so every layer of the
+    checkpoint runs, and a tactical_calc checkpoint speaks ADINFER2."""
+    if a.stage_b or a.selftest or a.no_graphs or a.length_batching or a.dtype == "tf32":
+        raise SystemExit("--impl policy takes no --stage-b, --selftest, --no-graphs, --length-batching or --dtype tf32")
+    sys.path.insert(0, str(a.alphadefect))
+    os.environ["STS2_ADINFER_SERVER"] = str(Path(__file__).resolve())
+    from sts2eval.policy_batch import serve as policy_serve
+    precision = "bf16_trunk" if a.bf16 or a.dtype == "bf16" else "fp32_strict"
+    policy_serve(["--ckpt", a.ckpt, "--socket", a.socket, "--device", a.device, "--precision", precision,
+                  "--value-mode", a.value_mode, "--weights", a.weights, "--max-batch", str(a.max_batch or 128),
+                  "--deadline-ms", str(a.deadline_ms), "--inflight", str(a.inflight), "--log-every", str(a.log_every)])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--stage-b", help="Stage B tower weights to apply to --ckpt")
     ap.add_argument("--socket")
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--impl", choices=("batch", "ref"), default="batch")
+    ap.add_argument("--impl", choices=("auto", "batch", "ref", "policy"), default="auto",
+                    help="auto: batch, or policy for a checkpoint with POLICY_ONLY layers")
+    ap.add_argument("--value-mode", default="contract", help="--impl policy: sts2eval's value mode")
+    ap.add_argument("--weights", default="auto", help="--impl policy: the checkpoint's weight set")
     ap.add_argument("--no-graphs", action="store_true", help="run every batch eagerly (no CUDA graphs)")
     ap.add_argument("--dtype", choices=("fp32", "tf32", "bf16"), default="fp32")
     ap.add_argument("--bf16", action="store_true", help="autocast only the batch transformer encoder to BF16")
     ap.add_argument("--length-batching", action="store_true", help="group graph and eager batches by estimated attention cost")
-    ap.add_argument("--max-batch", type=int, default=256)
+    ap.add_argument("--max-batch", type=int, help="frames per batch at most (default: 256; 128 with --impl policy)")
     ap.add_argument("--deadline-ms", type=float, default=2.0)
     ap.add_argument("--inflight", type=int, default=2, help="batches queued on the device at once")
     ap.add_argument("--log-every", type=float, default=30.0, help="seconds between stats lines (0: none)")
     ap.add_argument("--alphadefect", type=Path, default=Path(os.environ.get("ALPHADEFECT_PY", default_alphadefect())))
     ap.add_argument("--selftest", help="frames.npy from check_framenet.py: check and time, then exit")
     a = ap.parse_args()
+    if a.impl == "auto":
+        needs = policy_only(a.ckpt)
+        a.impl = "policy" if needs else "batch"
+        if needs:
+            print(f"infer_server: {needs}: serving through sts2eval's BatchPolicy (--impl policy)", flush=True)
+    if a.impl == "policy":
+        if not a.socket:
+            ap.error("--impl policy needs --socket")
+        return serve_policy(a)
+    a.max_batch = a.max_batch or 256
     net = Net(a.ckpt, a.device, a.dtype, a.alphadefect, a.impl, not a.no_graphs, a.stage_b,
               bf16=a.bf16, length_batching=a.length_batching)
     if a.selftest:

@@ -9,6 +9,13 @@
 //! are zero, as for tract), and back the candidates' logits and future
 //! readouts, the value and the combat head.
 //!
+//! The hello names the layout. `ADINFER1` is the frame alone; `ADINFER2` (a
+//! checkpoint with `tactical_calc = 1`) takes the tactical extension block
+//! after each frame, `f32[24]` then `f32[C x 16]`. The hosts that encode for
+//! such a server must have the block on
+//! ([`fool_alphadefect_adapter::obs::ObsState::set_tactical`],
+//! [`Remote::tactical_calc`]); the replies are the same.
+//!
 //! There is no fallback: a lost server, a short read or a failed batch ends
 //! the process (exit code 75) with the reason on stderr. Records written
 //! before stay, and a restarted shard resumes past them.
@@ -22,7 +29,8 @@ use fool_alphadefect_adapter::obs::{self, Frame};
 
 use crate::model::Output;
 
-const MAGIC: &[u8; 8] = b"ADINFER1";
+const MAGIC1: &[u8; 8] = b"ADINFER1";
+const MAGIC2: &[u8; 8] = b"ADINFER2";
 const ERR: u32 = u32::MAX;
 /// The exit code of a process whose inference server failed (`EX_TEMPFAIL`).
 pub const EXIT_SERVER_LOST: i32 = 75;
@@ -33,6 +41,8 @@ pub const EXIT_SERVER_LOST: i32 = 75;
 pub struct Remote {
     socket: PathBuf,
     stream: Mutex<UnixStream>,
+    /// The server said `ADINFER2`: requests carry the tactical block.
+    tactical_calc: bool,
 }
 
 impl Remote {
@@ -44,27 +54,49 @@ impl Remote {
     pub fn connect(socket: &Path) -> Result<Self, String> {
         let mut s = UnixStream::connect(socket)
             .map_err(|e| format!("inference server at {}: {e}", socket.display()))?;
-        let mut hello = [0u8; 20];
-        s.read_exact(&mut hello)
+        let mut magic = [0u8; 8];
+        s.read_exact(&mut magic)
             .map_err(|e| format!("inference server at {}: no hello: {e}", socket.display()))?;
-        let dims: Vec<u32> = hello[8..]
+        let frame = [obs::HEADER_INTS, obs::TOK_FEATS, obs::CAND_FEATS];
+        let (tactical_calc, want): (bool, Vec<usize>) = match &magic {
+            MAGIC1 => (false, frame.to_vec()),
+            MAGIC2 => (true, [&frame[..], &[obs::tac::GLOB, obs::tac::CAND]].concat()),
+            _ => {
+                return Err(format!(
+                    "inference server at {} speaks another protocol: {:?}",
+                    socket.display(),
+                    String::from_utf8_lossy(&magic)
+                ))
+            }
+        };
+        let mut body = vec![0u8; 4 * want.len()];
+        s.read_exact(&mut body)
+            .map_err(|e| format!("inference server at {}: short hello: {e}", socket.display()))?;
+        let dims: Vec<usize> = body
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| u32::from_le_bytes(*b))
+            .map(|b| u32::from_le_bytes(*b) as usize)
             .collect();
-        let want = [obs::HEADER_INTS, obs::TOK_FEATS, obs::CAND_FEATS].map(|x| x as u32);
-        if &hello[..8] != MAGIC || dims != want {
+        if dims != want {
             return Err(format!(
                 "inference server at {} speaks another layout: {:?} {dims:?}, want {want:?}",
                 socket.display(),
-                String::from_utf8_lossy(&hello[..8])
+                String::from_utf8_lossy(&magic)
             ));
         }
         Ok(Self {
             socket: socket.to_path_buf(),
             stream: Mutex::new(s),
+            tactical_calc,
         })
+    }
+
+    /// The server takes the tactical extension block (`ADINFER2`): every
+    /// frame it is given must carry it.
+    #[must_use]
+    pub fn tactical_calc(&self) -> bool {
+        self.tactical_calc
     }
 
     /// The server's socket.
@@ -88,8 +120,10 @@ impl Remote {
         }
     }
 
-    /// The request bytes of `f`, and its candidate count.
-    fn encode(f: &Frame) -> Result<(Vec<u8>, usize), String> {
+    /// The request bytes of `f`, and its candidate count. With
+    /// `tactical_calc` the frame's block follows; a frame without one is
+    /// refused (a zero block would be a different input, silently).
+    fn encode(f: &Frame, tactical_calc: bool) -> Result<(Vec<u8>, usize), String> {
         let s = f.ti.len() / obs::TOK_INTS;
         let c = f.ci.len() / obs::CAND_INTS;
         if f.tf.len() != s * obs::TOK_FEATS || f.cf.len() != c * obs::CAND_FEATS {
@@ -101,11 +135,20 @@ impl Remote {
                 f.cf.len()
             ));
         }
+        if tactical_calc && (f.xg.len() != obs::tac::GLOB || f.xc.len() != c * obs::tac::CAND) {
+            return Err(format!(
+                "tactical block: {} global values and {} candidate values for {c} candidates (the host's tactical switch is off?)",
+                f.xg.len(),
+                f.xc.len()
+            ));
+        }
+        let ext = if tactical_calc { f.xg.len() + f.xc.len() } else { 0 };
         let mut req = Vec::with_capacity(
             4 * (2
                 + obs::HEADER_INTS
                 + s * (obs::TOK_INTS + obs::TOK_FEATS)
-                + c * (obs::CAND_INTS + obs::CAND_FEATS)),
+                + c * (obs::CAND_INTS + obs::CAND_FEATS)
+                + ext),
         );
         let n = |x: usize| u32::try_from(x).map_err(|_| format!("frame size {x}"));
         req.extend_from_slice(&n(s)?.to_le_bytes());
@@ -122,6 +165,11 @@ impl Remote {
         for x in &f.cf {
             req.extend_from_slice(&x.to_le_bytes());
         }
+        if tactical_calc {
+            for x in f.xg.iter().chain(&f.xc) {
+                req.extend_from_slice(&x.to_le_bytes());
+            }
+        }
         Ok((req, c))
     }
 
@@ -136,7 +184,7 @@ impl Remote {
         let mut reqs = Vec::new();
         let mut cs = Vec::with_capacity(fs.len());
         for f in fs {
-            let (r, c) = Self::encode(f)?;
+            let (r, c) = Self::encode(f, self.tactical_calc)?;
             reqs.extend_from_slice(&r);
             cs.push(c);
         }
@@ -220,7 +268,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut hello = MAGIC.to_vec();
+            let mut hello = MAGIC1.to_vec();
             for d in [obs::HEADER_INTS, obs::TOK_FEATS, obs::CAND_FEATS] {
                 hello.extend_from_slice(&(d as u32).to_le_bytes());
             }
@@ -266,7 +314,79 @@ mod tests {
         assert_eq!(out.fh[2], [10.0, 11.0, 12.0, 13.0, 14.0]);
         assert_eq!(model.calls(), 1);
         assert!(model.backend().starts_with("remote:"));
+        assert!(!model.tactical_calc());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that sends `hello` and then holds the connection open.
+    fn hello_server(name: &str, hello: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<UnixStream>) {
+        let dir = std::env::temp_dir().join(format!("adinfer-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(&hello).unwrap();
+            s
+        });
+        (sock, server)
+    }
+
+    fn hello_of(magic: &[u8], dims: &[u32]) -> Vec<u8> {
+        let mut h = magic.to_vec();
+        for d in dims {
+            h.extend_from_slice(&d.to_le_bytes());
+        }
+        h
+    }
+
+    /// `ADINFER2`: the frame's block follows the `ADINFER1` bytes, which are
+    /// the same as without it; a frame without a block is refused.
+    #[test]
+    fn adinfer2_appends_the_tactical_block() {
+        let mut f = Frame::default();
+        f.header[0] = 27;
+        f.ti = vec![7; 2 * obs::TOK_INTS];
+        f.tf = vec![0.5; 2 * obs::TOK_FEATS];
+        f.ci = vec![1; 3 * obs::CAND_INTS];
+        f.cf = vec![0.25; 3 * obs::CAND_FEATS];
+        let (plain, _) = Remote::encode(&f, false).unwrap();
+        assert!(Remote::encode(&f, true).is_err(), "no block");
+        f.xg = (0..obs::tac::GLOB).map(|i| i as f32).collect();
+        f.xc = (0..3 * obs::tac::CAND).map(|i| 100.0 + i as f32).collect();
+        assert_eq!(Remote::encode(&f, false).unwrap().0, plain, "ADINFER1 ignores the block");
+        let (req, c) = Remote::encode(&f, true).unwrap();
+        assert_eq!(c, 3);
+        assert_eq!(&req[..plain.len()], &plain[..]);
+        let tail: Vec<f32> = req[plain.len()..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(tail, [f.xg.clone(), f.xc.clone()].concat());
+        assert_eq!(req.len() - plain.len(), 96 + 64 * 3);
+        f.xc.pop();
+        assert!(Remote::encode(&f, true).is_err(), "a short candidate block");
+    }
+
+    /// The hello, from the literal bytes of `sts2eval/adinfer.py`.
+    #[test]
+    fn hellos_of_both_protocols_and_refused_ones() {
+        let (sock, server) = hello_server("h2", hello_of(b"ADINFER2", &[34, 22, 14, 24, 16]));
+        let r = Remote::connect(&sock).unwrap();
+        assert!(r.tactical_calc());
+        drop(server.join().unwrap());
+        for (name, hello) in [
+            ("w2", hello_of(b"ADINFER2", &[34, 22, 14, 24, 15])),
+            ("w1", hello_of(b"ADINFER1", &[34, 22, 15])),
+            ("m", hello_of(b"ADINFER3", &[34, 22, 14])),
+        ] {
+            let (sock, server) = hello_server(name, hello);
+            assert!(Remote::connect(&sock).is_err(), "{name}");
+            drop(server.join().unwrap());
+        }
     }
 
     #[test]

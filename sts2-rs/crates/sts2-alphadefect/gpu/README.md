@@ -69,6 +69,15 @@ PY=/usr/local/bin/python CKPT=/root/sts2/gpu/model/v32260_ema.pt \
   - then `run_eval ... --infer remote:/tmp/ad0.sock`.
 - A self-check and timing against `check_framenet.py`'s frames: `python infer_server.py --ckpt v32260_ema.pt --selftest frames.npy`.
 
+## Checkpoints with `tactical_calc = 1` (`ADINFER2`)
+
+A checkpoint whose `config.model.tactical_calc` is 1 reads the tactical extension block (`glob_tc` 24 per frame, `cand_tc` 16 per candidate).
+
+- **Hello.** The server sends `b"ADINFER2" + (34, 22, 14, 24, 16)`. Each request is the `ADINFER1` request followed by `f32[24]` and `f32[C × 16]`. Replies are unchanged. Other checkpoints speak `ADINFER1`, byte for byte as before.
+- **Client.** `run_eval` reads the hello and turns the switch on for its run's host (`ObsState::set_tactical`), so every observed frame carries the block, the search worlds' too. Their records carry `"tactical_calc": 1`. Other examples do not turn it on: against such a server they exit with code 75 at the first call.
+- **Server.** `--impl auto` (the default) sends a checkpoint with layers `BatchFrameNet` does not have (`POLICY_ONLY` in `infer_server.py`: `tactical_calc`, `domain_calc`, `xmem_attn`, `typed_stem`, …) through `--impl policy`: `sts2eval.policy_batch.BatchPolicy` from `AlphaDefect-Public` (`game-v0.114.0`, `b74e355` or later) behind this file's socket loop. Precision is `fp32_strict` (`--bf16` or `--dtype bf16`: `bf16_trunk`). `--stage-b`, `--selftest`, `--no-graphs`, `--length-batching` and `tf32` are batch-path flags.
+- **Adapter.** Build against an adapter whose `Host::observe` fills the block (`rust-adapter` `feat/adinfer2`).
+
 ## Measured (2026-11-29, Vast 4×RTX 4090, EPYC 7663 224 vCPU)
 
 **Agreement with tract.**

@@ -437,6 +437,8 @@ pub(crate) mod golden {
             p: f.p,
             tok_base: f.tok_base,
             cand_base: f.cand_base,
+            xg: f.xg.clone(),
+            xc: f.xc.clone(),
         }
     }
 

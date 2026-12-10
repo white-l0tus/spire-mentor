@@ -1800,6 +1800,9 @@ fn main() {
     }
     let end = (args.start + args.count).min(seeds.len());
     let mut carry = fool_alphadefect_adapter::obs::ObsState::default();
+    // A server that takes the tactical block (`ADINFER2`): every run's host,
+    // and so every search world copied from it, encodes it.
+    carry.set_tactical(model.tactical_calc());
     for (idx, seed) in seeds.iter().enumerate().take(end).skip(args.start) {
         if idx % args.shard.1 != args.shard.0 {
             continue;
@@ -1820,6 +1823,10 @@ fn main() {
                        "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
         });
         rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
+        // The model read the tactical block (an `ADINFER2` server).
+        if model.tactical_calc() {
+            rec["tactical_calc"] = json!(1);
+        }
         // A non-default mode is recorded with the vocabulary keys the encoder has missed
         // so far in this process (header 14 counts them); standard rows are unchanged.
         if !args.game_mode.is_default() {
@@ -1943,6 +1950,66 @@ mod tests {
             let (_, world) = ws.host_rm(&w);
             assert!(world.run_state.game_mode.is_dread());
             assert_eq!(world.combat.as_ref().expect("a fight").dominion, dominion);
+        }
+    }
+
+    /// With the tactical switch on the run's latches, every observed frame
+    /// carries the block, in a fight and out of one, and so do the frames of
+    /// the search worlds copied from the host.
+    #[test]
+    fn tactical_runs_and_their_ad_worlds_carry_the_block() {
+        use sts2_alphadefect::ad_search::Worlds as _;
+        use fool_alphadefect_adapter::obs::{tac, ObsState};
+        let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        sts2_core::event_log::arm_new_combats(true);
+        let cfg = RunConfig {
+            seed: "TACWORLDS".into(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let whole = |f: &fool_alphadefect_adapter::obs::Frame| {
+            f.xg.len() == tac::GLOB && f.xc.len() == f.num_cands() * tac::CAND
+        };
+        for on in [false, true] {
+            let mut carry = ObsState::default();
+            carry.set_tactical(on);
+            let (mut host, mut rm) =
+                Host::new_run_after_mode(carry, &cfg, GameMode::Dread).expect("a run");
+            let mut stepped = false;
+            let mut out_of_fight = 0;
+            for _ in 0..200 {
+                let f = host.observe(&mut rm, stepped).expect("a frame");
+                if on {
+                    assert!(whole(&f.frame), "a frame without the block");
+                } else {
+                    assert!(f.frame.xg.is_empty() && f.frame.xc.is_empty());
+                }
+                if rm.phase() == Phase::Combat {
+                    break;
+                }
+                out_of_fight += 1;
+                host.step(&mut rm, 0).expect("a step");
+                stepped = true;
+            }
+            assert!(out_of_fight > 0 && rm.phase() == Phase::Combat);
+            assert!(host.obs_state().tactical() == on);
+            let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+            let mut w = ws.start(1, 0).expect("a world");
+            for _ in 0..6 {
+                let f = ws.frame(&w);
+                if on {
+                    assert!(whole(f), "a search frame without the block");
+                    assert!(f.xg.iter().any(|&x| x != 0.0));
+                } else {
+                    assert!(f.xg.is_empty() && f.xc.is_empty());
+                }
+                if f.header[sts2_alphadefect::ad_search::hdr::DONE] != 0 {
+                    break;
+                }
+                ws.step(&mut w, 0).expect("a world step");
+            }
         }
     }
 

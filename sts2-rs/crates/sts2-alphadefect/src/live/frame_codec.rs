@@ -43,6 +43,8 @@ pub fn copy(f: &Frame) -> Frame {
     c.tp.clone_from(&f.tp);
     c.ci.clone_from(&f.ci);
     c.cf.clone_from(&f.cf);
+    c.xg.clone_from(&f.xg);
+    c.xc.clone_from(&f.xc);
     c.tok_base = f.tok_base;
     c.cand_base = f.cand_base;
     c
