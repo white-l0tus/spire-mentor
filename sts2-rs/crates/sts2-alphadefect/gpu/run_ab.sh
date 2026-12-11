@@ -195,6 +195,12 @@ for v in "${VARIANTS[@]}"; do
   esac
   # shellcheck disable=SC2206
   args+=(${RUN_ARGS:-})
+  # Auto-include --telemetry --record-actions whenever running run_eval against a sts2bench seed pool
+  # (opt-out with NO_TELEMETRY=1; avoids re-running 10k evals just to collect telemetry/replays).
+  if [ "${NO_TELEMETRY:-0}" != "1" ] && [ "$bin" = "$BIN" ] && [[ "$SEEDS" == *sts2bench* ]]; then
+    [[ " ${args[*]} " == *" --telemetry "* ]] || args+=(--telemetry)
+    [[ " ${args[*]} " == *" --record-actions "* ]] || args+=(--record-actions)
+  fi
   mkdir -p "$OUT/$v"
   for ((k = 0; k < K; k++)); do
     if [ "$INFER" = remote ]; then
