@@ -30437,6 +30437,7 @@ mod tests {
         dispatch_after_turn_end(&mut state, &TurnSideCtx { side: Side::Enemy });
         assert_eq!(state.combat_log.player_plating_early_tick, Some((uid.0, 2, 1)));
         let mut ended = state.clone();
+        ended.phase = crate::CombatPhase::PlayerPlayPhase; // the phase a turn can be ended from
         let _ = crate::combat_loop::end_player_turn_phase_one(&mut ended);
         assert_eq!(ended.combat_log.player_plating_early_tick, None, "the end of turn clears it");
 
