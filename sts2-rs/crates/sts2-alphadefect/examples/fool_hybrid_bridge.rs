@@ -486,10 +486,11 @@ fn candidate(
             put("label", json!(format!("Take potion {k:?}")));
             put("id", json!(format!("{k:?}")));
         }
-        RunChoice::RewardRelic(r) => {
+        RunChoice::RewardRelic { relic, is_wax } => {
             put("kind", json!("reward_relic"));
-            put("label", json!(format!("Take relic {r:?}")));
-            put("id", json!(format!("{r:?}")));
+            put("label", json!(format!("Take relic {relic:?}")));
+            put("id", json!(format!("{relic:?}")));
+            put("is_wax", json!(is_wax));
         }
         RunChoice::RewardSpecialCard(idx) => {
             let e = reward(*idx);

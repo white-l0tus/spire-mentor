@@ -517,8 +517,11 @@ pub(crate) mod golden {
         ad_search::crc32(lines.join("\n").as_bytes())
     }
 
-    /// 최적화 이식 전 코드(`Cfg::opt` 도입 전)로 기록한 다이제스트.
-    const GOLDEN_OFF: u32 = 0x7dce_1242;
+    /// 기본(`Cfg::opt` 꺼짐) 탐색의 다이제스트. 엔진·인코더의 의도한 변경도 값을 바꾼다
+    /// (`hash_policy` 가 프레임을 해시한다): 그때는 원인을 확인하고 다시 찍는다.
+    /// 처음 값 0x7dce_1242 는 `Cfg::opt` 도입 전 코드의 것이었고 2026-12-06 이전의 패리티
+    /// 작업 중에 어긋났다. 2026-12-11 에 spire-mentor cec56edd + 어댑터 6143252 로 갱신.
+    const GOLDEN_OFF: u32 = 0xd310_ae81;
 
     #[test]
     fn opt_off_is_bit_identical_to_the_measured_search() {

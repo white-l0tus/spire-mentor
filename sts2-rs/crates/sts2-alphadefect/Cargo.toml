@@ -18,6 +18,22 @@ path = "src/lib.rs"
 name = "SimAdvisor"
 path = "src/main.rs"
 
+[features]
+# `collect_ad_pairs` and `skl_audit` call `EngineWorlds::stop_at_macro`, which was
+# never committed, so they do not compile. The feature keeps them out of the
+# default `cargo test` / `cargo build --examples`; enable it once the method exists.
+needs-stop-at-macro = []
+
+[[example]]
+name = "collect_ad_pairs"
+path = "examples/collect_ad_pairs.rs"
+required-features = ["needs-stop-at-macro"]
+
+[[example]]
+name = "skl_audit"
+path = "examples/skl_audit.rs"
+required-features = ["needs-stop-at-macro"]
+
 [[example]]
 name = "fidelity"
 path = "examples/fidelity.rs"
