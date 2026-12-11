@@ -1,0 +1,3 @@
+# Fixed cross-language vectors. Never rewrite line endings in them.
+*.s2t binary
+*.json text eol=lf
