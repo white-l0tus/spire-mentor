@@ -103,6 +103,9 @@
 //! One run at a time per process by default: shard seeds over processes with
 //! `--shard K/N`.
 //!
+//! `--dump-ad-trace FILE` (with `--ad`): per AD search root, every
+//! candidate's per-world returns as a JSON line (`run_eval/ad_trace.rs`).
+//!
 //! `--concurrent N` (greedy mode with `--infer remote:SOCKET`; 1, the default,
 //! is the one-run loop): N runs at a time, each on its own thread, over one
 //! connection that sends their model calls together (`remote::Remote::
@@ -147,6 +150,8 @@ use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::GameMode;
 use sts2_core::GameVersion;
 
+#[path = "run_eval/ad_trace.rs"]
+mod ad_trace;
 #[path = "run_eval/telemetry.rs"]
 mod telemetry;
 
@@ -232,6 +237,9 @@ struct Args {
     ooc: Option<ooc_search::Cfg>,
     /// `--concurrent`: runs played at a time, over one server connection.
     concurrent: usize,
+    /// `--dump-ad-trace`: the file, and its writer once `main` opened it.
+    dump_ad_trace: Option<PathBuf>,
+    ad_trace: Option<ad_trace::Sink>,
 }
 
 impl Args {
@@ -250,7 +258,7 @@ fn usage() -> ! {
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [-v] \
+         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -314,6 +322,8 @@ fn parse_from(v: Vec<String>) -> Args {
         record_actions: false,
         ooc: None,
         concurrent: 1,
+        dump_ad_trace: None,
+        ad_trace: None,
     };
     let mut ooc = ooc_search::Cfg::default();
     let (mut ooc_on, mut ooc_options) = (false, false);
@@ -364,6 +374,7 @@ fn parse_from(v: Vec<String>) -> Args {
             "--sims" => a.sims = next().parse().unwrap_or_else(|_| usage()),
             "--boss-sims" => a.boss_sims = next().parse().unwrap_or_else(|_| usage()),
             "--trees" => a.trees = next().parse().unwrap_or_else(|_| usage()),
+            "--dump-ad-trace" => a.dump_ad_trace = Some(PathBuf::from(next())),
             "--concurrent" => a.concurrent = next().parse().unwrap_or_else(|_| usage()),
             "--rayon" => a.rayon = next().parse().unwrap_or_else(|_| usage()),
             "--max-steps" => a.max_steps = next().parse().unwrap_or_else(|_| usage()),
@@ -584,7 +595,7 @@ fn parse_from(v: Vec<String>) -> Args {
     {
         usage();
     }
-    if a.concurrent == 0 {
+    if a.concurrent == 0 || (a.dump_ad_trace.is_some() && !a.ad) {
         usage();
     }
     if a.concurrent > 1 && (a.mode != Mode::Greedy || a.remote_socket().is_none()) {
@@ -1259,8 +1270,29 @@ fn play_run(
             let dec = sts2_alphadefect::ad_search::decision_seed(seed, steps);
             let got = {
                 let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
-                sts2_alphadefect::ad_search::search(
-                    &mut ws, model, &f.frame, &probs, dec, ctx, &step_cfg,
+                let at = || {
+                    let player = &rm.combat.as_ref().expect("a fight").player;
+                    ad_trace::Root {
+                        seed,
+                        step: steps,
+                        floor: header[7],
+                        act: header[6],
+                        room_type: &room,
+                        hp: player.current_hp,
+                        max_hp: player.max_hp,
+                        n_potions: player.potions.len(),
+                    }
+                };
+                ad_trace::traced_search(
+                    args.ad_trace.as_ref(),
+                    at,
+                    &mut ws,
+                    model,
+                    &f.frame,
+                    &probs,
+                    dec,
+                    ctx,
+                    &step_cfg,
                 )
             };
             let ms = ts.elapsed().as_secs_f64() * 1000.0;
@@ -1775,7 +1807,13 @@ impl Rules35 {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
+    args.ad_trace = args.dump_ad_trace.as_ref().map(|p| {
+        ad_trace::Sink::open(p).unwrap_or_else(|e| {
+            eprintln!("run_eval: ad trace: {e}");
+            std::process::exit(2)
+        })
+    });
     // The search's root-parallel trees run on rayon; one process plays one
     // run, so by default each process keeps to one core (the trees' seeds
     // fix the result whatever the pool size).
@@ -2146,6 +2184,151 @@ mod tests {
                 ws.step(&mut w, 0).expect("a world step");
             }
         }
+    }
+
+    /// Equal priors, a value that depends on the frame.
+    struct Flat;
+
+    impl sts2_alphadefect::ad_search::Eval for Flat {
+        fn eval(
+            &self,
+            frames: &[&fool_alphadefect_adapter::obs::Frame],
+        ) -> Result<Vec<(Vec<f64>, f64)>, String> {
+            Ok(frames
+                .iter()
+                .map(|f| {
+                    let n = f.num_cands();
+                    let bytes: Vec<u8> = f.header.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let v = f64::from(sts2_alphadefect::ad_search::crc32(&bytes) % 1000) / 1000.0;
+                    (vec![1.0 / n as f64; n], v)
+                })
+                .collect())
+        }
+    }
+
+    /// `--dump-ad-trace`: a searched root is one line that the analysis script
+    /// reads, the search is the untraced one, and no file means no line.
+    #[test]
+    fn ad_trace_lines_match_the_search_and_the_script_reads_them() {
+        use sts2_alphadefect::ad_search::{self, FightCtx};
+        assert!(parse("--ad").dump_ad_trace.is_none());
+        assert!(parse("--ad --dump-ad-trace t.jsonl")
+            .dump_ad_trace
+            .is_some());
+
+        let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        sts2_core::event_log::arm_new_combats(true);
+        let cfg = RunConfig {
+            seed: "W1_0".into(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        };
+        let (mut host, mut rm) =
+            Host::new_run_after_mode(Default::default(), &cfg, GameMode::Standard).expect("a run");
+        let mut stepped = false;
+        let frame = loop {
+            let f = host.observe(&mut rm, stepped).expect("a frame");
+            if rm.phase() == Phase::Combat && first_index(&frame_keys(&f.frame)).len() > 1 {
+                break f.frame;
+            }
+            host.step(&mut rm, 0).expect("a step");
+            stepped = true;
+        };
+        let p = vec![1.0 / frame.num_cands() as f64; frame.num_cands()];
+        let ad = ad_search::Cfg::default();
+        let path = std::env::temp_dir().join(format!("ad_trace_{}.jsonl", std::process::id()));
+        std::fs::write(&path, "{\"cut").expect("a cut line");
+        let sink = ad_trace::Sink::open(&path).expect("sink");
+        let run = |sink: Option<&ad_trace::Sink>| {
+            let mut ws = sts2_alphadefect::ad_world::EngineWorlds::new(&rm, &host);
+            let at = || ad_trace::Root {
+                seed: "W1_0",
+                step: 3,
+                floor: 48,
+                act: 2,
+                room_type: "Boss",
+                hp: 40,
+                max_hp: 75,
+                n_potions: 1,
+            };
+            let ctx = FightCtx::default();
+            ad_trace::traced_search(sink, at, &mut ws, &Flat, &frame, &p, 7, ctx, &ad)
+                .expect("search")
+        };
+        let plain = run(None);
+        let traced = run(Some(&sink));
+        assert_eq!(
+            (plain.best, &plain.q, plain.sims),
+            (traced.best, &traced.q, traced.sims)
+        );
+
+        let text = std::fs::read_to_string(&path).expect("trace");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "the cut line and one root");
+        let rec: Value = serde_json::from_str(lines[1]).expect("json");
+        assert_eq!(rec["chosen_idx"], json!(traced.best));
+        assert_eq!(
+            rec["changed"],
+            json!(rec["chosen_idx"] != rec["greedy_idx"])
+        );
+        let cands = rec["candidates"].as_array().expect("candidates");
+        assert!(cands.len() > 1);
+        assert!(cands.iter().any(|c| c["action_idx"] == rec["greedy_idx"]));
+        for &(i, q, n) in &traced.q {
+            let c = cands
+                .iter()
+                .find(|c| c["action_idx"] == json!(i))
+                .expect("visited");
+            let values = c["values"].as_array().expect("values");
+            assert_eq!(values.len(), n as usize);
+            assert_eq!(c["seeds"].as_array().map(Vec::len), Some(values.len()));
+            let mean = values.iter().filter_map(Value::as_f64).sum::<f64>() / f64::from(n);
+            assert!((mean - q).abs() < 1e-6);
+        }
+
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/analyze_ad_trace_gate0.py"
+        );
+        let analyze = || {
+            let got = std::process::Command::new("python3")
+                .args(["-I", script, "--json"])
+                .arg(&path)
+                .output()
+                .expect("python3");
+            assert!(
+                got.status.success(),
+                "{}",
+                String::from_utf8_lossy(&got.stderr)
+            );
+            serde_json::from_slice::<Value>(&got.stdout).expect("report")
+        };
+        let report = analyze();
+        assert_eq!(report["roots"], json!(1));
+        assert_eq!(report["bad_lines"], json!(1));
+        assert_eq!(report["gate0_2"]["f48_roots"], json!(1));
+
+        // A root with known numbers: d = 0.045, se = 0.0029, both halves.
+        let root = json!({
+            "seed": "A", "step": 1, "floor": 48, "greedy_idx": 0, "chosen_idx": 1,
+            "changed": true, "lam": 0.06, "min_visits": 4,
+            "candidates": [
+                {"action_idx": 0, "prior": 0.5, "seeds": [0, 1, 2, 3], "values": [0.1, 0.1, 0.1, 0.1]},
+                {"action_idx": 1, "prior": 0.5, "seeds": [0, 1, 2, 3], "values": [0.14, 0.15, 0.14, 0.15]},
+            ],
+        });
+        std::fs::write(&path, format!("{root}\n{root}\n")).expect("a trace");
+        let report = analyze();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(report["roots"], json!(1), "a repeated root counts once");
+        let one = &report["gate0_1"];
+        assert_eq!(one["share_t_lt_1"], json!(0.0));
+        assert_eq!(one["buckets"]["t>=2"]["n"], json!(2));
+        let gain = one["buckets"]["t>=2"]["mean"].as_f64().expect("a gain");
+        assert!((gain - 0.045).abs() < 1e-9);
+        assert_eq!(report["gate0_2"]["small_d_t_ge_3_roots"], json!(1));
     }
 
     #[test]
