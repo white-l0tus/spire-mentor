@@ -1552,7 +1552,9 @@ dependencies = [
 name = "sts2-alphadefect"
 version = "0.0.1"
 dependencies = [
+ "flate2",
  "fool-alphadefect-adapter",
+ "libloading",
  "mimalloc",
  "ort",
  "rayon",

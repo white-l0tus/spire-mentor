@@ -28,6 +28,7 @@ pub mod ad_live;
 pub mod ad_opt;
 pub mod ad_search;
 pub mod ad_world;
+pub mod aoti;
 pub mod backend;
 pub mod boundary_utility;
 pub mod choice_order;

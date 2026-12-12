@@ -39,7 +39,7 @@ const MAGIC1: &[u8; 8] = b"ADINFER1";
 const MAGIC2: &[u8; 8] = b"ADINFER2";
 const ERR: u32 = u32::MAX;
 /// The exit code of a process whose inference server failed (`EX_TEMPFAIL`).
-pub const EXIT_SERVER_LOST: i32 = 75;
+pub const EXIT_SERVER_LOST: i32 = crate::model::EXIT_MODEL_LOST;
 
 /// A connection to one inference server. Calls are serialized (one request
 /// in flight per process, as the callers are), unless the connection is shared

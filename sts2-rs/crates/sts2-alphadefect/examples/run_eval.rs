@@ -100,6 +100,13 @@
 //! Many processes share one server, which batches their frames; a lost
 //! server ends the process (no fallback). See `gpu/README.md`.
 //!
+//! `--infer aoti:DIR[:GPU]` (or `aoti:DIR:cpu`): the same model calls run in
+//! this process, on the checkpoint compiled ahead of time into `DIR`
+//! (`sts2_alphadefect::aoti`, `python -m sts2eval.export_aoti`), through
+//! `libsts2_aoti` (`STS2_AOTI_LIB`, else the one in `DIR`, else the
+//! system's). No server and no Python. The device is the manifest's kind, GPU
+//! 0 by default. A failed call ends the process (no fallback).
+//!
 //! `--fight-net FILE` (별칭 `--net`)은 지정한 방에서 `boss2_eval`의 정책 C처럼
 //! 규칙 적용 후 세그먼트 탐색을 실행한다. 선택된 수순은 합법인 동안 따르고,
 //! 탐색이 변경을 제안하지 않으면 규칙 또는 greedy 결정을 유지한다.
@@ -111,16 +118,16 @@
 //! `--dump-ad-trace FILE` (with `--ad`): per AD search root, every
 //! candidate's per-world returns as a JSON line (`run_eval/ad_trace.rs`).
 //!
-//! `--concurrent N` (greedy mode with `--infer remote:SOCKET`; 1, the default,
-//! is the one-run loop): N runs at a time, each on its own thread, over one
-//! connection that sends their model calls together (`remote::Remote::
-//! connect_shared`). Every run plays as it does alone. What can differ from one
+//! `--concurrent N` (greedy mode with `--infer remote:SOCKET` or
+//! `aoti:DIR`; 1, the default, is the one-run loop): N runs at a time, each on
+//! its own thread, over one connection (or one compiled model) that takes
+//! their model calls together (`Model::open_shared`). Every run plays as it does alone. What can differ from one
 //! run at a time: the records' order, as each is written when its run ends (so
 //! a killed process loses only the runs it was in); timings; `cpu_s`, which is
 //! the run's thread's; `model_trips` and `model_cache_hits` (a frame cache per
 //! thread); `vocab_missing` and `ad_prof`, which are counted over the process.
 //! Two more things depend on the load, as they do with more shards: the rules'
-//! time budgets (`--rules-budget-ms`), and the last bits of a server's floats,
+//! time budgets (`--rules-budget-ms`), and the last bits of the model's floats,
 //! which depend on the batch a frame was in.
 //!
 //! ```text
@@ -133,7 +140,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -242,7 +249,7 @@ struct Args {
     record_actions: bool,
     /// `--ooc-search`: the out-of-combat lookahead and its settings.
     ooc: Option<ooc_search::Cfg>,
-    /// `--concurrent`: runs played at a time, over one server connection.
+    /// `--concurrent`: runs played at a time, over one batching model.
     concurrent: usize,
     /// `--dump-ad-trace`: the file, and its writer once `main` opened it.
     dump_ad_trace: Option<PathBuf>,
@@ -250,16 +257,16 @@ struct Args {
 }
 
 impl Args {
-    /// The server socket `--infer` names, if it names one.
-    fn remote_socket(&self) -> Option<&Path> {
-        self.infer.strip_prefix("remote:").map(Path::new)
+    /// `--infer` names a backend that takes several threads' calls together.
+    fn batches(&self) -> bool {
+        self.infer.starts_with("remote:") || self.infer.starts_with("aoti:")
     }
 }
 
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
@@ -612,8 +619,8 @@ fn parse_from(v: Vec<String>) -> Args {
     if a.concurrent == 0 || (a.dump_ad_trace.is_some() && !a.ad) {
         usage();
     }
-    if a.concurrent > 1 && (a.mode != Mode::Greedy || a.remote_socket().is_none()) {
-        eprintln!("--concurrent needs --mode greedy and --infer remote:SOCKET");
+    if a.concurrent > 1 && (a.mode != Mode::Greedy || !a.batches()) {
+        eprintln!("--concurrent needs --mode greedy and --infer remote:SOCKET or aoti:DIR");
         std::process::exit(2)
     }
     let rules = a.draw_first || a.lethal || a.reorder || a.next_lethal || a.veto || a.overblock;
@@ -1862,9 +1869,10 @@ fn main() {
         })
     });
     // One model, or one per run played at a time.
-    let models = match args.remote_socket() {
-        Some(socket) if args.concurrent > 1 => Model::remote_shared(socket, args.concurrent),
-        _ => Model::open(&args.infer, &args.model).map(|m| vec![m]),
+    let models = if args.concurrent > 1 {
+        Model::open_shared(&args.infer, args.concurrent)
+    } else {
+        Model::open(&args.infer, &args.model).map(|m| vec![m])
     }
     .unwrap_or_else(|e| {
         eprintln!("run_eval: model: {e}");
@@ -1990,7 +1998,7 @@ fn write_record(out: &mut dyn std::io::Write, idx: usize, seed: &str, rec: &Valu
 
 /// `--concurrent`: the runs of `todo`, one thread per model, each thread
 /// taking the next run when it finishes one. The models share a connection
-/// ([`Model::remote_shared`]); a thread with no run left drops its model, so
+/// or a compiled model ([`Model::open_shared`]); a thread with no run left drops its model, so
 /// the others' calls no longer wait for it.
 ///
 /// Every run starts from the latches of a fresh process. The ones a run
@@ -2353,7 +2361,10 @@ mod tests {
     fn concurrent_is_one_unless_asked() {
         assert_eq!(parse("--infer remote:s.sock").concurrent, 1);
         let p = parse("--concurrent 8 --infer remote:s.sock --ad");
-        assert_eq!((p.concurrent, p.remote_socket()), (8, Some(Path::new("s.sock"))));
+        assert!(p.concurrent == 8 && p.batches());
+        let p = parse("--concurrent 4 --infer aoti:model:1");
+        assert!(p.concurrent == 4 && p.batches() && p.infer == "aoti:model:1");
+        assert!(!parse("").batches());
     }
 
     #[test]

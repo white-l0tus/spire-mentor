@@ -1,8 +1,9 @@
 //! The AlphaDefect Fool model (`fool_<version>.onnx`, the single-frame export of
 //! `experiments/advisor/framenet.py`) through tract, through ONNX Runtime
 //! ([`ort_rt`]: its CPU or DirectML execution provider, the library loaded at
-//! run time), or through a remote batched GPU server ([`crate::remote`],
-//! `run_eval --infer remote:SOCKET`).
+//! run time), through a remote batched GPU server ([`crate::remote`],
+//! `run_eval --infer remote:SOCKET`), or compiled for the GPU and run in this
+//! process ([`crate::aoti`], `run_eval --infer aoti:DIR`).
 //!
 //! The in-game advisor opens it with [`Model::load_preferred`]
 //! (`STS2_INFER_BACKEND`): ONNX Runtime when its library is there, tract
@@ -25,7 +26,8 @@ use tract_onnx::prelude::*;
 type Plan = std::sync::Arc<TypedSimplePlan>;
 
 /// The loaded model: tract's optimized plan (the default, the in-game
-/// advisor's), or a connection to a remote inference server.
+/// advisor's), a connection to a remote inference server, or a compiled
+/// package.
 #[derive(Debug)]
 pub struct Model {
     backend: Backend,
@@ -53,6 +55,9 @@ struct FrameCache {
     map: std::collections::HashMap<(u64, u64), Output>,
     hits: u64,
 }
+
+/// The exit code of a process that lost its batching backend (`EX_TEMPFAIL`).
+pub const EXIT_MODEL_LOST: i32 = 75;
 
 /// Entries kept before the cache starts over (an Output is under 1 KB).
 const CACHE_CAP: usize = 16_384;
@@ -86,6 +91,7 @@ enum Backend {
     Ort(Box<OrtRt>),
     #[cfg(unix)]
     Remote(crate::remote::Remote),
+    Aoti(crate::aoti::Aoti),
 }
 
 /// ONNX Runtime, and tract behind it: the first failed run (a lost GPU, a
@@ -440,13 +446,49 @@ impl Model {
         }
     }
 
-    /// A shared connection's round trips and the frames they carried, over all
-    /// its workers ([`Self::remote_shared`]).
+    /// The compiled model at `spec` (`DIR[:GPU]` or `DIR:cpu`,
+    /// [`crate::aoti`]) for `workers` threads, a model for each: what they ask
+    /// at the same time runs as one batch. A worker with no more work drops
+    /// its model. As with [`Self::remote`] there is no fallback: a failed call
+    /// ends the process.
+    ///
+    /// # Errors
+    ///
+    /// The export or its library does not load.
+    pub fn aoti(spec: &str, workers: usize) -> Result<Vec<Self>, String> {
+        let clients = crate::aoti::Aoti::open(spec, workers)?;
+        Ok(clients
+            .into_iter()
+            .map(|a| Self::with(Backend::Aoti(a)))
+            .collect())
+    }
+
+    /// The model a batching backend spec names (`remote:SOCKET` or
+    /// `aoti:DIR[:GPU]`) for `workers` threads at a time, a model for each.
+    ///
+    /// # Errors
+    ///
+    /// Another spec, or as [`Self::remote_shared`] and [`Self::aoti`].
+    pub fn open_shared(spec: &str, workers: usize) -> Result<Vec<Self>, String> {
+        match spec.split_once(':') {
+            Some(("remote", sock)) if !sock.is_empty() => {
+                Self::remote_shared(Path::new(sock), workers)
+            }
+            Some(("aoti", dir)) if !dir.is_empty() => Self::aoti(dir, workers),
+            _ => Err(format!(
+                "{spec:?} does not batch (remote:SOCKET | aoti:DIR[:GPU])"
+            )),
+        }
+    }
+
+    /// A shared backend's round trips and the frames they carried, over all
+    /// its workers ([`Self::open_shared`]).
     #[must_use]
     pub fn shared_trips(&self) -> Option<(u64, u64)> {
         match &self.backend {
             #[cfg(unix)]
             Backend::Remote(r) => r.shared_trips(),
+            Backend::Aoti(a) => Some(a.trips()),
             _ => None,
         }
     }
@@ -454,12 +496,12 @@ impl Model {
     /// Open the model a backend spec names: `tract`, `ort-cpu` or `ort-dml`
     /// (the ONNX file at `onnx`; an ONNX Runtime one that does not open is
     /// an error, not tract), `auto` ([`Self::load_chain`], its note on
-    /// stderr) or `remote:SOCKET`.
+    /// stderr), `remote:SOCKET` or `aoti:DIR[:GPU]`.
     ///
     /// # Errors
     ///
     /// An unknown spec, or the backend's own failure ([`Model::load`],
-    /// [`Model::remote`]).
+    /// [`Model::remote`], [`Model::aoti`]).
     pub fn open(spec: &str, onnx: &Path) -> Result<Self, String> {
         match spec.split_once(':') {
             None if spec == "tract" => Self::load(onnx),
@@ -472,26 +514,28 @@ impl Model {
                 m
             }),
             Some(("remote", sock)) if !sock.is_empty() => Self::remote(Path::new(sock)),
+            Some(("aoti", dir)) if !dir.is_empty() => Ok(Self::aoti(dir, 1)?.remove(0)),
             _ => Err(format!(
-                "unknown inference backend {spec:?} (tract | ort-cpu | ort-dml | auto | remote:SOCKET)"
+                "unknown inference backend {spec:?} (tract | ort-cpu | ort-dml | auto | remote:SOCKET | aoti:DIR[:GPU|:cpu])"
             )),
         }
     }
 
     /// The backend takes the tactical extension block: the hosts that encode
     /// its frames must have it on (`ObsState::set_tactical`). Only a remote
-    /// `ADINFER2` server does.
+    /// `ADINFER2` server and a compiled checkpoint with `tactical_calc` do.
     #[must_use]
     pub fn tactical_calc(&self) -> bool {
         match &self.backend {
             #[cfg(unix)]
             Backend::Remote(r) => r.tactical_calc(),
+            Backend::Aoti(a) => a.tactical_calc(),
             _ => false,
         }
     }
 
-    /// The backend answering now: `tract`, `ort-cpu`, `ort-dml` or
-    /// `remote:SOCKET`.
+    /// The backend answering now: `tract`, `ort-cpu`, `ort-dml`,
+    /// `remote:SOCKET` or `aoti:DIR[:GPU]`.
     #[must_use]
     pub fn backend(&self) -> String {
         match &self.backend {
@@ -499,6 +543,7 @@ impl Model {
             Backend::Ort(o) => o.name().into(),
             #[cfg(unix)]
             Backend::Remote(r) => format!("remote:{}", r.socket().display()),
+            Backend::Aoti(a) => format!("aoti:{}", a.spec()),
         }
     }
 
@@ -592,6 +637,7 @@ impl Model {
             Backend::Ort(o) => o.eval(f),
             #[cfg(unix)]
             Backend::Remote(r) => Ok(r.eval(f)),
+            Backend::Aoti(a) => Ok(aoti_eval(a, &[f]).remove(0)),
         })?;
         self.remember(k, &o);
         Ok(o)
@@ -600,7 +646,8 @@ impl Model {
 
 impl Model {
     /// [`Self::eval`] over several frames: one round trip to a remote
-    /// server (the frames batched with the other clients'), side by side on
+    /// server or one batch of the compiled model (the frames batched with the
+    /// other clients'), side by side on
     /// [`tract_pool`] through tract or ONNX Runtime's CPU sessions, one by
     /// one through DirectML. A frame repeated in `fs` is run once.
     ///
@@ -617,24 +664,29 @@ impl Model {
             }
             Backend::Ort(o) => self.eval_side_by_side(fs, o.side_by_side(), |f| o.eval(f)),
             #[cfg(unix)]
-            Backend::Remote(r) => {
-                self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
-                let keys: Vec<(u64, u64)> = fs.iter().map(|f| frame_key(f)).collect();
-                let mut out: Vec<Option<Output>> = keys.iter().map(|&k| self.cached(k)).collect();
-                let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
-                if !unique_idx.is_empty() {
-                    let send: Vec<&Frame> = unique_idx.iter().map(|&i| fs[i]).collect();
-                    let got = self.timed(1, || r.eval_many(&send));
-                    for (&i, o) in unique_idx.iter().zip(&got) {
-                        self.remember(keys[i], o);
-                    }
-                    for (orig_i, uniq_i) in scatter {
-                        out[orig_i] = Some(got[uniq_i].clone());
-                    }
-                }
-                Ok(out.into_iter().map(|o| o.expect("answered")).collect())
+            Backend::Remote(r) => Ok(self.eval_together(fs, |fs| r.eval_many(fs))),
+            Backend::Aoti(a) => Ok(self.eval_together(fs, |fs| aoti_eval(a, fs))),
+        }
+    }
+
+    /// The batching half of [`Self::eval_many`]: the distinct frames the cache
+    /// lacks, in one call of `run`.
+    fn eval_together(&self, fs: &[&Frame], run: impl Fn(&[&Frame]) -> Vec<Output>) -> Vec<Output> {
+        self.calls.fetch_add(fs.len() as u64, Ordering::Relaxed);
+        let keys: Vec<(u64, u64)> = fs.iter().map(|f| frame_key(f)).collect();
+        let mut out: Vec<Option<Output>> = keys.iter().map(|&k| self.cached(k)).collect();
+        let (unique_idx, scatter) = dedup_batch_misses(&keys, &out);
+        if !unique_idx.is_empty() {
+            let send: Vec<&Frame> = unique_idx.iter().map(|&i| fs[i]).collect();
+            let got = self.timed(1, || run(&send));
+            for (&i, o) in unique_idx.iter().zip(&got) {
+                self.remember(keys[i], o);
+            }
+            for (orig_i, uniq_i) in scatter {
+                out[orig_i] = Some(got[uniq_i].clone());
             }
         }
+        out.into_iter().map(|o| o.expect("answered")).collect()
     }
 
     /// The local half of [`Self::eval_many`]: `run` over each distinct frame
@@ -675,6 +727,18 @@ impl Model {
     }
 }
 
+/// The compiled model's read of `fs`. Any failure ends the process, as a lost
+/// server does ([`crate::remote::Remote::eval`]): no run goes on without it.
+fn aoti_eval(a: &crate::aoti::Aoti, fs: &[&Frame]) -> Vec<Output> {
+    a.eval_many(fs).unwrap_or_else(|e| {
+        eprintln!(
+            "compiled inference failed ({}): {e}; stopping (no fallback)",
+            a.spec()
+        );
+        std::process::exit(EXIT_MODEL_LOST)
+    })
+}
+
 /// Collapse duplicate cache-miss frame keys within a single `eval_many` batch.
 /// Returns `(unique_orig_indices, (orig_index, unique_pos) pairs)` preserving
 /// first-seen order so the backend evaluates each distinct frame once.
@@ -701,13 +765,13 @@ fn dedup_batch_misses(keys: &[(u64, u64)], out: &[Option<Output>]) -> (Vec<usize
 }
 
 /// First representative in input order, class size, and compact index per original action.
-struct Classes {
-    reps: Vec<usize>,
-    counts: Vec<f32>,
+pub(crate) struct Classes {
+    pub(crate) reps: Vec<usize>,
+    pub(crate) counts: Vec<f32>,
     scatter: Vec<usize>,
 }
 
-fn candidate_classes(ti: &[i32], tf: &[f32], ci: &[i32], cf: &[f32]) -> Classes {
+pub(crate) fn candidate_classes(ti: &[i32], tf: &[f32], ci: &[i32], cf: &[f32]) -> Classes {
     use std::collections::BTreeMap;
     let tokens = ti.as_chunks::<{ obs::TOK_INTS }>().0;
     let feats: Vec<_> = tf

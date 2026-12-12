@@ -86,6 +86,10 @@ path = "examples/value_audit.rs"
 name = "infer_check"
 path = "examples/infer_check.rs"
 
+[[example]]
+name = "aoti_check"
+path = "examples/aoti_check.rs"
+
 [dependencies]
 rayon = "1"
 sts2-core = { path = "../sts2-core" }
@@ -108,6 +112,13 @@ mimalloc = { version = "0.1", default-features = false }
 # C API of ONNX Runtime 1.24, the last DirectML release
 # (Microsoft.ML.OnnxRuntime.DirectML 1.24.4), so that DLL and newer load.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+# The C interface of the compiled models (`aoti`): its library, which is
+# linked to libtorch, is opened at run time too.
+libloading = "0.9"
+
+[dev-dependencies]
+# The AOTI fixtures are gzipped.
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24", "directml"] }
