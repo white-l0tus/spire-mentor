@@ -3341,6 +3341,8 @@ pub enum DrawThen {
     FoolSadness,
     /// v0.113.0 Encore.cs (Fool): Apply<EncorePower>(1) after the draw.
     FoolEncore,
+    /// v0.115.0 SteadyCadence.cs (Fool): `MelodyCmd.LoseAll` after the draw.
+    FoolLoseMelodies,
     /// v0.113.0 TheSun.cs (Fool tarot): GainEnergy(2, 3 when the flag says
     /// upgraded) and a Soot into the discard pile after the draw.
     FoolTheSun(bool),
@@ -7933,6 +7935,7 @@ impl CombatState {
         // Melancholy's cost by 1. The damage-kill path goes through
         // `hooks::dispatch_after_death`; this direct kill bypasses it.
         self.reduce_melancholy_cost_on_death();
+        crate::hooks::compost_after_pet_death(self);
     }
 
     /// Immediately doom-kill every alive enemy whose current HP is at or below
@@ -13717,12 +13720,15 @@ fn resolve_apply_sly_in_hand(state: &mut CombatState, pc: &PendingChoice, select
 }
 
 fn resolve_apply_ethereal_in_hand(state: &mut CombatState, pc: &PendingChoice, selection: &[u8]) {
-    let Some(uid) = selected_card_uid(pc, selection) else {
-        return;
-    };
-    let idx = uid.0.get() as usize - 1;
-    if let Some(card) = state.cards.get_mut(idx) {
-        crate::card_effects::apply_ethereal_keyword(card);
+    // One pick, or SculptingStrike+'s two from v0.115.0.
+    for i in 0..selection.len() {
+        let Some(uid) = selected_card_uid(pc, &selection[i..]) else {
+            continue;
+        };
+        let idx = uid.0.get() as usize - 1;
+        if let Some(card) = state.cards.get_mut(idx) {
+            crate::card_effects::apply_ethereal_keyword(card);
+        }
     }
 }
 
@@ -25329,6 +25335,7 @@ mod tests {
             GameVersion::V0_111_0,
             GameVersion::V0_113_0,
             GameVersion::V0_114_0,
+            GameVersion::V0_115_0,
         ];
         // C# v0.107.1 / v0.111.0 `Monsters/<Class>.cs` property, apply line.
         let rows: &[(MonsterKind, PowerKind, i32, u8, i32, &[GameVersion])] = &[

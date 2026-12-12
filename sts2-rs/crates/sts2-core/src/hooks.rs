@@ -7009,6 +7009,13 @@ fn regen_tick_effects(
 #[must_use]
 pub fn after_turn_end_guard(kind: PowerKind, version: crate::GameVersion) -> SideGuard {
     match kind {
+        // v0.115.0 dropped both `AfterSideTurnEnd` overrides: KiVerse stays
+        // until its charges are spent, ShowOff until the next Shot.
+        PowerKind::KiVerse | PowerKind::ShowOff
+            if version >= crate::GameVersion::V0_115_0 =>
+        {
+            SideGuard::Always
+        }
         PowerKind::Quietus
         | PowerKind::Encore
         | PowerKind::KiVerse
@@ -7214,6 +7221,13 @@ pub fn after_turn_end(
     match power.kind {
         // v0.113.0 Fool one-turn powers: removed when the owner's side turn
         // ends (`participants.Contains(Owner)`).
+        // v0.115.0 KiVerse and ShowOff outlive the turn
+        // ([`after_turn_end_guard`]).
+        PowerKind::KiVerse | PowerKind::ShowOff
+            if state.game_version >= crate::GameVersion::V0_115_0 =>
+        {
+            None
+        }
         PowerKind::Quietus | PowerKind::Encore | PowerKind::KiVerse | PowerKind::ShowOff => {
             let mut effects = SmallVec::new();
             effects.push(Effect::RemovePower { listener });
@@ -7311,9 +7325,10 @@ pub fn after_turn_end(
             Some(effects)
         }
         // `DislikeYouPower.AfterSideTurnEnd`: removed when the PLAYER side's
-        // turn ends, whoever holds it.
+        // turn ends, whoever holds it. v0.115.0 dropped it: the power waits
+        // for a Shot at its owner (`fool::spend_dislike_you`).
         PowerKind::DislikeYou => {
-            if ctx.side != Side::Player {
+            if ctx.side != Side::Player || state.game_version >= crate::GameVersion::V0_115_0 {
                 return None;
             }
             let mut effects = SmallVec::new();
@@ -8597,7 +8612,9 @@ pub fn after_turn_end(
             // `Side::Enemy`, with no owner-side check: the +damage buff lasts
             // only through the enemy turn it was set up to amplify. Bead
             // `…wb8lk.4`.
-            if ctx.side != Side::Enemy {
+            // v0.115.0 moved the removal to `BeforeSideTurnStart`
+            // ([`before_side_turn_start`]).
+            if ctx.side != Side::Enemy || state.game_version >= crate::GameVersion::V0_115_0 {
                 return None;
             }
             let owner = owner_of_listener(state, listener);
@@ -9090,6 +9107,24 @@ pub fn before_side_turn_start(
                 target: owner,
                 amount: power.amount,
             });
+            Some(effects)
+        }
+        // v0.115.0 `TaintedPower.BeforeSideTurnStart` (TaintedPower.cs:33-40):
+        // `participants.Contains(Owner)` → flash, then remove itself. Until
+        // v0.114.0 it left at the enemy side's turn end ([`after_turn_end`]).
+        PowerKind::Tainted if state.game_version >= crate::GameVersion::V0_115_0 => {
+            let owner = owner_of_listener(state, listener)?;
+            if creature_ref_side(owner) != ctx.side {
+                return None;
+            }
+            let mut effects = SmallVec::new();
+            if crate::event_log::armed(state) {
+                effects.push(Effect::FlashPower {
+                    creature: owner,
+                    power: PowerKind::Tainted,
+                });
+            }
+            effects.push(Effect::RemovePower { listener });
             Some(effects)
         }
         PowerKind::Aggression => {
@@ -10156,10 +10191,13 @@ pub fn after_death(
         // v0.113.0 `CompostPower.AfterDeath`: a creature of the other side died
         // -> every living player on the owner's side gains Amount energy
         // (`GetTeammatesOf(Owner)` includes the owner). Compost is only ever a
-        // player power, so "other side" is the enemy side.
+        // player power, so "other side" is the enemy side. v0.115.0 asks for
+        // no side: a pet's death pays too (its inline kills report through
+        // [`compost_after_pet_death`]).
         PowerKind::Compost
             if state.game_version >= crate::GameVersion::V0_113_0
-                && ctx.dead_side == Side::Enemy =>
+                && (ctx.dead_side == Side::Enemy
+                    || state.game_version >= crate::GameVersion::V0_115_0) =>
         {
             let mut effects = SmallVec::new();
             effects.push(Effect::GainEnergyEveryPlayer {
@@ -10456,11 +10494,32 @@ fn dispatch_after_death_player_powers_seated(state: &mut CombatState, ctx: &Afte
     // (`ShowOffPower.cs`, v0.113.0). A Minion's death, or a Decimillipede
     // segment's while another stands, leaves the power and the card's Aim
     // alone.
+    // From v0.115.0 only a Shot's own kill counts
+    // ([`crate::fool::show_off_after_shot_kill`], run by the kill itself,
+    // which knows the killing card).
     if ctx.dead_side == Side::Enemy
+        && state.game_version < crate::GameVersion::V0_115_0
         && state.powers.present_kinds().contains(PowerKind::ShowOff)
         && crate::card_effects::should_owner_death_trigger_fatal(state, ctx.dead)
     {
         crate::fool::show_off_after_death(state);
+    }
+}
+
+/// v0.115.0 `CompostPower.AfterDeath` for a death on the player's side that
+/// an inline path settles without the witness walk (Wuppy or the Osty soaking
+/// a hit, the Osty sacrificed): Amount energy to every living player.
+/// `wasRemovalPrevented` deaths never reach it. A no-op before v0.115.0,
+/// where only the other side's deaths counted.
+pub fn compost_after_pet_death(state: &mut CombatState) {
+    if state.game_version < crate::GameVersion::V0_115_0
+        || !state.powers.present_kinds().contains(PowerKind::Compost)
+    {
+        return;
+    }
+    let amount = state.player_power_amount(PowerKind::Compost);
+    if amount > 0 {
+        apply_effects(state, &[Effect::GainEnergyEveryPlayer { amount }]);
     }
 }
 
@@ -20491,6 +20550,7 @@ const BEFORE_SIDE_TURN_START_KINDS: crate::PowerKindSet = crate::PowerKindSet::f
     PowerKind::Aggression,
     PowerKind::HardenedShell,
     PowerKind::Plating,
+    PowerKind::Tainted,
     PowerKind::Unmovable,
 ]);
 

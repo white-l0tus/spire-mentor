@@ -1133,6 +1133,56 @@ fn turn_end_in_hand_select_blocks_end_turn_v0111() {
     turn_end_in_hand_select_blocks_end_turn(V111);
 }
 
+/// While the first Toxic's pick is open, v0.114.0 has already put the second
+/// on Play (each turn-end card goes there on a timer of its own), v0.115.0
+/// `CombatManager.ResolveTurnEndCardEffects` still holds it in hand (it waits
+/// for the card before it), as the builds before v0.114.0 did. Either way
+/// both resolve: 10 HP lost and both disposed of.
+#[test]
+fn later_turn_end_cards_wait_in_hand_from_v0115() {
+    for (version, in_hand) in [
+        (V111, true),
+        (GameVersion::V0_114_0, false),
+        (GameVersion::V0_115_0, true),
+    ] {
+        let (mut state, _) = fresh(version);
+        state.round = 1;
+        add_player_power(&mut state, 50, PowerKind::Stratagem, 1);
+        state.relics.push(sts2_core::Relic {
+            id: NonZeroU32::new(1).expect("nz"),
+            kind: sts2_core::RelicKind::CentennialPuzzle,
+            counter: 0,
+            is_wax: false,
+            is_melted: false,
+        });
+        let toxics = [CardId::Toxic, CardId::Toxic].map(|id| new_card(&mut state, id));
+        state.player.hand.extend(toxics);
+        for id in [CardId::StrikeIronclad, CardId::DefendIronclad, CardId::Bash] {
+            let uid = new_card(&mut state, id);
+            state.player.discard.push(uid);
+        }
+        let hp = state.player.current_hp;
+        let r = sts2_core::apply(&mut state, sts2_core::Action::EndTurn);
+        assert_eq!(r, sts2_core::StepResult::PendingChoice, "{version:?}");
+        assert!(state.player.play.contains(&toxics[0]), "{version:?}");
+        assert_eq!(
+            (
+                state.player.hand.contains(&toxics[1]),
+                state.player.play.contains(&toxics[1])
+            ),
+            (in_hand, !in_hand),
+            "{version:?}"
+        );
+        assert_eq!(hp - state.player.current_hp, 5, "{version:?}: one so far");
+        resolve(&mut state, 0);
+        assert!(state.pending_end_turn_resume.is_none(), "{version:?}");
+        assert!(hp - state.player.current_hp >= 10, "{version:?}: both hit");
+        for t in toxics {
+            assert!(!state.player.play.contains(&t), "{version:?}");
+        }
+    }
+}
+
 // ── An auto-played card's exhaust draw holds its auto-play loop ──────────
 
 /// Catastrophe auto-plays Production, the only draw-pile card. Production

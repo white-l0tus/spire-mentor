@@ -84,6 +84,7 @@ pub const fn power_kind_may_repeat(kind: PowerKind) -> bool {
             | PowerKind::Panache
             | PowerKind::RollingBoulder
             | PowerKind::Sandpit
+            | PowerKind::ShowOff
             | PowerKind::Strangle
             | PowerKind::Swipe
             | PowerKind::TagTeam

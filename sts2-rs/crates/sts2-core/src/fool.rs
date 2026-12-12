@@ -29,6 +29,12 @@
 //! [`note_play_started`] / [`note_play_finished`] mirror those two history
 //! records at the engine's play chokepoints; the per-turn tallies reset
 //! lazily whenever the `(player turn number, side)` stamp moves.
+//!
+//! From v0.115.0 the player can also LOSE their melodies mid-turn
+//! (`MelodyCmd.LoseAll`, [`lose_all_melodies`]): `MelodyCmd.Walk` clears the
+//! held set at every `MelodiesLostEntry` and counts it. [`MelodyTurn::lost`]
+//! keeps what a play that started before such an entry still has to be judged
+//! by; with no loss this turn every answer is the v0.114.0 one.
 
 use smallvec::SmallVec;
 
@@ -79,6 +85,33 @@ pub struct MelodyTurn {
     /// Play sequence number of the FIRST started play this turn per note
     /// (0 = none) — `MelodyCmd.IsFirstPlayThisTurn`'s `FirstOrDefault`.
     pub first_started_seq: [u32; 3],
+    /// v0.115.0: the melody runs the player lost this turn
+    /// (`MelodiesLostEntry`), oldest first. Its length is `MelodyWalk.Resets`
+    /// of a full walk. The tallies above restart at each one.
+    pub lost: SmallVec<[LostMelodies; 1]>,
+}
+
+/// One run of melodies ended by a `MelodiesLostEntry` (v0.115.0
+/// `MelodyCmd.LoseAll`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LostMelodies {
+    /// [`MelodyTurn::first_started_seq`] of the run.
+    pub first_started_seq: [u32; 3],
+    /// The last play sequence started before the loss: plays numbered up to
+    /// it belong to this run (or an older one).
+    pub end_seq: u32,
+}
+
+/// A `ShowOffPower` that saw a Shot (v0.115.0 `ShowOffPower.Data`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShowOffShot {
+    /// The power instance.
+    pub power: core::num::NonZeroU32,
+    /// `shotSource`: the card that shot the arrow.
+    pub source: CardUid,
+    /// `shotCommand`: the command depth ([`crate::attack::AttackTable::depth`])
+    /// of that card's attack, 0 until it begins.
+    pub command_depth: u8,
 }
 
 /// The Fool mechanics' combat state (see the module docs).
@@ -122,6 +155,11 @@ pub struct FoolState {
     pub last_finished_seq: u32,
     /// `LullabyPower.ProccdThisTurn`, as the player turn it fired in.
     pub lullaby_turn: Option<crate::TurnStamp>,
+    /// v0.115.0 `LullabyPower.Data.paidCompletions`: bit `n` = the three-note
+    /// completion after `n` losses has paid. Valid in [`Self::lullaby_turn`].
+    pub lullaby_paid: u32,
+    /// v0.115.0: the `ShowOffPower` instances whose Shot is under way.
+    pub show_off: SmallVec<[ShowOffShot; 1]>,
     /// The card whose current play has begun an arrow attack command (see
     /// [`attack_skipped`]); cleared at every play start.
     pub attacked_card: Option<CardUid>,
@@ -244,6 +282,20 @@ pub(crate) fn is_alive(state: &CombatState, creature: CreatureUid) -> bool {
 /// `Hook.AfterArrowShot` (which fires even when there is no arrow).
 /// `from_card` is whether the shot has a card source. Returns the slot.
 pub fn try_shoot_arrow(state: &mut CombatState, from_card: bool) -> Option<usize> {
+    let source = if from_card {
+        crate::calc::CardSource::Resolving.uid(state)
+    } else {
+        None
+    };
+    try_shoot_arrow_from(state, from_card, source)
+}
+
+/// [`try_shoot_arrow`] with the shooting card stated.
+fn try_shoot_arrow_from(
+    state: &mut CombatState,
+    from_card: bool,
+    source: Option<CardUid>,
+) -> Option<usize> {
     sync_shoot_slot(state);
     let slot = next_arrow(state);
     if let Some(i) = slot {
@@ -253,6 +305,9 @@ pub fn try_shoot_arrow(state: &mut CombatState, from_card: bool) -> Option<usize
         }
     }
     after_arrow_shot(state, slot, from_card);
+    if let (Some(_), Some(card)) = (slot, source) {
+        show_off_after_arrow_shot(state, card);
+    }
     slot
 }
 
@@ -272,6 +327,7 @@ pub fn arrow_attack_from(
     src: crate::calc::CardSource,
 ) -> i32 {
     begin_arrow_attack_from(state, src);
+    let dislike = latch_dislike_you(state, target);
     let card = src.inst(state).map(|c| c.card_id);
     // Frame drive (Phase 2.5): the hits through `Frame::Attack`.
     if state.host.drive.frames() {
@@ -283,6 +339,7 @@ pub fn arrow_attack_from(
             crate::exec::attack_framed(state, atk, crate::exec::HitCard::Fixed(card))
         {
             end_arrow_attack(state);
+            spend_dislike_you(state, dislike);
             return total;
         }
     }
@@ -301,7 +358,39 @@ pub fn arrow_attack_from(
         );
     }
     end_arrow_attack(state);
+    spend_dislike_you(state, dislike);
     total
+}
+
+/// v0.115.0 `DislikeYouPower.BeforeAttack`: the power on `target` latches the
+/// first powered `FromArrow` command aimed at its owner alone
+/// (`command.SingleTarget == Owner`). Returns the latched instance for
+/// [`spend_dislike_you`]. A command at several enemies or at a random one
+/// takes the multiplier (`ModifyDamageMultiplicative` never asks which
+/// command it is) and latches nothing. Before v0.115.0 the power never
+/// watched attacks and left at the end of the player's turn.
+#[must_use]
+pub fn latch_dislike_you(state: &CombatState, target: CreatureUid) -> Option<crate::PowerUid> {
+    if state.game_version < crate::GameVersion::V0_115_0 {
+        return None;
+    }
+    let c = crate::creature_by_id(&state.creatures, target.0)?;
+    c.powers.iter().copied().find(|u| {
+        state
+            .powers
+            .get_by_id(u.0)
+            .is_some_and(|p| p.kind == PowerKind::DislikeYou)
+    })
+}
+
+/// v0.115.0 `DislikeYouPower.AfterAttack` of the latched command: the power
+/// removes itself.
+pub fn spend_dislike_you(state: &mut CombatState, latched: Option<crate::PowerUid>) {
+    if let Some(uid) = latched {
+        if state.powers.get_by_id(uid.0).is_some() {
+            state.drop_power(uid.0);
+        }
+    }
 }
 
 /// `AimPower.BeforeAttack` / `QuietusPower.BeforeAttack` for a player
@@ -329,6 +418,16 @@ pub fn begin_arrow_attack_from(state: &mut CombatState, src: crate::calc::CardSo
     }
     let t = &mut state.attacks;
     let _ = t.open(card);
+    // v0.115.0 `ShowOffPower.BeforeAttack`: the shooting card's first command.
+    let depth = t.depth();
+    if let Some(f) = state.player.fool.as_deref_mut() {
+        for s in &mut f.show_off {
+            if s.command_depth == 0 && card == Some(s.source) {
+                s.command_depth = depth;
+            }
+        }
+    }
+    let t = &mut state.attacks;
     if t.latches().aim.is_none() && aim > 0 && spent_live.is_none() {
         t.latch_aim(aim, card);
     }
@@ -446,6 +545,7 @@ pub fn live_aim_spent(
 /// `QuietusPower.AfterAttack` (remove itself) for the latched command.
 pub fn end_arrow_attack(state: &mut CombatState) {
     let _ = fool_mut(state);
+    show_off_after_attack(state);
     // The outermost command retires its record and hands the latches out.
     let Some(latches) = state.attacks.close() else {
         return;
@@ -531,8 +631,8 @@ pub fn try_shoot_at_living_target_from(
         attack_skipped_from(state, src);
         return None;
     }
-    let from_card = src.uid(state).is_some();
-    let slot = try_shoot_arrow(state, from_card);
+    let source = src.uid(state);
+    let slot = try_shoot_arrow_from(state, source.is_some(), source);
     if slot.is_none() {
         attack_skipped_from(state, src);
     }
@@ -796,12 +896,17 @@ fn after_arrow_shot(state: &mut CombatState, slot: Option<usize>, from_card: boo
 fn after_arrow_impaled(state: &mut CombatState) {
     let amount = player_power_amount(state, PowerKind::ExplosiveArrows);
     if amount > 0 {
+        // The explosion has no card source, so a `ShowOffPower` still inside
+        // its Shot's command (RainShot impales before its `AttackContext`
+        // closes) does not count these kills (`source == shotSource`).
+        let shots = core::mem::take(&mut fool_mut(state).show_off);
         crate::card_effects::deal_damage_to_all_alive_enemies(
             state,
             amount,
             ValueProps::UNPOWERED,
             None,
         );
+        fool_mut(state).show_off = shots;
     }
 }
 
@@ -810,18 +915,22 @@ fn after_arrow_impaled(state: &mut CombatState) {
 /// (4 upgraded).
 pub const EPIC_RETRIEVAL_ENERGY: i32 = 3;
 
-/// `Hook.AfterArrowDislodged` for a player arrow: Yah (once per turn,
-/// energy), Twine (block), EpicRetrieval (energy when it is the source).
+/// `Hook.AfterArrowDislodged` for a player arrow: Yah (energy; once per turn
+/// before v0.115.0), Twine (block), EpicRetrieval (energy when it is the source).
 fn after_arrow_dislodged(state: &mut CombatState, source: Option<CardUid>) {
     // YahPower: `triggeredThisTurn` lives in the instance's counter as the
     // player turn it fired. `BeforeSideTurnStart` resets it on every player
     // turn, an extra one included, which bumps `TurnNumber` but not the round
     // (LS04869 step 733: after a Pael's Eye turn Yah paid no energy).
     let round = i32::from(state.turn_number());
+    // v0.115.0 dropped `triggeredThisTurn`: every dislodged arrow pays.
+    let every_time = state.game_version >= crate::GameVersion::V0_115_0;
     let mut yah_energy = 0;
     for uid in state.player_power_uids() {
         if let Some(p) = state.powers.get_mut_by_id(uid.0) {
-            if p.kind == PowerKind::Yah && p.amount > 0 && p.counter != round {
+            if p.kind == PowerKind::Yah && p.amount > 0 && every_time {
+                yah_energy += p.amount;
+            } else if p.kind == PowerKind::Yah && p.amount > 0 && p.counter != round {
                 p.counter = round;
                 yah_energy += p.amount;
             }
@@ -953,7 +1062,13 @@ fn note_play_finished_body(state: &mut CombatState, card: CardUid) {
             f.last_finished_seq = f.open_plays.remove(i).0;
         }
     }
-    if tags.has_melody() {
+    let seq = fool(state).map_or(0, |f| f.last_finished_seq);
+    show_off_after_card_played(state, card);
+    // A play that started before a loss belongs to the lost run.
+    let lost = melody_now(state)
+        .and_then(|m| m.lost.last())
+        .is_some_and(|l| seq != 0 && seq <= l.end_seq);
+    if tags.has_melody() && !lost {
         let m = melody_now_mut(state);
         m.melody_cards_finished = m.melody_cards_finished.saturating_add(1);
         for tag in CardTag::MELODY {
@@ -963,6 +1078,63 @@ fn note_play_finished_body(state: &mut CombatState, card: CardUid) {
             }
         }
     }
+}
+
+/// v0.115.0 `MelodyCmd.LoseAll(player)`: a `MelodiesLostEntry` in the
+/// history. The player holds no note afterwards, and the next completion of
+/// all three is a new one.
+pub fn lose_all_melodies(state: &mut CombatState) {
+    if !enabled(state) {
+        return;
+    }
+    let end_seq = fool_mut(state).play_seq;
+    let m = melody_now_mut(state);
+    let run = LostMelodies {
+        first_started_seq: m.first_started_seq,
+        end_seq,
+    };
+    m.lost.push(run);
+    m.finished = [0; 3];
+    m.melody_cards_finished = 0;
+    m.started = [0; 3];
+    m.first_started_seq = [0; 3];
+}
+
+/// `MelodyWalk.Resets` of a full walk: how many times the player lost their
+/// melodies this turn.
+#[must_use]
+pub fn melody_resets(state: &CombatState) -> u32 {
+    melody_now(state).map_or(0, |m| m.lost.len() as u32)
+}
+
+/// v0.115.0 `MelodyCmd.AllMelodiesCompletion`: which completion of all three
+/// notes this is (the number of losses before it), or `None` while a note is
+/// missing. `seq` is the `cardPlay` the caller is judging: the notes held
+/// before it plus its own. `seq` 0 (no play) walks the whole turn, the
+/// `AllMelodiesCompletion(Player)` overload.
+#[must_use]
+pub fn all_melodies_completion(state: &CombatState, seq: u32) -> Option<u32> {
+    let m = melody_now(state)?;
+    let current = (m.lost.len(), m.first_started_seq);
+    let (resets, firsts) = if seq == 0 {
+        current
+    } else {
+        m.lost
+            .iter()
+            .position(|l| seq <= l.end_seq)
+            .map_or(current, |i| (i, m.lost[i].first_started_seq))
+    };
+    firsts
+        .iter()
+        .all(|&f| f != 0 && (seq == 0 || f <= seq))
+        .then_some(resets as u32)
+}
+
+/// The bit of completion `resets` in a paid-completions mask
+/// ([`FoolState::lullaby_paid`], the Conductor's Baton's relic counter).
+#[must_use]
+pub const fn completion_bit(resets: u32) -> u32 {
+    1 << if resets < 30 { resets } else { 30 }
 }
 
 /// `MelodyCmd.PlayedThisTurn(player, tag)`: finished plays through v0.113,
@@ -1031,7 +1203,13 @@ pub fn is_first_play_this_turn(state: &CombatState, tag: CardTag) -> bool {
     let Some(&(seq, _)) = f.open_plays.last() else {
         return false;
     };
-    melody_now(state).is_some_and(|m| m.first_started_seq[i] == seq)
+    melody_now(state).is_some_and(|m| first_in_run(m, i, seq))
+}
+
+/// Whether play `seq` is the first of note `i` in its melody run: the turn's
+/// only run before v0.115.0.
+fn first_in_run(m: &MelodyTurn, i: usize, seq: u32) -> bool {
+    m.first_started_seq[i] == seq || m.lost.iter().any(|l| l.first_started_seq[i] == seq)
 }
 
 /// Sequence number of the innermost open play, if any.
@@ -1129,6 +1307,18 @@ pub(crate) fn hash_play_state<H: core::hash::Hasher>(
     f.stretch_latch.hash(h);
     f.encore_plays.hash(h);
     f.lullaby_turn.hash(h);
+    // v0.115.0 state, folded only when a loss, a paid completion or a Shot
+    // under ShowOff put something there, so older builds' hashes stand.
+    if !m.lost.is_empty() || f.lullaby_paid != 0 || !f.show_off.is_empty() {
+        m.lost.len().hash(h);
+        if !f.open_plays.is_empty() {
+            for l in &m.lost {
+                l.first_started_seq.map(|s| s != 0).hash(h);
+            }
+        }
+        f.lullaby_paid.hash(h);
+        f.show_off.hash(h);
+    }
     (if normalize_closed && f.open_plays.is_empty() {
         None
     } else {
@@ -1268,15 +1458,25 @@ fn play_was_first(state: &CombatState, tag: CardTag, seq: u32) -> bool {
     let Some(i) = note_index(tag) else {
         return false;
     };
-    seq != 0 && melody_now(state).is_some_and(|m| m.first_started_seq[i] == seq)
+    seq != 0 && melody_now(state).is_some_and(|m| first_in_run(m, i, seq))
 }
 
-/// LostLute / Motif: how many of the card's melody notes have exactly one
-/// started play this turn (`History.CardPlaysStarted.Count(..) == 1`).
-fn first_note_count(state: &CombatState, tags: crate::cards::CardTags) -> i32 {
+/// LostLute / Motif: how many of the card's melody notes count as new.
+/// Before v0.115.0, those with exactly one started play this turn
+/// (`History.CardPlaysStarted.Count(..) == 1`); since, those this play is the
+/// first of (`MelodyCmd.IsFirstPlayOfMelody`).
+fn first_note_count(state: &CombatState, tags: crate::cards::CardTags, seq: u32) -> i32 {
+    let by_play = state.game_version >= crate::GameVersion::V0_115_0;
     CardTag::MELODY
         .iter()
-        .filter(|t| tags.contains(**t) && started_this_turn(state, **t) == 1)
+        .filter(|t| {
+            tags.contains(**t)
+                && if by_play {
+                    play_was_first(state, **t, seq)
+                } else {
+                    started_this_turn(state, **t) == 1
+                }
+        })
         .count() as i32
 }
 
@@ -1578,8 +1778,29 @@ pub(crate) fn after_card_played_power_for(
                 crate::card_effects::gain_block_player_unpowered(state, amount);
             }
         }
-        // `ViolentChordPower`: the turn's first Wah play → Amount unpowered
-        // damage to every hittable enemy (one multi-target command).
+        // v0.115.0 `ViolentChordPower`: the first Wah of a melody → Amount
+        // unpowered damage to ONE hittable enemy drawn from `CombatTargets`
+        // (nobody to hit: no draw, no damage).
+        PowerKind::ViolentChord
+            if tags.contains(CardTag::Wah)
+                && state.game_version >= crate::GameVersion::V0_115_0 =>
+        {
+            if play_was_first(state, CardTag::Wah, seq) {
+                if let Some(target) = crate::card_effects::pick_random_alive_enemy(state) {
+                    crate::damage::apply_damage(
+                        state,
+                        crate::hooks::CreatureRef::Player,
+                        target,
+                        amount,
+                        crate::hooks::ValueProps::UNPOWERED,
+                        None,
+                    );
+                }
+            }
+        }
+        // `ViolentChordPower` before v0.115.0: the turn's first Wah play →
+        // Amount unpowered damage to every hittable enemy (one multi-target
+        // command).
         PowerKind::ViolentChord if tags.contains(CardTag::Wah) => {
             if play_was_first(state, CardTag::Wah, seq) {
                 let targets: SmallVec<[CreatureUid; 4]> = state
@@ -1607,7 +1828,18 @@ pub(crate) fn after_card_played_power_for(
                 });
             }
         }
-        // `LullabyPower`: once per turn, after all three notes were played →
+        // v0.115.0 `LullabyPower`: once per completion of all three notes →
+        // Amount unpowered block.
+        PowerKind::Lullaby if state.game_version >= crate::GameVersion::V0_115_0 => {
+            if !state.is_over {
+                if let Some(n) = all_melodies_completion(state, seq) {
+                    if pay_lullaby_completion(state, n) {
+                        crate::card_effects::gain_block_player_unpowered(state, amount);
+                    }
+                }
+            }
+        }
+        // `LullabyPower` before v0.115.0: once per turn, after all three notes were played →
         // Amount unpowered block.
         PowerKind::Lullaby => {
             let turn = state.turn_stamp();
@@ -1622,9 +1854,18 @@ pub(crate) fn after_card_played_power_for(
         // `MotifPower`: draw Amount per note the card is the turn's only
         // started play of.
         PowerKind::Motif => {
-            let n = first_note_count(state, tags);
+            let n = first_note_count(state, tags, seq);
             if n > 0 {
                 state.draw_into_hand_card_effect(n * amount);
+            }
+        }
+        // v0.115.0 `TunePower.AfterCardPlayed`: the first Ki of a melody →
+        // `Apply<AimPower>(Amount)`.
+        PowerKind::Tune
+            if state.game_version >= crate::GameVersion::V0_115_0 && tags.contains(CardTag::Ki) =>
+        {
+            if play_was_first(state, CardTag::Ki, seq) {
+                apply_to_player(state, PowerKind::Aim, amount);
             }
         }
         // v0.114.0 `TunePower.AfterCardPlayed`: the turn's first Ki play →
@@ -1659,7 +1900,7 @@ pub(crate) fn after_card_played_power_for(
         }
         // `LostLutePower`: auto-play Amount from the draw pile per such note.
         PowerKind::LostLute => {
-            let n = first_note_count(state, tags);
+            let n = first_note_count(state, tags, seq);
             if n > 0 {
                 crate::combat_loop::auto_play_n_from_draw_top(state, n * amount, false);
             }
@@ -1668,9 +1909,31 @@ pub(crate) fn after_card_played_power_for(
     }
 }
 
+/// `paidCompletions.Add(resets)`: whether the completion had not paid yet.
+/// `BeforeSideTurnStart` clears the set, which the turn stamp stands for.
+fn pay_lullaby_completion(state: &mut CombatState, resets: u32) -> bool {
+    let turn = state.turn_stamp();
+    let f = fool_mut(state);
+    if f.lullaby_turn != Some(turn) {
+        f.lullaby_turn = Some(turn);
+        f.lullaby_paid = 0;
+    }
+    let bit = completion_bit(resets);
+    let new = f.lullaby_paid & bit == 0;
+    f.lullaby_paid |= bit;
+    new
+}
+
 /// `LullabyPower.AfterApplied`: applied after all three notes were already
-/// played this turn, it counts as having fired.
+/// played this turn, it counts as having fired (from v0.115.0 for that
+/// completion alone).
 pub fn lullaby_after_applied(state: &mut CombatState) {
+    if state.game_version >= crate::GameVersion::V0_115_0 {
+        if let Some(n) = all_melodies_completion(state, 0) {
+            let _ = pay_lullaby_completion(state, n);
+        }
+        return;
+    }
     if enabled(state) && melodies_this_turn(state) == 3 {
         let turn = state.turn_stamp();
         fool_mut(state).lullaby_turn = Some(turn);
@@ -1927,27 +2190,140 @@ pub fn ki_chant_pick(state: &mut CombatState, count: usize) {
     }
 }
 
-/// `ShowOffPower.AfterDeath` for an enemy death: each instance raises its
-/// ShowOff card's `IncreasedAim` (the card's `VarKey::Generic`; the card
-/// uid sits in the power's `counter`) by its Amount and removes itself. The
-/// C# also raises the deck version's: the run bridge folds the var back onto
-/// the master-deck card when the combat ends.
+/// `ShowOffPower.AfterDeath` for an enemy death before v0.115.0: each
+/// instance raises its ShowOff card's Aim ([`show_off_increase_aim`]) and
+/// removes itself.
 pub fn show_off_after_death(state: &mut CombatState) {
-    let jobs: SmallVec<[(core::num::NonZeroU32, i32, i32); 2]> = state
+    let jobs: SmallVec<[core::num::NonZeroU32; 2]> = state
         .player_power_uids()
         .into_iter()
-        .filter_map(|u| {
-            let p = state.powers.get_by_id(u.0)?;
-            (p.kind == PowerKind::ShowOff).then_some((u.0, p.amount, p.counter))
+        .filter(|u| {
+            state
+                .powers
+                .get_by_id(u.0)
+                .is_some_and(|p| p.kind == PowerKind::ShowOff)
         })
+        .map(|u| u.0)
         .collect();
-    for (pid, amount, card) in jobs {
-        let idx = usize::try_from(card).ok().filter(|i| *i > 0).map(|i| i - 1);
-        if let Some(c) = idx.and_then(|i| state.cards.get_mut(i)) {
-            let key = crate::cards::VarKey::Generic;
-            let v = c.combat_var(key).saturating_add(amount);
-            c.set_combat_var(key, v);
-        }
+    for pid in jobs {
+        show_off_increase_aim(state, pid);
         state.drop_power(pid);
+    }
+}
+
+/// `ShowOff.IncreaseAim(Amount)` on the card that applied the power `pid`:
+/// its `IncreasedAim` (the card's `VarKey::Generic`; the card uid sits in the
+/// power's `counter`) goes up by the power's Amount. The C# also raises the
+/// deck version's: the run bridge folds the var back onto the master-deck
+/// card when the combat ends.
+fn show_off_increase_aim(state: &mut CombatState, pid: core::num::NonZeroU32) {
+    let Some((amount, card)) = state.powers.get_by_id(pid).map(|p| (p.amount, p.counter)) else {
+        return;
+    };
+    let idx = usize::try_from(card).ok().filter(|i| *i > 0).map(|i| i - 1);
+    if let Some(c) = idx.and_then(|i| state.cards.get_mut(i)) {
+        let key = crate::cards::VarKey::Generic;
+        let v = c.combat_var(key).saturating_add(amount);
+        c.set_combat_var(key, v);
+    }
+}
+
+/// v0.115.0 `ShowOffPower.AfterArrowShot`: every instance that has not seen a
+/// Shot yet takes this one's card as its `shotSource`.
+fn show_off_after_arrow_shot(state: &mut CombatState, source: CardUid) {
+    if state.game_version < crate::GameVersion::V0_115_0
+        || !state.powers.present_kinds().contains(PowerKind::ShowOff)
+    {
+        return;
+    }
+    for uid in state.player_power_uids() {
+        if state
+            .powers
+            .get_by_id(uid.0)
+            .is_some_and(|p| p.kind == PowerKind::ShowOff)
+        {
+            let shots = &mut fool_mut(state).show_off;
+            if shots.iter().all(|s| s.power != uid.0) {
+                shots.push(ShowOffShot {
+                    power: uid.0,
+                    source,
+                    command_depth: 0,
+                });
+            }
+        }
+    }
+}
+
+/// Take the [`FoolState::show_off`] entries `pick` accepts, in order.
+fn take_show_off_shots(
+    state: &mut CombatState,
+    pick: impl Fn(&ShowOffShot) -> bool,
+) -> SmallVec<[core::num::NonZeroU32; 2]> {
+    let Some(f) = state.player.fool.as_deref_mut() else {
+        return SmallVec::new();
+    };
+    if f.show_off.is_empty() {
+        return SmallVec::new();
+    }
+    let taken = f.show_off.iter().filter(|s| pick(s)).map(|s| s.power).collect();
+    f.show_off.retain(|s| !pick(s));
+    taken
+}
+
+/// v0.115.0 `ShowOffPower.AfterDeath`: `source`'s Shot command killed the
+/// enemy `dead` ([`show_off_counts_as_kill`]) → raise the card's Aim and
+/// remove the power.
+pub fn show_off_after_shot_kill(
+    state: &mut CombatState,
+    dead: CreatureUid,
+    source: Option<CardUid>,
+) {
+    if fool(state).is_none_or(|f| f.show_off.is_empty()) || !show_off_counts_as_kill(state, dead) {
+        return;
+    }
+    for pid in take_show_off_shots(state, |s| s.command_depth > 0 && source == Some(s.source)) {
+        show_off_increase_aim(state, pid);
+        if state.powers.get_by_id(pid).is_some() {
+            state.drop_power(pid);
+        }
+    }
+}
+
+/// v0.115.0 `ShowOffPower.CountsAsKill`: not an Illusion, and every power the
+/// creature holds is a `MinionPower` or lets its owner's death trigger Fatal.
+/// So a Minion counts and a Decimillipede segment does while no other stands.
+fn show_off_counts_as_kill(state: &CombatState, dead: CreatureUid) -> bool {
+    let Some(c) = crate::creature_by_id(&state.creatures, dead.0) else {
+        return false;
+    };
+    let holds = |kind: PowerKind| {
+        c.powers
+            .iter()
+            .filter_map(|u| state.powers.get_by_id(u.0))
+            .any(|p| p.kind == kind)
+    };
+    !holds(PowerKind::Illusion)
+        && (!holds(PowerKind::Reattach)
+            || crate::card_effects::all_other_reattach_segments_dead(state, dead))
+}
+
+/// v0.115.0 `ShowOffPower.AfterAttack` of the Shot's command: no kill came,
+/// and the power is gone.
+fn show_off_after_attack(state: &mut CombatState) {
+    let depth = state.attacks.depth();
+    for pid in take_show_off_shots(state, |s| s.command_depth > 0 && s.command_depth == depth) {
+        if state.powers.get_by_id(pid).is_some() {
+            state.drop_power(pid);
+        }
+    }
+}
+
+/// v0.115.0 `ShowOffPower.AfterCardPlayed`: the card that shot is done
+/// without its attack having settled the power.
+fn show_off_after_card_played(state: &mut CombatState, card: CardUid) {
+    for pid in take_show_off_shots(state, |s| s.source == card) {
+        if state.powers.get_by_id(pid).is_some() {
+            state.drop_power(pid);
+        }
     }
 }

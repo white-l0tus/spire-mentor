@@ -1644,7 +1644,7 @@ pub(crate) fn kill_step(state: &mut CombatState, k: &mut KillCursor) -> bool {
             true
         }
         KillStage::Listeners => {
-            dispatch_kill_listeners(state, k.target, k.side);
+            dispatch_kill_listeners(state, k.target, k.side, k.source);
             k.stage = KillStage::EnemyAfterDeath;
             true
         }
@@ -1689,7 +1689,12 @@ fn kill_before_death(state: &mut CombatState, target: CreatureUid) {
     state.recover_heist_on_death(target);
 }
 
-fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
+fn dispatch_kill_listeners(
+    state: &mut CombatState,
+    target: CreatureUid,
+    dead_side: crate::Side,
+    source: Option<crate::CardUid>,
+) {
     // A player action's kill (a hand play, a potion, or a card or parked
     // Lost Lute walk resumed by an answer) that reshuffles during an ON_KILL
     // draw listener's draw (Gremlin Horn) can expose the dying target before
@@ -1710,7 +1715,7 @@ fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_si
             }
         }
         state.combat_log.card_death_capture = state.enemy_side_capture.take();
-        kill_after_death_powers(state, target, dead_side);
+        kill_after_death_powers(state, target, dead_side, source);
     } else {
         if state.player.draw.is_empty()
             && !state.player.discard.is_empty()
@@ -1721,7 +1726,7 @@ fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_si
         {
             crate::combat_loop::audit_uncaptured_action_draw(state);
         }
-        kill_after_death_powers(state, target, dead_side);
+        kill_after_death_powers(state, target, dead_side, source);
         kill_relic_after_death(state, target, dead_side);
     }
 }
@@ -1729,7 +1734,12 @@ fn dispatch_kill_listeners(state: &mut CombatState, target: CreatureUid, dead_si
 /// The power-side death teardown and `AfterDeath` witnesses of a killed
 /// creature. The dying enemy's own on-death power (Stock, Surprise, ...) runs
 /// later, in [`kill_dying_enemy_after_death`].
-fn kill_after_death_powers(state: &mut CombatState, target: CreatureUid, dead_side: crate::Side) {
+fn kill_after_death_powers(
+    state: &mut CombatState,
+    target: CreatureUid,
+    dead_side: crate::Side,
+    source: Option<crate::CardUid>,
+) {
     remove_constrict_from_dead_applier(state, target);
     remove_shrink_from_dead_applier(state, target);
     remove_hex_from_dead_applier(state, target);
@@ -1763,6 +1773,10 @@ fn kill_after_death_powers(state: &mut CombatState, target: CreatureUid, dead_si
             dead_side,
         },
     );
+    // v0.115.0 `ShowOffPower.AfterDeath`: it asks which card killed.
+    if dead_side == crate::Side::Enemy && state.player.fool.is_some() {
+        crate::fool::show_off_after_shot_kill(state, target, source);
+    }
 }
 
 /// The enemy half of the `AfterDeath` walk, after the player's relics and

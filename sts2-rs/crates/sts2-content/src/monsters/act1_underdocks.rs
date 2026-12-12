@@ -95,8 +95,9 @@ fn thievery_steal(state: &mut CombatState, owner: sts2_core::CreatureUid) {
     // v0.114.0 keeps a creature's powers until its move is over
     // (`CreatureCmd.Kill` skips `RemoveAllPowersAfterDeath` while
     // `IsPerformingMove`; `MonsterModel.PerformMove` strips them after), so
-    // the dead merc still steals (lockstep LS02446, 20 gold).
-    if state.game_version < sts2_core::GameVersion::V0_114_0
+    // the dead merc still steals (lockstep LS02446, 20 gold). v0.115.0
+    // `Steal` asks `Creature.IsDead` itself: a dead merc steals nothing.
+    if state.game_version != sts2_core::GameVersion::V0_114_0
         && state
             .creatures
             .iter()
@@ -2291,8 +2292,12 @@ fn remove_all_powers_after_steam_eruption_death(
     // removes them only if the creature is still dead
     // (CreatureCmd.cs:752-769, MonsterModel.cs:597-607). The revive above
     // has made it alive, so nothing is stripped: Demise stayed on the giant
-    // (LS06721 step 221).
-    if state.combat_log.monster_performing_move == Some(owner) {
+    // (LS06721 step 221). v0.115.0 `Kill` strips a creature that is alive
+    // again at once (`!flag || creature.IsAlive`, CreatureCmd.cs), so the
+    // giant starts ABOUT_TO_BLOW without them either way.
+    if state.game_version < sts2_core::GameVersion::V0_115_0
+        && state.combat_log.monster_performing_move == Some(owner)
+    {
         return;
     }
     let Some(idx) = state.creatures.iter().position(|c| c.id == owner.0) else {
@@ -2879,6 +2884,27 @@ mod tests {
                 .current_hp = 0;
             (mv.effect)(&mut state, owner);
             assert_eq!(state.gold, 99, "{id}: a dead merc steals nothing");
+        }
+    }
+
+    /// v0.114.0 kept a dead creature's powers until its move was over, so the
+    /// dead merc stole; v0.115.0 `Steal` asks `Creature.IsDead` first.
+    #[test]
+    fn a_dead_gremlin_merc_steals_on_v0114_alone() {
+        use sts2_core::GameVersion as V;
+        for (version, gold) in [(V::V0_113_0, 99), (V::V0_114_0, 79), (V::V0_115_0, 99)] {
+            let (mut state, owner) = combat_with_one_enemy();
+            state.game_version = version;
+            state.gold = 99;
+            sts2_core::card_effects::apply_power_to_creature(
+                &mut state,
+                owner,
+                PowerKind::Thievery,
+                20,
+            );
+            state.creatures[0].current_hp = 0;
+            thievery_steal(&mut state, owner);
+            assert_eq!(state.gold, gold, "{version:?}");
         }
     }
 
@@ -5522,6 +5548,16 @@ mod tests {
         assert_eq!(
             creature_power_amount(&mid_move, owner, PowerKind::Strength),
             5
+        );
+
+        // v0.115.0 `Kill` strips a creature its death left alive at once.
+        let mut mid_move = setup();
+        mid_move.game_version = sts2_core::GameVersion::V0_115_0;
+        mid_move.combat_log.monster_performing_move = Some(owner);
+        remove_all_powers_after_steam_eruption_death(&mut mid_move, owner);
+        assert_eq!(
+            creature_power_amount(&mid_move, owner, PowerKind::Strength),
+            0
         );
 
         let mut off_move = setup();

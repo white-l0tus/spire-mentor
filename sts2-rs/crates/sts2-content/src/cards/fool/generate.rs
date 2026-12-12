@@ -197,14 +197,18 @@ fn shuffle_sadness(state: &mut CombatState, sadness: &mut [CardUid]) {
 }
 
 /// `Optimism.cs` (v0.114.0): exhaust every Sadness in hand, then
-/// `Draw(count)` when there was any.
+/// `Draw(count)` when there was any. v0.115.0: `Draw(count x Cards)`, Cards
+/// 1 (+1).
 pub(crate) fn play_optimism(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> EffectResult {
     let sadness = sadness_in_hand(state);
     for &uid in &sadness {
         let _ = card_effects::exhaust_card_uid(state, uid);
     }
     if !sadness.is_empty() {
-        let n = i32::try_from(sadness.len()).unwrap_or(i32::MAX);
+        let mut n = i32::try_from(sadness.len()).unwrap_or(i32::MAX);
+        if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+            n = n.saturating_mul(var(state, 1, 2));
+        }
         let was_suspended = state.pending_draw_resume.is_some();
         let _ = sts2_core::cards::draw_via_state(state, n);
         crate::cards::draw_then::after_draw(state, was_suspended, sts2_core::DrawThen::None);

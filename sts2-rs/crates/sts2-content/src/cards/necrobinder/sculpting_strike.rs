@@ -9,6 +9,7 @@
 //!   3. If a card was chosen, `CardCmd.ApplyKeyword(card, CardKeyword.Ethereal)`.
 //!
 //! `OnUpgrade`: `DynamicVars.Damage.UpgradeValueBy(3m)` → 9 + 3 = 12.
+//! v0.115.0 picks `CardsVar(1)` cards, and the upgrade adds one.
 //!
 //! The `Strike` CanonicalTag is applied centrally by
 //! `cards::status::helpers::tags_for_card_id` (SculptingStrike is listed there);
@@ -56,12 +57,21 @@ pub(crate) fn play_sculpting_strike(
             })
         })
         .collect();
+    // v0.115.0 `CardsVar(1)` (+1): SculptingStrike+ picks two, and takes the
+    // whole list unasked when it holds no more than that.
+    let picks =
+        if state.game_version >= sts2_core::GameVersion::V0_115_0 && current_card_upgraded(state) {
+            2
+        } else {
+            1
+        };
     match candidates.as_slice() {
-        [] => {}
-        &[uid] => {
-            let idx = uid.0.get() as usize - 1;
-            if let Some(card) = state.cards.get_mut(idx) {
-                card_effects::apply_ethereal_keyword(card);
+        few if few.len() <= usize::from(picks) => {
+            for uid in few {
+                let idx = uid.0.get() as usize - 1;
+                if let Some(card) = state.cards.get_mut(idx) {
+                    card_effects::apply_ethereal_keyword(card);
+                }
             }
         }
         _ => {
@@ -81,8 +91,8 @@ pub(crate) fn play_sculpting_strike(
             state.request_card_choice(
                 sts2_core::ChoiceKind::ApplyEtherealInHand,
                 options,
-                1,
-                1,
+                picks,
+                picks,
                 false,
                 // `SculptingStrike.cs`: `FromHand(prefs(SelectionScreenPrompt), filter, this)`.
                 sts2_core::ChoiceOrigin::card(

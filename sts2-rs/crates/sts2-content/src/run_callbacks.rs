@@ -1432,7 +1432,14 @@ fn room_card_reward_context(rs: &RunState) -> &'static str {
 /// owner)` (TheHunt.cs:47, both builds). Rolled like the room's own reward
 /// (Encounter source, pity-updating) but without `IsFromCombat`, so
 /// v0.111.0 LastingCandy leaves it alone (`LastingCandy.cs:122`).
+///
+/// v0.115.0: in a Blitz run it is `BlitzRunModel.GetCardRewardOptions(owner,
+/// combatRoom.RoomType)`, the options of the room's own replaced reward.
 pub fn generate_extra_combat_card_reward(rs: &mut RunState) -> sts2_core::runstate::CardReward {
+    if rs.game_mode.is_blitz() && rs.game_version >= sts2_core::GameVersion::V0_115_0 {
+        let cards = crate::blitz::roll_room_card_reward(rs);
+        return sts2_core::runstate::CardReward::from_cards(&cards);
+    }
     let character = rs.character_id;
     let opts = CardRewardGenerationOptions {
         context: room_card_reward_context(rs),
@@ -2211,6 +2218,36 @@ mod tests {
         assert_eq!(reward.options.len(), 3);
         assert_eq!(reward.upgraded.len(), 3);
         assert_eq!(rs.rng.rewards.counter() - before, 9);
+    }
+
+    /// v0.115.0 `TheHunt.cs`: in a Blitz run the extra reward is
+    /// `BlitzRunModel.GetCardRewardOptions`, three cards of the room's one
+    /// rarity (Uncommon from an Elite), where v0.114.0 rolled `ForRoom` odds.
+    #[test]
+    fn the_hunts_blitz_reward_has_the_rooms_rarity_from_v0115() {
+        use crate::cards::spec_index::rarity_for_card_id;
+        use crate::cards::types::CardRarity;
+        use sts2_core::runstate::{Room, RoomType, RunState};
+        for (version, draws) in [
+            (sts2_core::GameVersion::V0_114_0, 9),
+            (sts2_core::GameVersion::V0_115_0, 3),
+        ] {
+            let mut rs = RunState::new();
+            rs.character_id = CharacterId::Silent;
+            rs.game_version = version;
+            rs.game_mode = sts2_core::GameMode::Blitz;
+            rs.act_index = 1;
+            rs.current_room = Some(Room::new(RoomType::Elite));
+            let before = rs.rng.rewards.counter();
+            let reward = generate_extra_combat_card_reward(&mut rs);
+            assert_eq!(reward.options.len(), 3, "{version:?}");
+            assert_eq!(rs.rng.rewards.counter() - before, draws, "{version:?}");
+            if draws == 3 {
+                for id in &reward.options {
+                    assert_eq!(rarity_for_card_id(*id), Some(CardRarity::Uncommon));
+                }
+            }
+        }
     }
 
     #[test]

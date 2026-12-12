@@ -10,9 +10,13 @@
 //! Layout (`FORMAT` first), every field of [`FoolState`] in declaration
 //! order — the encoder destructures the struct exhaustively, so a new field
 //! does not compile until it is carried here.
+//!
+//! The v0.115.0 state (melody losses, paid Lullaby completions, Shots under
+//! ShowOff) is a tail written only when one of them is set, so a list without
+//! it is the older layout word for word.
 
 use smallvec::SmallVec;
-use sts2_core::fool::{ArrowSlot, ArrowStatus, FoolState, MelodyTurn};
+use sts2_core::fool::{ArrowSlot, ArrowStatus, FoolState, LostMelodies, MelodyTurn, ShowOffShot};
 use sts2_core::{CardUid, CombatState};
 use sts2_core::attack::AttackLatches;
 
@@ -69,6 +73,8 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         encore_plays,
         last_finished_seq,
         lullaby_turn,
+        lullaby_paid,
+        show_off,
         attacked_card,
     } = f;
     let MelodyTurn {
@@ -77,6 +83,7 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
         melody_cards_finished,
         started,
         first_started_seq,
+        lost,
     } = melody;
     let mut w = vec![FORMAT, arrows.len() as i64];
     for a in arrows {
@@ -132,6 +139,26 @@ pub fn encode(state: &CombatState, f: &FoolState) -> Vec<i64> {
     w.push(i64::from(*last_finished_seq));
     w.extend(opt(lullaby_turn.map(|t| i64::from(t.get()))));
     w.push(attacked_card.map_or(NONE, |c| card_ref(state, c)));
+    if !lost.is_empty() || *lullaby_paid != 0 || !show_off.is_empty() {
+        w.push(lost.len() as i64);
+        for l in lost {
+            w.extend(l.first_started_seq.iter().map(|x| i64::from(*x)));
+            w.push(i64::from(l.end_seq));
+        }
+        w.push(i64::from(*lullaby_paid));
+        w.push(show_off.len() as i64);
+        // A power travels as its index among the player's powers.
+        let powers = state.player_power_uids();
+        for s in show_off {
+            w.push(
+                powers
+                    .iter()
+                    .position(|u| u.0 == s.power)
+                    .map_or(NONE, |i| i as i64),
+            );
+            w.extend([card_ref(state, s.source), i64::from(s.command_depth)]);
+        }
+    }
     w
 }
 
@@ -295,6 +322,32 @@ pub fn decode_with_attack(
     f.last_finished_seq = r.int()?;
     f.lullaby_turn = r.opt::<u16>()?.map(sts2_core::TurnStamp::new);
     f.attacked_card = card_of(state, r.next()?);
+    if r.at != words.len() {
+        for _ in 0..r.int::<usize>()? {
+            let mut l = LostMelodies::default();
+            for x in &mut l.first_started_seq {
+                *x = r.int()?;
+            }
+            l.end_seq = r.int()?;
+            f.melody.lost.push(l);
+        }
+        f.lullaby_paid = r.int()?;
+        let powers = state.player_power_uids();
+        for _ in 0..r.int::<usize>()? {
+            let power = usize::try_from(r.next()?)
+                .ok()
+                .and_then(|i| powers.get(i).copied());
+            let source = card_of(state, r.next()?);
+            let command_depth = r.int()?;
+            if let (Some(power), Some(source)) = (power, source) {
+                f.show_off.push(ShowOffShot {
+                    power: power.0,
+                    source,
+                    command_depth,
+                });
+            }
+        }
+    }
     if r.at != words.len() {
         return Err(format!("{} trailing words", words.len() - r.at));
     }

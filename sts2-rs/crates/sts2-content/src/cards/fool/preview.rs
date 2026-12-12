@@ -38,14 +38,18 @@ pub(crate) fn preview_steady_cadence(
 }
 
 /// `HarmonicShield.cs`: `CalculatedBlock` = base + extra x `MelodiesThisTurn`
-/// (v0.113.0: 0 + 5 (+2) x; v0.114.0: 4 + 4 x, both +2).
+/// (v0.113.0: 0 + 5 (+2) x; v0.114.0: 4 + 4 x, both +2). v0.115.0:
+/// `CalculatedBlockGains` = 1 + 1 x `MelodyCount`, how many times the card
+/// gains its plain Block.
 pub(crate) fn preview_harmonic_shield(
     state: &CombatState,
     c: &Card,
     _t: Option<CreatureUid>,
 ) -> i32 {
     let m = sts2_core::fool::melodies_this_turn(state);
-    if v0114(state) {
+    if state.game_version >= GameVersion::V0_115_0 {
+        1 + m
+    } else if v0114(state) {
         let per = pick(c, 4, 6);
         per + per * m
     } else {
@@ -88,8 +92,8 @@ pub(crate) fn preview_wah_symphony(state: &CombatState, c: &Card, _t: Option<Cre
 }
 
 /// `Anguish.cs`: `CalculatedDamage` = 6 (+1) + 6 (+1) x the Sadness generated
-/// this combat.
+/// this combat (both +2 from v0.115.0).
 pub(crate) fn preview_anguish(state: &CombatState, c: &Card, _t: Option<CreatureUid>) -> i32 {
-    let per = pick(c, 6, 7);
+    let per = pick(c, 6, super::misc::anguish_upgraded(state));
     per.saturating_add(per.saturating_mul(super::misc::sadness_generated_this_combat(state)))
 }

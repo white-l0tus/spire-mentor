@@ -1470,7 +1470,13 @@ fn apply_power_to_creature_inner(
     // [`power_kind_is_instanced`]).
     // C# `InstancedPerApplier` kinds merge only into the instance the same
     // player applied (`crate::coop::tracks_applier_seat`).
-    let existing_uid = if power_kind_is_instanced(kind) {
+    // `ShowOffPower` is Instanced too (`ShowOffPower.cs`): each instance keeps
+    // its own ShowOff card. The v0.114.0 engine merged them, and its
+    // baselines stand, so only v0.115.0 and later keep them apart.
+    let existing_uid = if power_kind_is_instanced(kind)
+        || (kind == PowerKind::ShowOff
+            && state.game_version >= crate::GameVersion::V0_115_0)
+    {
         None
     } else if crate::coop::tracks_applier_seat(kind) && crate::coop::has_seats(state) {
         state.creatures[creature_idx]
@@ -2418,6 +2424,12 @@ pub fn should_owner_death_trigger_fatal_after_doom_batch(
                 .is_some_and(|p| p.kind == PowerKind::Doom && p.amount >= c.current_hp)
         })
     })
+}
+
+/// C# `ReattachPower.ShouldOwnerDeathTriggerFatal` of the segment `target`:
+/// every other segment is dead.
+pub(crate) fn all_other_reattach_segments_dead(state: &CombatState, target: CreatureUid) -> bool {
+    all_other_segments_dead(state, target, &|_| false)
 }
 
 fn fatal_with(

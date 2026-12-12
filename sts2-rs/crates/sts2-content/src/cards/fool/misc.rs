@@ -22,11 +22,20 @@ pub(super) fn sadness_generated_this_combat(state: &CombatState) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
+/// Anguish+'s `CalculationBase` and `ExtraDamage`: 7, from v0.115.0 8.
+pub(crate) fn anguish_upgraded(state: &CombatState) -> i32 {
+    if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+        8
+    } else {
+        7
+    }
+}
+
 /// `Anguish.cs`: `CalculatedDamage` = 6 (+1) + 6 (+1) x Sadness generated
-/// this combat.
+/// this combat (both +2 from v0.115.0).
 pub(crate) fn play_anguish(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = t.expect("Anguish: AnyEnemy-targeted");
-    let per = var(state, 6, 7);
+    let per = var(state, 6, anguish_upgraded(state));
     let dmg = per.saturating_add(per.saturating_mul(sadness_generated_this_combat(state)));
     let _ = deal_damage_player_to_enemy(state, t, dmg);
     EffectResult::Resolved

@@ -63,7 +63,7 @@ pub const fn engine_wiki_version(version: GameVersion) -> &'static str {
     match version {
         GameVersion::V0_107_1 => ENGINE_WIKI_VERSION,
         GameVersion::V0_111_0 => "v0.111.0",
-        GameVersion::V0_113_0 | GameVersion::V0_114_0 => "v0.113.0",
+        GameVersion::V0_113_0 | GameVersion::V0_114_0 | GameVersion::V0_115_0 => "v0.113.0",
     }
 }
 
@@ -261,7 +261,7 @@ macro_rules! bundled {
             GameVersion::V0_111_0 => {
                 include_str!(concat!(env!("OUT_DIR"), "/game/v0.111.0/", $name))
             }
-            GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
+            GameVersion::V0_113_0 | GameVersion::V0_114_0 | GameVersion::V0_115_0 => {
                 include_str!(concat!(env!("OUT_DIR"), "/game/v0.113.0/", $name))
             }
         };
@@ -376,7 +376,7 @@ impl Data {
                     GameVersion::V0_111_0 => {
                         include_str!(concat!(env!("OUT_DIR"), "/game/v0.111.0/card_tags.json"))
                     }
-                    GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
+                    GameVersion::V0_113_0 | GameVersion::V0_114_0 | GameVersion::V0_115_0 => {
                         include_str!(concat!(env!("OUT_DIR"), "/game/v0.113.0/card_tags.json"))
                     }
                 };
@@ -513,7 +513,7 @@ macro_rules! zh_versioned {
                     $name
                 ))
             }
-            GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
+            GameVersion::V0_113_0 | GameVersion::V0_114_0 | GameVersion::V0_115_0 => {
                 include_str!(concat!(
                     env!("OUT_DIR"),
                     "/game/v0.113.0/localization_zhs/",
@@ -739,8 +739,8 @@ mod tests {
         );
         assert_eq!(engine_wiki_version(GameVersion::V0_111_0), "v0.111.0");
         for v in GameVersion::ALL {
-            // v0.114.0 shares v0.113.0's bundle.
-            let want = if v == GameVersion::V0_114_0 {
+            // v0.114.0 and v0.115.0 share v0.113.0's bundle.
+            let want = if v >= GameVersion::V0_114_0 {
                 "v0.113.0"
             } else {
                 v.as_str()

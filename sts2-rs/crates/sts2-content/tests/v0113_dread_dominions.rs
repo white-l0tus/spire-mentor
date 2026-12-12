@@ -759,6 +759,32 @@ fn soul_fysh_adds_a_beckon_at_a_shuffle_rng_position() {
     assert_eq!(rest.as_slice(), plain.player.draw.as_slice());
 }
 
+/// v0.115.0 gives the Beckon no creator, so it is not one of the player's
+/// generated cards (Supermassive); it lands in the same place.
+#[test]
+fn soul_fysh_beckon_is_not_the_players_from_v0115() {
+    let mut piles = Vec::new();
+    for (version, counted) in [(GameVersion::V0_114_0, 1), (GameVersion::V0_115_0, 0)] {
+        let mut state = dread(Some(Dominion::SoulFysh), &SLEEPER);
+        state.game_version = version;
+        assert_eq!(start_combat(&mut state), StepResult::Advanced);
+        assert_eq!(
+            state.player.generated_cards_this_combat, counted,
+            "{version:?}"
+        );
+        piles.push(
+            state
+                .player
+                .draw
+                .iter()
+                .map(|u| state.cards[u.0.get() as usize - 1].card_id)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(piles[0], piles[1]);
+    assert!(piles[1].contains(&CardId::Beckon));
+}
+
 // ─────────────────────────── KnowledgeDemon ───────────────────────────
 
 /// A KnowledgeDemon-dominion combat parked on the turn-1 choice.

@@ -2498,7 +2498,8 @@ const fn seal_of_gold_cost(version: sts2_core::GameVersion) -> i32 {
         sts2_core::GameVersion::V0_107_1 => SEAL_OF_GOLD_COST,
         sts2_core::GameVersion::V0_111_0
         | sts2_core::GameVersion::V0_113_0
-        | sts2_core::GameVersion::V0_114_0 => 3,
+        | sts2_core::GameVersion::V0_114_0
+        | sts2_core::GameVersion::V0_115_0 => 3,
     }
 }
 
@@ -2612,7 +2613,8 @@ fn listener_signet_ring(rs: &mut RunState) -> EffectResult {
         sts2_core::GameVersion::V0_107_1 => SIGNET_RING_GOLD,
         sts2_core::GameVersion::V0_111_0
         | sts2_core::GameVersion::V0_113_0
-        | sts2_core::GameVersion::V0_114_0 => 888,
+        | sts2_core::GameVersion::V0_114_0
+        | sts2_core::GameVersion::V0_115_0 => 888,
     };
     rs.gain_gold(gold);
     EffectResult::Resolved
@@ -5657,7 +5659,8 @@ pub const fn toy_box_relics(version: sts2_core::GameVersion) -> usize {
         sts2_core::GameVersion::V0_107_1 => TOY_BOX_RELICS,
         sts2_core::GameVersion::V0_111_0
         | sts2_core::GameVersion::V0_113_0
-        | sts2_core::GameVersion::V0_114_0 => 5,
+        | sts2_core::GameVersion::V0_114_0
+        | sts2_core::GameVersion::V0_115_0 => 5,
     }
 }
 
@@ -5857,7 +5860,8 @@ pub const fn fur_coat_combats(version: sts2_core::GameVersion) -> usize {
         sts2_core::GameVersion::V0_107_1 => FUR_COAT_COMBATS,
         sts2_core::GameVersion::V0_111_0
         | sts2_core::GameVersion::V0_113_0
-        | sts2_core::GameVersion::V0_114_0 => 8,
+        | sts2_core::GameVersion::V0_114_0
+        | sts2_core::GameVersion::V0_115_0 => 8,
     }
 }
 

@@ -35,6 +35,16 @@ pub(crate) fn play_harmonic_shield(
     state: &mut CardCx<'_>,
     _t: Option<CreatureUid>,
 ) -> EffectResult {
+    // v0.115.0 `HarmonicShield.cs`: `1 + MelodyCount` (read once) separate
+    // `GainBlock(Block)`, so every gain takes Stretch, Dexterity and the
+    // block listeners of its own.
+    if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+        for _ in 0..1 + fool::melodies_this_turn(state) {
+            let b = current_block(state);
+            let _ = card_effects::gain_block_player(state, b);
+        }
+        return EffectResult::Resolved;
+    }
     // v0.114.0 `HarmonicShield.cs`: `CalculationBase(4) + 4 x` (both +2).
     let b = if state.game_version >= sts2_core::GameVersion::V0_114_0 {
         let per = var(state, 4, 6);
@@ -67,7 +77,20 @@ pub(crate) fn play_rhythm_strike(state: &mut CardCx<'_>, t: Option<CreatureUid>)
 }
 
 /// `SteadyCadence.cs`: attack (10, +3), then `Draw(MelodiesThisTurn)`.
+///
+/// v0.115.0: no attack; `Draw(MelodyCount)`, then `MelodyCmd.LoseAll`
+/// ([`DrawThen::FoolLoseMelodies`] when the draw suspends). It loses them
+/// with nothing to draw too.
 pub(crate) fn play_steady_cadence(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
+    if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+        let n = fool::melodies_this_turn(state);
+        let was_suspended = state.pending_draw_resume.is_some();
+        if n > 0 {
+            let _ = sts2_core::cards::draw_via_state(state, n);
+        }
+        crate::cards::draw_then::after_draw(state, was_suspended, DrawThen::FoolLoseMelodies);
+        return EffectResult::Resolved;
+    }
     let t = target(t, "SteadyCadence");
     let _ = state.damage(t, state.base_damage());
     let n = fool::melodies_this_turn(state);

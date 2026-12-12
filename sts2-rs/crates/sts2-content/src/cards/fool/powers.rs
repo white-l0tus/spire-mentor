@@ -55,6 +55,17 @@ pub(crate) fn self_power_for(
     if version < sts2_core::GameVersion::V0_114_0 {
         return Some(base);
     }
+    if version >= sts2_core::GameVersion::V0_115_0 {
+        match id {
+            // Lullaby.cs: 12 (+4) -> 16 (+4).
+            C::LullabyCard => return Some((P::Lullaby, 16, 20)),
+            // Tune.cs: `PowerVar<TunePower>(8)` (+3), the Aim it gives.
+            C::TuneCard => return Some((P::Tune, 8, 11)),
+            // Yah.cs: the upgrade is cost 1 -> 0 (was Energy +1).
+            C::YahCard => return Some((P::Yah, 1, 1)),
+            _ => {}
+        }
+    }
     Some(match id {
         // AllIsWell.cs: AllIsWellPower upgrade +1 -> +2.
         C::AllIsWellCard => (P::AllIsWell, 4, 6),
@@ -236,7 +247,12 @@ pub(crate) fn play_show_off(state: &mut CardCx<'_>, _t: Option<CreatureUid>) -> 
     let increased = card_effects::resolving_card_inst(state)
         .map_or(0, |c| c.combat_var(sts2_core::cards::VarKey::Generic));
     apply_to_player(state, PowerKind::Aim, 5 + increased);
-    let n = var(state, 2, 3);
+    // v0.115.0 `ShowOff.cs`: ShowOffPower 3 (+1).
+    let n = if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+        var(state, 3, 4)
+    } else {
+        var(state, 2, 3)
+    };
     apply_to_player(state, PowerKind::ShowOff, n);
     if let (Some(uid), Some(p)) = (uid, last_player_power_mut(state, PowerKind::ShowOff)) {
         p.counter = i32::try_from(uid.0.get()).unwrap_or(0);

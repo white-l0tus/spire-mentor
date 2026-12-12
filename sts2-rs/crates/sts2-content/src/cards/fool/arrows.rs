@@ -109,9 +109,11 @@ pub(crate) fn play_blossom_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) 
     let Some(slot) = state.try_shoot(t) else {
         return EffectResult::Resolved;
     };
+    let dislike = fool::latch_dislike_you(state, t);
     let mut scope = state.attack_scope();
     let out = scope.hit(t, dmg);
     scope.finish();
+    fool::spend_dislike_you(state, dislike);
     state.apply_power_to_self(PowerKind::Stretch, out.total_damage + out.overkill);
     // `ArrowCmd.ImpaleTarget` after the action (see `fool::shoot_arrow_at_target_with`).
     sts2_core::hooks::grant_latched_skittish(state);
@@ -530,7 +532,8 @@ pub(crate) fn play_trick_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) ->
 /// FromArrow` `CreatureCmd.Damage` (inside an attack context), then
 /// `PowerCmd.Remove<AimPower>` and `Remove<QuietusPower>`, then
 /// `TotalDamage + OverkillDamage` to every other hittable enemy, `Move`
-/// with `ModifyDamageHookType.Cap` (only damage caps apply).
+/// with `ModifyDamageHookType.Cap` (only damage caps apply). v0.115.0 removes
+/// the target's DislikeYou with them.
 pub(crate) fn play_rain_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> EffectResult {
     let t = target(t, "RainShot");
     let dmg = state.base_damage();
@@ -543,6 +546,10 @@ pub(crate) fn play_rain_shot(state: &mut CardCx<'_>, t: Option<CreatureUid>) -> 
     let out = scope.hit(t, dmg);
     fool::remove_player_power(&mut scope, PowerKind::Aim);
     fool::remove_player_power(&mut scope, PowerKind::Quietus);
+    // v0.115.0: then `Remove<DislikeYouPower>(cardPlay.Target)`. The context
+    // names no single target, so the power itself latches nothing.
+    let dislike = fool::latch_dislike_you(&scope, t);
+    fool::spend_dislike_you(&mut scope, dislike);
     let splash = out.total_damage + out.overkill;
     let others: SmallVec<[CreatureUid; 4]> = scope
         .enemy_uids

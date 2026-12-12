@@ -4099,7 +4099,25 @@ fn run_turn_end_in_hand_cards(
             cards::move_card(&mut state.player, uid, cards::PileKind::Hand, cards::PileKind::Play)
                 .expect("turn-end card is in hand");
         } else if !state.player.play.contains(&uid) {
-            continue;
+            // v0.115.0 `ResolveTurnEndCardEffects` drops only a card removed
+            // from the state; one an earlier card's effect moved to another
+            // pile still goes to Play and resolves.
+            let from = (state.game_version >= crate::GameVersion::V0_115_0)
+                .then(|| {
+                    let p = &state.player;
+                    [
+                        (cards::PileKind::Draw, &p.draw),
+                        (cards::PileKind::Discard, &p.discard),
+                        (cards::PileKind::Exhaust, &p.exhaust),
+                    ]
+                    .into_iter()
+                    .find_map(|(kind, pile)| pile.contains(&uid).then_some(kind))
+                })
+                .flatten();
+            let Some(from) = from else { continue };
+            if cards::move_card(&mut state.player, uid, from, cards::PileKind::Play).is_err() {
+                continue;
+            }
         }
 
         // The pre-loop filter already restricted to UIDs that resolve in
@@ -4164,7 +4182,11 @@ fn run_turn_end_in_hand_cards(
         // v0.111.0 5574). Rust ran on and flushed the hand under the pick.
         if state.pending_choice.is_some() && state.coop.seat_run.is_none() {
             let remaining = u8::try_from(turn_end_cards.len() - i - 1).unwrap_or(u8::MAX);
-            state.pending_end_turn_resume = Some(if state.game_version >= crate::GameVersion::V0_114_0 {
+            state.pending_end_turn_resume = Some(if state.game_version == crate::GameVersion::V0_114_0 {
+                // v0.114.0 DoTurnEndCards puts every later card on Play on a
+                // timer of its own. v0.115.0 `ResolveTurnEndCardEffects` waits
+                // for the card before it, so they stay in hand as they did
+                // before v0.114.0.
                 // DoTurnEndCards queues later cards on Play while their effects await this choice.
                 for &next in &turn_end_cards[i + 1..] {
                     let _ = cards::move_card(&mut state.player, next, cards::PileKind::Hand, cards::PileKind::Play);
@@ -6719,6 +6741,11 @@ fn suck_witness(state: &CombatState) -> (i32, u32) {
 /// a hit absorbed by the Osty pet.
 fn suck_hit_landed(state: &CombatState, before: (i32, u32)) -> bool {
     let (hp_before, hits_before) = before;
+    if state.game_version >= crate::GameVersion::V0_115_0 {
+        // v0.115.0 asks for a result with `UnblockedDamage > 0` on a receiver
+        // that is not a pet: HP a pet lost for the player feeds nothing.
+        return state.combat_log.unblocked_damage_received_this_combat > hits_before;
+    }
     player_side_hp(state) < hp_before
         || state.combat_log.unblocked_damage_received_this_combat > hits_before
 }
@@ -7320,7 +7347,9 @@ pub fn apply_damage_to_player_src(
     // hook (Thorns kills the attacker, its Impaled arrows come back, Twine
     // gives block) does not soak this hit. v0.113.x ran the hook first
     // (CreatureCmd.cs:312-326). Lockstep LS03206 step 181.
-    let pre_absorbed = (state.game_version >= crate::GameVersion::V0_114_0
+    // v0.115.0 runs `GetDamageResults` again after `BeforeDamageReceived`, so
+    // that block soaks the hit once more and the v0.113.x order stands.
+    let pre_absorbed = (state.game_version == crate::GameVersion::V0_114_0
         && !props.contains(ValueProps::UNBLOCKABLE)
         && wuppy_redirect_target(state, props).is_none())
     .then(|| final_damage.min(state.player.block).max(0));
@@ -7355,8 +7384,10 @@ pub fn apply_damage_to_player_src(
                 // C# kills the pet in the post-batch sweep; it stays in the
                 // fight (`ShouldCreatureBeRemovedFromCombatAfterDeath` is
                 // false for it) and keeps `WuppysLoyaltyPower`. `Hook.AfterDeath`
-                // reaches Melancholy, which counts any creature's death.
+                // reaches Melancholy, which counts any creature's death, and
+                // from v0.115.0 Compost.
                 state.reduce_melancholy_cost_on_death();
+                hooks::compost_after_pet_death(state);
             }
             // `LoseHpInternal`'s `OverkillDamage`: what is left past its HP.
             incoming - lost
@@ -7595,6 +7626,7 @@ pub fn apply_damage_to_player_src(
     // `damage.rs`, so fire the Melancholy rider here.
     if osty_just_died {
         state.reduce_melancholy_cost_on_death();
+        hooks::compost_after_pet_death(state);
     }
 
     // Step 6: after-damage event hooks. FlameBarrier / Poison after-
@@ -9530,7 +9562,8 @@ pub(crate) fn history_course_replays(
         ),
         crate::GameVersion::V0_111_0
         | crate::GameVersion::V0_113_0
-        | crate::GameVersion::V0_114_0 => card_type == crate::cards::CardType::Attack,
+        | crate::GameVersion::V0_114_0
+        | crate::GameVersion::V0_115_0 => card_type == crate::cards::CardType::Attack,
     }
 }
 
@@ -21367,6 +21400,44 @@ mod tests {
             3,
             "one hit had UnblockedDamage > 0 → Suck(3) × 1"
         );
+    }
+
+    /// v0.115.0 `SuckPower.AfterAttack` asks for a receiver that is not a pet:
+    /// a hit Osty takes for the player fed Suck before, and feeds it nothing
+    /// now. The hit that kills him and spills onto the player counts.
+    #[test]
+    fn suck_ignores_a_hit_the_osty_took_from_v0115() {
+        use crate::GameVersion as V;
+        for (version, osty_hp, want) in [
+            (V::V0_114_0, 20, 6),
+            (V::V0_115_0, 20, 0),
+            (V::V0_115_0, 4, 3),
+        ] {
+            let mut state = state_for_enemy_turn_exec(
+                1,
+                MonsterKind::FossilStalker,
+                Intent::MultiAttack { damage: 3, hits: 2 },
+            );
+            state.game_version = version;
+            let enemy_uid = CreatureUid(NonZeroU32::new(1).expect("nz"));
+            attach_suck(&mut state, 3);
+            let _ = state.init_player_creature();
+            state.summon_osty(osty_hp).expect("osty");
+            let before = state.player.current_hp;
+            let r = perform_intent(
+                &mut state,
+                enemy_uid,
+                Some(Intent::MultiAttack { damage: 3, hits: 2 }),
+            );
+            assert_eq!(r, StepResult::Advanced);
+            let spilled = (6 - osty_hp).max(0);
+            assert_eq!(before - state.player.current_hp, spilled, "{version:?}");
+            assert_eq!(
+                enemy_power_amount(&state, PowerKind::Strength),
+                want,
+                "{version:?} osty {osty_hp}"
+            );
+        }
     }
 
     /// A fully-blocked single attack has zero hits with `UnblockedDamage > 0`

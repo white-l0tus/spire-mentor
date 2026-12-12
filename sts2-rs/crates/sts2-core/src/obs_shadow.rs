@@ -72,7 +72,10 @@ impl RunObsShadow {
             .iter()
             .find(|r| r.kind == RelicKind::ConductorsBaton)
         {
-            self.baton_triggered = r.counter & 1 == 1;
+            // v0.115.0 keeps one bit per completion: read the one the
+            // melodies held at the end belong to.
+            let bit = crate::fool::completion_bit(crate::fool::melody_resets(c));
+            self.baton_triggered = r.counter & bit as i32 != 0;
         }
         self.permafrost_used = c.obs_shadow.permafrost_used;
     }

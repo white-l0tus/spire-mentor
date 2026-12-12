@@ -395,7 +395,12 @@ pub(crate) fn preview_of(
         ),
         CardId::HarmonicShield => (
             crate::cards::fool::preview::preview_harmonic_shield,
-            ValueKind::Block,
+            // v0.115.0: `CalculatedBlockGains`, the number of gains.
+            if version >= sts2_core::GameVersion::V0_115_0 {
+                ValueKind::Count
+            } else {
+                ValueKind::Block
+            },
         ),
         CardId::TheTower => (
             crate::cards::fool::preview::preview_the_tower,
@@ -602,6 +607,7 @@ mod tests {
         for version in [
             sts2_core::GameVersion::V0_107_1,
             sts2_core::GameVersion::V0_114_0,
+            sts2_core::GameVersion::V0_115_0,
         ] {
             for stretch in [false, true] {
                 let mut state = CombatState {

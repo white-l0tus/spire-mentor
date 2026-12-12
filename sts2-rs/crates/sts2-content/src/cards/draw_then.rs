@@ -39,6 +39,7 @@ pub fn run(state: &mut CombatState, tail: DrawThen) {
         DrawThen::FoolEncore => {
             super::fool::helpers::apply_to_player(state, PowerKind::Encore, 1);
         }
+        DrawThen::FoolLoseMelodies => sts2_core::fool::lose_all_melodies(state),
         DrawThen::FoolSadness => {
             super::fool::helpers::generate_into_hand(state, sts2_core::cards::CardId::Sadness, 1);
         }

@@ -50,15 +50,23 @@ pub enum GameVersion {
     /// (decomp `sts2-wiki/decompiled/v0.114.0/`).
     #[serde(rename = "v0.114.0")]
     V0_114_0,
+    /// v0.115.0 — the second Fool balance update: melodies that can be lost
+    /// mid-turn, five Necrobinder cards, enemy and damage-flow fixes. Same
+    /// seeding and the same card universe as v0.114.0; content and mechanic
+    /// differences branch on `>= V0_115_0` (C# references of the form
+    /// `File.cs:NN, v0.115.0` are to that build's decompile).
+    #[serde(rename = "v0.115.0")]
+    V0_115_0,
 }
 
 impl GameVersion {
     /// Every supported build, oldest first.
-    pub const ALL: [GameVersion; 4] = [
+    pub const ALL: [GameVersion; 5] = [
         GameVersion::V0_107_1,
         GameVersion::V0_111_0,
         GameVersion::V0_113_0,
         GameVersion::V0_114_0,
+        GameVersion::V0_115_0,
     ];
 
     /// The canonical `vX.Y.Z` spelling (what [`fmt::Display`] prints).
@@ -69,6 +77,7 @@ impl GameVersion {
             GameVersion::V0_111_0 => "v0.111.0",
             GameVersion::V0_113_0 => "v0.113.0",
             GameVersion::V0_114_0 => "v0.114.0",
+            GameVersion::V0_115_0 => "v0.115.0",
         }
     }
 
@@ -122,9 +131,10 @@ impl GameVersion {
             GameVersion::V0_107_1 => {
                 u64::from(crate::dotnet_rng::deterministic_hash_code(text) as u32)
             }
-            GameVersion::V0_111_0 | GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
-                xxhash_rust::xxh64::xxh64(text.as_bytes(), 0)
-            }
+            GameVersion::V0_111_0
+            | GameVersion::V0_113_0
+            | GameVersion::V0_114_0
+            | GameVersion::V0_115_0 => xxhash_rust::xxh64::xxh64(text.as_bytes(), 0),
         }
     }
 
@@ -148,9 +158,10 @@ impl GameVersion {
     pub fn run_seed_hash(self, seed: &str) -> u64 {
         match self {
             GameVersion::V0_107_1 => self.seed_hash(seed),
-            GameVersion::V0_111_0 | GameVersion::V0_113_0 | GameVersion::V0_114_0 => match seed
-                .strip_prefix("old")
-            {
+            GameVersion::V0_111_0
+            | GameVersion::V0_113_0
+            | GameVersion::V0_114_0
+            | GameVersion::V0_115_0 => match seed.strip_prefix("old") {
                 Some(rest) => u64::from(crate::dotnet_rng::deterministic_hash_code(rest) as u32),
                 None => self.seed_hash(seed),
             },
@@ -182,9 +193,10 @@ impl GameVersion {
     pub fn seed_add(self, a: u64, b: u64) -> u64 {
         match self {
             GameVersion::V0_107_1 => u64::from((a as u32).wrapping_add(b as u32)),
-            GameVersion::V0_111_0 | GameVersion::V0_113_0 | GameVersion::V0_114_0 => {
-                a.wrapping_add(b)
-            }
+            GameVersion::V0_111_0
+            | GameVersion::V0_113_0
+            | GameVersion::V0_114_0
+            | GameVersion::V0_115_0 => a.wrapping_add(b),
         }
     }
 
@@ -219,7 +231,10 @@ impl GameVersion {
     pub fn normalize_seed(self, seed: u64) -> u64 {
         match self {
             GameVersion::V0_107_1 => u64::from(seed as u32),
-            GameVersion::V0_111_0 | GameVersion::V0_113_0 | GameVersion::V0_114_0 => seed,
+            GameVersion::V0_111_0
+            | GameVersion::V0_113_0
+            | GameVersion::V0_114_0
+            | GameVersion::V0_115_0 => seed,
         }
     }
 }
@@ -232,7 +247,7 @@ impl fmt::Display for GameVersion {
 
 /// Error from parsing an unknown game-version string.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown game version {0:?} (expected one of: v0.107.1, v0.111.0, v0.113.0, v0.114.0)")]
+#[error("unknown game version {0:?} (expected one of: v0.107.1, v0.111.0, v0.113.0, v0.114.0, v0.115.0)")]
 pub struct ParseGameVersionError(pub String);
 
 impl FromStr for GameVersion {
@@ -246,7 +261,7 @@ impl FromStr for GameVersion {
     /// whose patch is not above it (`V0_113_0`). The game ships those as
     /// bug-fix updates, and refusing them left the live advisor dead for
     /// every player the moment Steam patched the game. A new minor
-    /// (`v0.115.0`) is a content update and still fails, as does a build
+    /// (`v0.116.0`) is a content update and still fails, as does a build
     /// older than every supported one of its line. Python twin:
     /// `sts2_client.hotfix_base`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -327,7 +342,7 @@ mod tests {
             "latest",
             "v0.111.0.1",
             // A new minor is a content update, not a hotfix.
-            "v0.115.0",
+            "v0.116.0",
             "v0.112.0",
             // Older than every supported build of its line.
             "v0.107.0",

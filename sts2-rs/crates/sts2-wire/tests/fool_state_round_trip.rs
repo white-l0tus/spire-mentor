@@ -42,6 +42,7 @@ fn fool_state_round_trips() {
             melody_cards_finished: 2,
             started: [1, 2, 1],
             first_started_seq: [3, 4, 0],
+            lost: smallvec![],
         },
         play_seq: 7,
         open_plays: smallvec![(7, card)],
@@ -51,6 +52,8 @@ fn fool_state_round_trips() {
         encore_plays: 2,
         last_finished_seq: 6,
         lullaby_turn: Some(sts2_core::TurnStamp::new(round)),
+        lullaby_paid: 0,
+        show_off: smallvec![],
         attacked_card: Some(card),
     };
     st.player.fool = Some(Box::new(f.clone()));
@@ -63,6 +66,45 @@ fn fool_state_round_trips() {
     let back = state_from_json(&combat_state_to_value(&st).expect("emits")).expect("re-parses");
     assert_eq!(back.player.fool.as_deref(), Some(&f));
     assert_eq!((back.attacks.depth(), back.attacks.latches()), (1, latches));
+
+    // v0.115.0's state rides behind those words, which it leaves as they are.
+    let words = |st: &sts2_core::CombatState| {
+        sts2_wire::fool_state::encode(st, st.player.fool.as_deref().expect("fool"))
+    };
+    let older = words(&st);
+    let mut f = f;
+    f.melody.lost = smallvec![sts2_core::fool::LostMelodies {
+        first_started_seq: [1, 2, 3],
+        end_seq: 5,
+    }];
+    f.lullaby_paid = 0b11;
+    let mut show_off = sts2_core::Power::new(
+        std::num::NonZeroU32::new(9_002).expect("nz"),
+        sts2_core::PowerKind::ShowOff,
+        3,
+    );
+    show_off.counter = i32::try_from(card.0.get()).expect("small uid");
+    st.powers.push(show_off);
+    st.player.powers.push(sts2_core::PowerUid(show_off.id));
+    let power = show_off.id;
+    f.show_off = smallvec![sts2_core::fool::ShowOffShot {
+        power,
+        source: card,
+        command_depth: 1,
+    }];
+    st.player.fool = Some(Box::new(f.clone()));
+    assert_eq!(words(&st)[..older.len()], older[..]);
+    let back = state_from_json(&combat_state_to_value(&st).expect("emits")).expect("re-parses");
+    // The rebuild gives the power an id of its own.
+    let rebuilt = back.player.fool.as_deref().expect("fool");
+    assert_eq!(rebuilt.show_off.len(), 1);
+    let p = rebuilt.show_off[0].power;
+    assert_eq!(
+        back.powers.get_by_id(p).map(|p| p.kind),
+        Some(sts2_core::PowerKind::ShowOff)
+    );
+    f.show_off[0].power = p;
+    assert_eq!(rebuilt, &f);
 }
 
 #[test]

@@ -43,7 +43,10 @@ pub fn resolve(raw: Option<&str>) -> Result<GameVersion, String> {
         .parse()
         .map_err(|e| format!("{BUILD_ENV}={raw:?}: {e}"))?;
     match gv {
-        GameVersion::V0_111_0 | GameVersion::V0_113_0 | GameVersion::V0_114_0 => Ok(gv),
+        GameVersion::V0_111_0
+        | GameVersion::V0_113_0
+        | GameVersion::V0_114_0
+        | GameVersion::V0_115_0 => Ok(gv),
         other @ GameVersion::V0_107_1 => Err(format!(
             "{BUILD_ENV}={raw:?}: an e2e lane does not play {other}"
         )),
@@ -147,7 +150,8 @@ mod tests {
         assert_eq!(resolve(Some("0.113.1")), Ok(GameVersion::V0_113_0));
         assert!(resolve(Some("v0.107.1")).is_err());
         assert_eq!(resolve(Some("v0.114.0")), Ok(GameVersion::V0_114_0));
-        assert!(resolve(Some("v0.115.0")).is_err());
+        assert_eq!(resolve(Some("v0.115.0")), Ok(GameVersion::V0_115_0));
+        assert!(resolve(Some("v0.116.0")).is_err());
     }
 
     #[test]

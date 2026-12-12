@@ -135,20 +135,38 @@ fn listener_whittling_knife(state: &mut CombatState, _ctx: &ShuffleCtx) -> Effec
 /// `ConductorsBaton.AfterCardPlayed`: the first time in a turn that
 /// `MelodyCmd.MelodiesThisTurn >= 3`, apply ConductorsBatonPower(1).
 /// `relic.counter` holds C#'s `_triggeredThisTurn`.
+///
+/// v0.115.0: once per completion of all three melodies
+/// (`MelodyCmd.AllMelodiesCompletion`, which starts over when the player loses
+/// them). `relic.counter` is `_triggeredCompletions`, a bit per completion
+/// ([`sts2_core::fool::completion_bit`]).
 fn listener_conductors_baton_played(state: &mut CombatState, _ctx: &CardEventCtx) -> EffectResult {
     if !active(state, RelicKind::ConductorsBaton) || state.is_over {
         return EffectResult::NotImplemented;
     }
-    if sts2_core::fool::melodies_this_turn(state) < CONDUCTORS_BATON_MELODIES {
-        return EffectResult::NotImplemented;
-    }
+    let bit = if state.game_version >= sts2_core::GameVersion::V0_115_0 {
+        let seq = state
+            .player
+            .fool
+            .as_deref()
+            .map_or(0, |f| f.last_finished_seq);
+        let Some(n) = sts2_core::fool::all_melodies_completion(state, seq) else {
+            return EffectResult::NotImplemented;
+        };
+        sts2_core::fool::completion_bit(n) as i32
+    } else {
+        if sts2_core::fool::melodies_this_turn(state) < CONDUCTORS_BATON_MELODIES {
+            return EffectResult::NotImplemented;
+        }
+        1
+    };
     let Some(relic) = relic_mut(state, RelicKind::ConductorsBaton) else {
         return EffectResult::NotImplemented;
     };
-    if relic.counter != 0 {
+    if relic.counter & bit != 0 {
         return EffectResult::NotImplemented;
     }
-    relic.counter = 1;
+    relic.counter |= bit;
     sts2_core::fool::apply_to_player(state, PowerKind::ConductorsBaton, 1);
     EffectResult::Resolved
 }

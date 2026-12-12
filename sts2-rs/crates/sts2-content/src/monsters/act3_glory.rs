@@ -1128,6 +1128,17 @@ fn fabricator_spawn_bot(
     owner: CreatureUid,
     pool: &[sts2_core::MonsterKind],
 ) {
+    // v0.115.0 `SpawnBot` asks `!Creature.IsDead`: a Fabricator killed by its
+    // own FABRICATING_STRIKE (Thorns) adds no bot and draws no `MonsterAi`.
+    if state.game_version >= sts2_core::GameVersion::V0_115_0
+        && state
+            .creatures
+            .iter()
+            .find(|c| c.id == owner.0)
+            .is_none_or(|c| c.current_hp <= 0)
+    {
+        return;
+    }
     let last_code = state
         .creatures
         .iter()
@@ -4072,6 +4083,45 @@ mod tests {
             3,
             "FABRICATING_STRIKE spawns one aggro bot"
         );
+    }
+
+    /// v0.115.0 `Fabricator.SpawnBot` asks `!Creature.IsDead`: one that died
+    /// in its own FABRICATING_STRIKE adds no bot and rolls nothing.
+    #[test]
+    fn a_dead_fabricator_spawns_no_bot_from_v0115() {
+        use sts2_core::{Creature, GameVersion as V, IntentHistory, MonsterId, MonsterKind};
+        for (version, hp, spawned) in [
+            (V::V0_114_0, 0, 1),
+            (V::V0_115_0, 0, 0),
+            (V::V0_115_0, 50, 1),
+        ] {
+            let owner = CreatureUid::new(1).expect("nz");
+            let mut state = CombatState {
+                game_version: version,
+                ..CombatState::default()
+            };
+            state.creatures.push(Creature {
+                id: owner.0,
+                current_hp: hp,
+                max_hp: 150,
+                block: 0,
+                powers: smallvec::SmallVec::new(),
+                species: Some(MonsterKind::Fabricator),
+                intent: None,
+                intent_history: IntentHistory::default(),
+                monster_id: MonsterId("Fabricator"),
+                ai: None,
+            });
+            state.enemy_uids.push(owner);
+            let rolls = state.run_rng.monster_ai.counter();
+            fabricator_fabricating_strike_effect(&mut state, owner);
+            assert_eq!(state.creatures.len(), 1 + spawned, "{version:?} hp {hp}");
+            assert_eq!(
+                state.run_rng.monster_ai.counter() > rolls,
+                spawned > 0,
+                "{version:?} hp {hp}"
+            );
+        }
     }
 
     #[test]

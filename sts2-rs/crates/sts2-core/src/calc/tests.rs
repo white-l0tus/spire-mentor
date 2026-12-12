@@ -20,10 +20,11 @@ use crate::hooks::{self, BlockCtx, CreatureRef, DamageCtx, DamageParts, ValuePro
 use crate::{CardUid, CombatState, GameVersion, PowerKind, PowerKindSet, PowerUid};
 use std::num::NonZeroU32;
 
-const VERSIONS: [GameVersion; 3] = [
+const VERSIONS: [GameVersion; 4] = [
     GameVersion::V0_107_1,
     GameVersion::V0_113_0,
     GameVersion::V0_114_0,
+    GameVersion::V0_115_0,
 ];
 
 fn extra_card(n: u32, card_id: CardId, card_type: CardType, tags: CardTags) -> crate::Card {
