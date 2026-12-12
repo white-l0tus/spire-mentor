@@ -339,7 +339,16 @@ mod tests {
     /// agrees with itself and with the run, and watching does not change it.
     #[test]
     fn telemetry_follows_random_runs() {
-        let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+        telemetry_follows_random_runs_on(GameVersion::V0_114_0);
+    }
+
+    #[test]
+    fn telemetry_follows_random_runs_v0115() {
+        telemetry_follows_random_runs_on(GameVersion::V0_115_0);
+    }
+
+    fn telemetry_follows_random_runs_on(version: GameVersion) {
+        let _scope = sts2_e2e::build::Scope::enter(version);
         sts2_core::event_log::arm_new_combats(true);
         let mut total = [0usize; 8];
         for mode in [GameMode::Standard, GameMode::Dread] {

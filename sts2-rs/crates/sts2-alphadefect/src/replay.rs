@@ -352,6 +352,11 @@ pub fn canon(s: &CombatState, relax: bool) -> CombatState {
         // start (`note_play_started_body`).
         f.attacked_card = None;
         f.melody.first_started_seq = f.melody.first_started_seq.map(|s| u32::from(s != 0));
+        // The melody runs lost this turn (v0.115.0): no play is open, so only
+        // how many there were reads on (`fool::all_melodies_completion`).
+        for l in &mut f.melody.lost {
+            *l = sts2_core::fool::LostMelodies::default();
+        }
     }
     // Powers by holder, in each holder's order, without their arena ids:
     // the ids count allocations, and the swap allocates in another order.

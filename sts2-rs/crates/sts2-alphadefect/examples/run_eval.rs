@@ -1,4 +1,4 @@
-//! Whole-run evaluation: Fool A10 (v0.114.0) runs on the Rust engine, with
+//! Whole-run evaluation: Fool A10 runs on the Rust engine, with
 //! the AlphaDefect model (v32260) answering every decision greedily, or
 //! Spire Mentor's combat search answering the fights of some rooms.
 //!
@@ -22,6 +22,11 @@
 //! (`tags_from_result`'s first). The pick maps back to the host's
 //! candidate by what it does (hand index and target, potion slot and
 //! target, end turn). Everything else stays the model's argmax.
+//!
+//! `--game-version v0.115.0|v0.114.0` (the default is v0.115.0): the build the
+//! runs are played on. Every baseline before the v0.115.0 port was measured on
+//! v0.114.0, which `--game-version v0.114.0` reproduces; a record of a later
+//! build carries `game_version`.
 //!
 //! `--ad` (greedy mode): AlphaDefect's tree search in the `--rooms` fights.
 //! `--ad-boss-sims` / `--ad-boss-k` give boss fights their own simulations
@@ -226,6 +231,8 @@ struct Args {
     ad_defer: bool,
     fight_net: Option<PathBuf>,
     net_cfg: NetCfg,
+    /// `--game-version`: the build the runs are played on.
+    game_version: GameVersion,
     /// `--game-mode standard|dread` (`--dread`): the runs' game mode. Dread runs are
     /// ascension 10 (as every run here).
     game_mode: GameMode,
@@ -258,7 +265,7 @@ fn usage() -> ! {
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
+         [--game-version v0.115.0|v0.114.0] [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [--dump-ad-trace JSONL] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -317,6 +324,7 @@ fn parse_from(v: Vec<String>) -> Args {
             pot_cost: 0.0,
             ..NetCfg::default()
         },
+        game_version: GameVersion::V0_115_0,
         game_mode: GameMode::Standard,
         telemetry: false,
         record_actions: false,
@@ -538,6 +546,12 @@ fn parse_from(v: Vec<String>) -> Args {
                 a.ad_opt = true;
                 i += 1;
                 continue;
+            }
+            "--game-version" => {
+                a.game_version = match next().parse() {
+                    Ok(v @ (GameVersion::V0_114_0 | GameVersion::V0_115_0)) => v,
+                    _ => usage(),
+                }
             }
             "--game-mode" => {
                 a.game_mode = match GameMode::parse(&next()) {
@@ -1820,7 +1834,7 @@ fn main() {
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
         std::env::set_var("RAYON_NUM_THREADS", args.rayon.max(1).to_string());
     }
-    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+    let _scope = sts2_e2e::build::Scope::enter(args.game_version);
     sts2_core::event_log::arm_new_combats(true);
     sts2_advisor::serve::install_engine();
     let raw = std::fs::read_to_string(&args.seeds).expect("seed file");
@@ -1941,6 +1955,10 @@ fn run_record(
     if model.tactical_calc() {
         rec["tactical_calc"] = json!(1);
     }
+    // A build after the baselines' is recorded; v0.114.0 rows are unchanged.
+    if args.game_version != GameVersion::V0_114_0 {
+        rec["game_version"] = json!(args.game_version.as_str());
+    }
     // A non-default mode is recorded with the vocabulary keys the encoder has missed
     // so far in this process (header 14 counts them); standard rows are unchanged.
     if !args.game_mode.is_default() {
@@ -1998,7 +2016,7 @@ fn play_concurrent(
                 .stack_size(16 << 20)
                 .spawn_scoped(s, move || {
                     // The table build is set per thread.
-                    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+                    let _scope = sts2_e2e::build::Scope::enter(args.game_version);
                     loop {
                         let Some(&(idx, seed)) = todo.get(next.fetch_add(1, Ordering::Relaxed))
                         else {
