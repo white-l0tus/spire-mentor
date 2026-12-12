@@ -32,7 +32,3 @@ sts2-srchash = { path = "../sts2-srchash" }
 
 [dev-dependencies]
 flate2 = "1"
-
-[[example]]
-name = "compact_boss"
-required-features = ["boss-state"]
