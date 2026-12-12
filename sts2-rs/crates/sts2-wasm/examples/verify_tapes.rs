@@ -37,7 +37,9 @@ fn main() {
             let seed = record["seed"].as_str().expect("seed");
             let tape = record["actions"].to_string();
             let t = std::time::Instant::now();
-            let text = sts2_wasm::replay_run_json(seed, "FOOL", dread, &tape);
+            // Records of builds after v0.114.0 name theirs.
+            let version = record["game_version"].as_str().map(str::to_owned);
+            let text = sts2_wasm::replay_run_json(seed, "FOOL", dread, &tape, version);
             secs += t.elapsed().as_secs_f64();
             let doc: Value = serde_json::from_str(&text).expect("a JSON document");
             runs += 1;

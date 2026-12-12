@@ -72,7 +72,8 @@ impl Driver {
             let (host, rm) = Host::new_run_after_mode(Default::default(), &cfg, mode)?;
             return Ok((Self::Host(Box::new(host)), rm));
         }
-        let sv = GameVersion::V0_114_0;
+        // The caller's build scope, as `Host` reads it for the Fool.
+        let sv = sts2_e2e::build::current().max(GameVersion::V0_114_0);
         let hash = sv.run_seed_hash(seed);
         sts2_e2e::env::ensure_engine_installed();
         let mut rm = sts2_content::run_callbacks::new_run_manager_for_character_with_ascension(
@@ -355,8 +356,14 @@ fn close_fight(scenes: &mut [Value], at: usize, won: bool) {
 }
 
 /// The `SceneReplay v1` document of a tape.
-pub fn replay(seed: &str, character: &str, dread: bool, actions_json: &str) -> Value {
-    drive(seed, character, dread, actions_json, None)
+pub fn replay(
+    seed: &str,
+    character: &str,
+    dread: bool,
+    actions_json: &str,
+    game_version: Option<&str>,
+) -> Value {
+    drive(seed, character, dread, actions_json, game_version, None)
 }
 
 /// The `CombatReplay v1` document of the fight on `target_floor`.
@@ -366,9 +373,20 @@ pub fn replay_combat(
     dread: bool,
     actions_json: &str,
     target_floor: u32,
+    game_version: Option<&str>,
 ) -> Value {
     let rec = Recorder::new(target_floor);
-    drive(seed, character, dread, actions_json, Some(rec))
+    drive(seed, character, dread, actions_json, game_version, Some(rec))
+}
+
+/// The builds a tape can be replayed on; `None` is v0.114.0, which the records
+/// without a `game_version` field were played on.
+fn build_of(name: Option<&str>) -> Option<(GameVersion, &'static str)> {
+    match name.map(|n| n.trim_start_matches('v')) {
+        None | Some("0.114.0") => Some((GameVersion::V0_114_0, "0.114.0")),
+        Some("0.115.0") => Some((GameVersion::V0_115_0, "0.115.0")),
+        Some(_) => None,
+    }
 }
 
 /// The one loop behind both documents. With a recorder it builds no scenes
@@ -378,8 +396,10 @@ fn drive(
     character: &str,
     dread: bool,
     actions_json: &str,
+    game_version: Option<&str>,
     mut rec: Option<Recorder>,
 ) -> Value {
+    let build = build_of(game_version);
     let mut doc = json!({
         "format": "SceneReplay",
         "v": 1,
@@ -387,7 +407,7 @@ fn drive(
         "character": character.to_ascii_uppercase(),
         "dread": dread,
         "ascension": 10,
-        "game_version": "0.114.0",
+        "game_version": build.map(|b| b.1),
         "engine": {"core": sts2_core::SRC_HASH, "content": sts2_content::SRC_HASH},
         "status": "error",
         "error": null,
@@ -407,6 +427,10 @@ fn drive(
             None => doc,
         }
     };
+    let Some((version, _)) = build else {
+        let name = game_version.unwrap_or_default();
+        return fail(doc, format!("unknown game_version {name:?}"), rec);
+    };
     let Some(cid) = character_id(character) else {
         return fail(doc, format!("unknown character {character:?}"), rec);
     };
@@ -419,7 +443,7 @@ fn drive(
     } else {
         GameMode::Standard
     };
-    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+    let _scope = sts2_e2e::build::Scope::enter(version);
     let (mut driver, mut rm) = match Driver::new_run(seed, cid, mode) {
         Ok(x) => x,
         Err(e) => return fail(doc, e, rec),

@@ -28,13 +28,13 @@ const CHARACTERS: [(&str, CharacterId); 6] = [
 ];
 
 fn replay(seed: &str, character: &str, dread: bool, tape: &Value) -> Value {
-    let text = replay_run_json(seed, character, dread, &tape.to_string());
+    let text = replay_run_json(seed, character, dread, &tape.to_string(), None);
     serde_json::from_str(&text).expect("a JSON document")
 }
 
 fn combat(seed: &str, character: &str, dread: bool, tape: &Value, floor: u64) -> Value {
     let floor = u32::try_from(floor).expect("floor");
-    let text = replay_combat_json(seed, character, dread, &tape.to_string(), floor);
+    let text = replay_combat_json(seed, character, dread, &tape.to_string(), floor, None);
     serde_json::from_str(&text).expect("a JSON document")
 }
 
@@ -910,4 +910,26 @@ fn post_combat_card_rewards_include_combat_reward_summary() {
     for sample in &samples {
         eprintln!("sample: {}", serde_json::to_string(sample).unwrap());
     }
+}
+
+#[test]
+fn the_build_is_the_callers_to_name() {
+    let run = |version: Option<&str>| -> Value {
+        let text = replay_run_json("WASMV115", "FOOL", false, "[0,0,0]", version.map(str::to_owned));
+        serde_json::from_str(&text).expect("a JSON document")
+    };
+    for (name, built) in [
+        (None, "0.114.0"),
+        (Some("v0.114.0"), "0.114.0"),
+        (Some("v0.115.0"), "0.115.0"),
+        (Some("0.115.0"), "0.115.0"),
+    ] {
+        let doc = run(name);
+        assert_eq!(doc["game_version"], json!(built), "{name:?}");
+        assert_eq!(doc["error"], Value::Null, "{name:?}");
+    }
+    assert_eq!(run(None), run(Some("v0.114.0")));
+    let doc = run(Some("v0.113.0"));
+    assert_eq!(doc["status"], json!("error"));
+    assert_eq!(doc["error"], json!("unknown game_version \"v0.113.0\""));
 }

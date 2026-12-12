@@ -18,9 +18,9 @@ for (const file of readdirSync(dir).filter((f) => f.endsWith(".tape.json")).sort
   const name = file.slice(0, -".tape.json".length);
   const tape = readFileSync(join(dir, file), "utf8");
   const native = readFileSync(join(dir, `${name}.json`), "utf8");
-  const { seed, character, dread } = JSON.parse(native);
+  const { seed, character, dread, game_version } = JSON.parse(native);
   const start = performance.now();
-  const got = replay_run_json(seed, character, dread, tape);
+  const got = replay_run_json(seed, character, dread, tape, game_version);
   times.push(performance.now() - start);
   runs += 1;
   if (got !== native) {

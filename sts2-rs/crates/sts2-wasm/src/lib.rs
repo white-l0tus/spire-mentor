@@ -21,16 +21,24 @@ use wasm_bindgen::prelude::*;
 /// `character`: `FOOL`, `IRONCLAD`, `SILENT`, `DEFECT`, `REGENT` or
 /// `NECROBINDER`; `dread`: Dread mode instead of Standard. `actions_json`: a
 /// JSON array with one entry per decision, a candidate index or an engine
-/// action object (`README.md`). Returns compact `SceneReplay v1` JSON;
+/// action object (`README.md`). `game_version`: the build the tape was recorded
+/// on, `v0.115.0` or `v0.114.0`; left out (`undefined`) it is `v0.114.0`, as
+/// records without a `game_version` field are. Returns compact `SceneReplay v1` JSON;
 /// failures are reported in its `status` / `error` fields.
 ///
 /// An engine panic aborts the wasm instance (the call throws, and the module
 /// has to be instantiated again).
 #[wasm_bindgen]
-pub fn replay_run_json(seed: &str, character: &str, dread: bool, actions_json: &str) -> String {
+pub fn replay_run_json(
+    seed: &str,
+    character: &str,
+    dread: bool,
+    actions_json: &str,
+    game_version: Option<String>,
+) -> String {
     #[cfg(target_arch = "wasm32")]
     console_error_panic_hook::set_once();
-    replay::replay(seed, character, dread, actions_json).to_string()
+    replay::replay(seed, character, dread, actions_json, game_version.as_deref()).to_string()
 }
 
 /// Replay as [`replay_run_json`] does, up to the end of the fight on
@@ -44,8 +52,10 @@ pub fn replay_combat_json(
     dread: bool,
     actions_json: &str,
     target_floor: u32,
+    game_version: Option<String>,
 ) -> String {
     #[cfg(target_arch = "wasm32")]
     console_error_panic_hook::set_once();
-    replay::replay_combat(seed, character, dread, actions_json, target_floor).to_string()
+    let v = game_version.as_deref();
+    replay::replay_combat(seed, character, dread, actions_json, target_floor, v).to_string()
 }

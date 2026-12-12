@@ -5,15 +5,16 @@ sts2bench.com의 브라우저 내 리플레이용 WebAssembly 크레이트다. �
 ```ts
 import init, { replay_run_json, replay_combat_json } from "./pkg/sts2_wasm.js";
 await init();
-const doc = JSON.parse(replay_run_json(seed, "FOOL", dread, JSON.stringify(actions)));
-const fight = JSON.parse(replay_combat_json(seed, "FOOL", dread, JSON.stringify(actions), 17));
+const doc = JSON.parse(replay_run_json(seed, "FOOL", dread, JSON.stringify(actions), record.game_version));
+const fight = JSON.parse(replay_combat_json(seed, "FOOL", dread, JSON.stringify(actions), 17, record.game_version));
 ```
 
-`replay_run_json(seed: string, character: string, dread: boolean, actions_json: string): string`
+`replay_run_json(seed: string, character: string, dread: boolean, actions_json: string, game_version?: string): string`
 
-`replay_combat_json(seed: string, character: string, dread: boolean, actions_json: string, target_floor: number): string`
+`replay_combat_json(seed: string, character: string, dread: boolean, actions_json: string, target_floor: number, game_version?: string): string`
 
-- 항상 승천 10, 게임 버전 v0.114.0.
+- 항상 승천 10.
+- `game_version`: 테이프를 기록한 게임 버전 `v0.115.0` 또는 `v0.114.0`. 생략하면 v0.114.0(`game_version` 필드가 없는 `run_eval` 레코드의 버전)이다. 문서의 `game_version`은 `0.115.0`처럼 `v` 없이 쓴다.
 - `character`: `FOOL`, `IRONCLAD`, `SILENT`, `DEFECT`, `REGENT`, `NECROBINDER`.
 - 입력 오류와 불일치는 문서의 `status: "error"` / `error`로 보고한다. 엔진 패닉은 예외가 되며, 그 wasm 인스턴스는 버리고 다시 만들어야 한다.
 
