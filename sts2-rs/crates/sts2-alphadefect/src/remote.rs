@@ -16,6 +16,10 @@
 //! ([`fool_alphadefect_adapter::obs::ObsState::set_tactical`],
 //! [`Remote::tactical_calc`]); the replies are the same.
 //!
+//! [`Remote::connect_shared`] opens one connection for several worker threads
+//! (`run_eval --concurrent N`): the requests they make at the same time go out
+//! in one write, see [`mux`].
+//!
 //! There is no fallback: a lost server, a short read or a failed batch ends
 //! the process (exit code 75) with the reason on stderr. Records written
 //! before stay, and a restarted shard resumes past them.
@@ -29,6 +33,8 @@ use fool_alphadefect_adapter::obs::{self, Frame};
 
 use crate::model::Output;
 
+mod mux;
+
 const MAGIC1: &[u8; 8] = b"ADINFER1";
 const MAGIC2: &[u8; 8] = b"ADINFER2";
 const ERR: u32 = u32::MAX;
@@ -36,13 +42,22 @@ const ERR: u32 = u32::MAX;
 pub const EXIT_SERVER_LOST: i32 = 75;
 
 /// A connection to one inference server. Calls are serialized (one request
-/// in flight per process, as the callers are).
+/// in flight per process, as the callers are), unless the connection is shared
+/// ([`Self::connect_shared`]).
 #[derive(Debug)]
 pub struct Remote {
     socket: PathBuf,
-    stream: Mutex<UnixStream>,
+    link: Link,
     /// The server said `ADINFER2`: requests carry the tactical block.
     tactical_calc: bool,
+}
+
+#[derive(Debug)]
+enum Link {
+    /// This client's own connection.
+    Own(Mutex<UnixStream>),
+    /// One worker's seat on a connection several threads share.
+    Shared(mux::Seat),
 }
 
 impl Remote {
@@ -52,6 +67,47 @@ impl Remote {
     ///
     /// No server answers, or its hello names another layout.
     pub fn connect(socket: &Path) -> Result<Self, String> {
+        let (s, tactical_calc) = Self::open(socket)?;
+        Ok(Self {
+            socket: socket.to_path_buf(),
+            link: Link::Own(Mutex::new(s)),
+            tactical_calc,
+        })
+    }
+
+    /// One connection to the server at `socket` for `workers` threads: a client
+    /// for each, whose concurrent requests are sent together ([`mux`]). A worker
+    /// that has no more work drops its client, so that the others stop waiting
+    /// for its requests.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`].
+    pub fn connect_shared(socket: &Path, workers: usize) -> Result<Vec<Self>, String> {
+        let (s, tactical_calc) = Self::open(socket)?;
+        Ok(mux::seats(s, workers)
+            .into_iter()
+            .map(|seat| Self {
+                socket: socket.to_path_buf(),
+                link: Link::Shared(seat),
+                tactical_calc,
+            })
+            .collect())
+    }
+
+    /// The round trips of this connection and the frames they carried, when it
+    /// is shared.
+    #[must_use]
+    pub fn shared_trips(&self) -> Option<(u64, u64)> {
+        match &self.link {
+            Link::Own(_) => None,
+            Link::Shared(seat) => Some(seat.trips()),
+        }
+    }
+
+    /// Connect and check the hello: the stream, and whether requests carry the
+    /// tactical block.
+    fn open(socket: &Path) -> Result<(UnixStream, bool), String> {
         let mut s = UnixStream::connect(socket)
             .map_err(|e| format!("inference server at {}: {e}", socket.display()))?;
         let mut magic = [0u8; 8];
@@ -85,11 +141,7 @@ impl Remote {
                 String::from_utf8_lossy(&magic)
             ));
         }
-        Ok(Self {
-            socket: socket.to_path_buf(),
-            stream: Mutex::new(s),
-            tactical_calc,
-        })
+        Ok((s, tactical_calc))
     }
 
     /// The server takes the tactical extension block (`ADINFER2`): every
@@ -188,12 +240,15 @@ impl Remote {
             reqs.extend_from_slice(&r);
             cs.push(c);
         }
-        let mut st = self
-            .stream
+        let stream = match &self.link {
+            Link::Own(stream) => stream,
+            Link::Shared(seat) => return seat.exchange(reqs, cs),
+        };
+        let mut st = stream
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.write_all(&reqs).map_err(|e| format!("send: {e}"))?;
-        cs.into_iter().map(|c| Self::read_one(&mut st, c)).collect()
+        cs.into_iter().map(|c| Self::read_one(&mut *st, c)).collect()
     }
 
     /// [`Self::eval`] for several frames.
@@ -211,7 +266,7 @@ impl Remote {
         }
     }
     /// One response, for a frame of `c` candidates.
-    fn read_one(st: &mut UnixStream, c: usize) -> Result<Output, String> {
+    fn read_one(st: &mut impl Read, c: usize) -> Result<Output, String> {
         let mut head = [0u8; 16];
         st.read_exact(&mut head[..4])
             .map_err(|e| format!("receive: {e}"))?;

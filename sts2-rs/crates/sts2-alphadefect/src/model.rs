@@ -417,6 +417,40 @@ impl Model {
         }
     }
 
+    /// [`Self::remote`] for `workers` threads over one connection, a model for
+    /// each (its own counters and frame cache): what they ask at the same time
+    /// is sent together ([`crate::remote::Remote::connect_shared`]). A worker
+    /// with no more work drops its model.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remote`].
+    pub fn remote_shared(socket: &Path, workers: usize) -> Result<Vec<Self>, String> {
+        #[cfg(unix)]
+        {
+            Ok(crate::remote::Remote::connect_shared(socket, workers)?
+                .into_iter()
+                .map(|r| Self::with(Backend::Remote(r)))
+                .collect())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = workers;
+            Self::remote(socket).map(|m| vec![m])
+        }
+    }
+
+    /// A shared connection's round trips and the frames they carried, over all
+    /// its workers ([`Self::remote_shared`]).
+    #[must_use]
+    pub fn shared_trips(&self) -> Option<(u64, u64)> {
+        match &self.backend {
+            #[cfg(unix)]
+            Backend::Remote(r) => r.shared_trips(),
+            _ => None,
+        }
+    }
+
     /// Open the model a backend spec names: `tract`, `ort-cpu` or `ort-dml`
     /// (the ONNX file at `onnx`; an ONNX Runtime one that does not open is
     /// an error, not tract), `auto` ([`Self::load_chain`], its note on

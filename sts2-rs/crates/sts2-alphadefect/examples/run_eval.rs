@@ -100,8 +100,20 @@
 //! 탐색이 변경을 제안하지 않으면 규칙 또는 greedy 결정을 유지한다.
 //! `--boundary act3-boss2`는 마지막 액트의 두 번째 보스에서만 사용한다.
 //!
-//! One run at a time per process (the encoder's per-run state is process-
-//! wide): shard seeds over processes with `--shard K/N`.
+//! One run at a time per process by default: shard seeds over processes with
+//! `--shard K/N`.
+//!
+//! `--concurrent N` (greedy mode with `--infer remote:SOCKET`; 1, the default,
+//! is the one-run loop): N runs at a time, each on its own thread, over one
+//! connection that sends their model calls together (`remote::Remote::
+//! connect_shared`). Every run plays as it does alone. What can differ from one
+//! run at a time: the records' order, as each is written when its run ends (so
+//! a killed process loses only the runs it was in); timings; `cpu_s`, which is
+//! the run's thread's; `model_trips` and `model_cache_hits` (a frame cache per
+//! thread); `vocab_missing` and `ad_prof`, which are counted over the process.
+//! Two more things depend on the load, as they do with more shards: the rules'
+//! time budgets (`--rules-budget-ms`), and the last bits of a server's floats,
+//! which depend on the batch a frame was in.
 //!
 //! ```text
 //! cargo +1.99.1 run --release --example run_eval -- --seeds RV1.json \
@@ -113,10 +125,13 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::decision::Choice;
+use fool_alphadefect_adapter::obs::ObsState;
 use fool_alphadefect_adapter::run::RunChoice;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
@@ -215,6 +230,15 @@ struct Args {
     record_actions: bool,
     /// `--ooc-search`: the out-of-combat lookahead and its settings.
     ooc: Option<ooc_search::Cfg>,
+    /// `--concurrent`: runs played at a time, over one server connection.
+    concurrent: usize,
+}
+
+impl Args {
+    /// The server socket `--infer` names, if it names one.
+    fn remote_socket(&self) -> Option<&Path> {
+        self.infer.strip_prefix("remote:").map(Path::new)
+    }
 }
 
 fn usage() -> ! {
@@ -226,7 +250,7 @@ fn usage() -> ! {
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
          [--ad-boss-sims N] [--ad-boss-k N] [--ad-hard-boss-sims N] [--ad-hard-boss-k N] [--fight-net FILE | --net FILE] \
          [--ad-top-k N] [--front legacy|hybrid|exact] [--margin F] [--lcb-beta F] [--hp-weight F] [--boundary legacy|act3-boss2] \
-         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [-v] \
+         [--game-mode standard|dread | --dread] [--telemetry] [--record-actions] [--concurrent 1] [-v] \
          [--ooc-search] [--ooc-tau 0.82] [--ooc-k 3] [--ooc-worlds 4] [--ooc-floors 3] [--ooc-lam 0.06] [--ooc-cvar 0] [--ooc-min-z 0] \
          [--ooc-one-step] [--ooc-reseed public|legacy] [--ooc-compat] [--ooc-no-event] \
          [--ooc-halving] [--ooc-stage1-worlds 0] [--ooc-early-z 1.5] [--ooc-dedup-cands]"
@@ -289,6 +313,7 @@ fn parse_from(v: Vec<String>) -> Args {
         telemetry: false,
         record_actions: false,
         ooc: None,
+        concurrent: 1,
     };
     let mut ooc = ooc_search::Cfg::default();
     let (mut ooc_on, mut ooc_options) = (false, false);
@@ -339,6 +364,7 @@ fn parse_from(v: Vec<String>) -> Args {
             "--sims" => a.sims = next().parse().unwrap_or_else(|_| usage()),
             "--boss-sims" => a.boss_sims = next().parse().unwrap_or_else(|_| usage()),
             "--trees" => a.trees = next().parse().unwrap_or_else(|_| usage()),
+            "--concurrent" => a.concurrent = next().parse().unwrap_or_else(|_| usage()),
             "--rayon" => a.rayon = next().parse().unwrap_or_else(|_| usage()),
             "--max-steps" => a.max_steps = next().parse().unwrap_or_else(|_| usage()),
             "--max-run-secs" => a.max_run_secs = next().parse().unwrap_or_else(|_| usage()),
@@ -557,6 +583,13 @@ fn parse_from(v: Vec<String>) -> Args {
         || !(0.0..=1.0).contains(&a.net_cfg.hp_weight)
     {
         usage();
+    }
+    if a.concurrent == 0 {
+        usage();
+    }
+    if a.concurrent > 1 && (a.mode != Mode::Greedy || a.remote_socket().is_none()) {
+        eprintln!("--concurrent needs --mode greedy and --infer remote:SOCKET");
+        std::process::exit(2)
     }
     let rules = a.draw_first || a.lethal || a.reorder || a.next_lethal || a.veto || a.overblock;
     if a.seeds.as_os_str().is_empty() || ((rules || a.ad) && a.mode != Mode::Greedy) {
@@ -842,7 +875,7 @@ fn play_run(
     args: &Args,
     model: &Model,
     net: Option<&Net>,
-    carry: &mut fool_alphadefect_adapter::obs::ObsState,
+    carry: &mut ObsState,
 ) -> Value {
     let t0 = Instant::now();
     let calls0 = model.calls();
@@ -897,7 +930,7 @@ fn play_run(
     let mut r35 = Rules35::default();
     let mut line = std::collections::VecDeque::<segment::Move>::new();
     let mut ad = AdStats::default();
-    let mut tm = Laps::new(model);
+    let mut tm = Laps::new(model, args.concurrent);
     let mut ooc_tally = ooc_search::Tally::default();
     let mut tel = args.telemetry.then(telemetry::Telemetry::default);
     let mut tape: Vec<usize> = Vec::new();
@@ -1526,18 +1559,22 @@ fn play_run(
 
 /// Where a run's wall time went, by phase of the decision loop: wall
 /// seconds, the model's share of them (inside `Model::eval`: the remote
-/// round trips), and the process CPU seconds of the run.
+/// round trips), and the CPU seconds of the run (the process's; with
+/// `--concurrent`, the run's thread's).
 struct Laps {
     t: Instant,
     e: u64,
+    /// The `/proc` file the CPU seconds are read from.
+    stat: &'static str,
     cpu0: f64,
     wall: BTreeMap<&'static str, f64>,
     model: BTreeMap<&'static str, f64>,
 }
 
-/// User + system CPU seconds of this process (`/proc/self/stat`).
-fn cpu_s() -> f64 {
-    std::fs::read_to_string("/proc/self/stat")
+/// User + system CPU seconds in `stat`: of this process (`/proc/self/stat`) or
+/// of this thread (`/proc/thread-self/stat`).
+fn cpu_s(stat: &str) -> f64 {
+    std::fs::read_to_string(stat)
         .ok()
         .and_then(|s| {
             let rest = s.rsplit_once(')')?.1.split_whitespace().collect::<Vec<_>>();
@@ -1549,11 +1586,17 @@ fn cpu_s() -> f64 {
 }
 
 impl Laps {
-    fn new(model: &Model) -> Self {
+    fn new(model: &Model, concurrent: usize) -> Self {
+        let stat = if concurrent > 1 {
+            "/proc/thread-self/stat"
+        } else {
+            "/proc/self/stat"
+        };
         Self {
             t: Instant::now(),
             e: model.eval_ns(),
-            cpu0: cpu_s(),
+            stat,
+            cpu0: cpu_s(stat),
             wall: BTreeMap::new(),
             model: BTreeMap::new(),
         }
@@ -1574,7 +1617,7 @@ impl Laps {
                 .map(|(k, v)| ((*k).to_string(), json!((v * 1000.0).round() / 1000.0)))
                 .collect::<serde_json::Map<_, _>>())
         };
-        json!({"wall": r(&self.wall), "model": r(&self.model), "cpu_s": ((cpu_s() - self.cpu0) * 100.0).round() / 100.0})
+        json!({"wall": r(&self.wall), "model": r(&self.model), "cpu_s": ((cpu_s(self.stat) - self.cpu0) * 100.0).round() / 100.0})
     }
 }
 
@@ -1766,7 +1809,12 @@ fn main() {
             std::process::exit(2)
         })
     });
-    let model = Model::open(&args.infer, &args.model).unwrap_or_else(|e| {
+    // One model, or one per run played at a time.
+    let models = match args.remote_socket() {
+        Some(socket) if args.concurrent > 1 => Model::remote_shared(socket, args.concurrent),
+        _ => Model::open(&args.infer, &args.model).map(|m| vec![m]),
+    }
+    .unwrap_or_else(|e| {
         eprintln!("run_eval: model: {e}");
         std::process::exit(2)
     });
@@ -1782,7 +1830,7 @@ fn main() {
                 .collect()
         })
         .unwrap_or_default();
-    let mut out: Box<dyn std::io::Write> = match &args.out {
+    let mut out: Box<dyn std::io::Write + Send> = match &args.out {
         Some(p) => Box::new(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -1799,58 +1847,145 @@ fn main() {
         }
     }
     let end = (args.start + args.count).min(seeds.len());
-    let mut carry = fool_alphadefect_adapter::obs::ObsState::default();
-    // A server that takes the tactical block (`ADINFER2`): every run's host,
-    // and so every search world copied from it, encodes it.
-    carry.set_tactical(model.tactical_calc());
-    for (idx, seed) in seeds.iter().enumerate().take(end).skip(args.start) {
-        if idx % args.shard.1 != args.shard.0 {
-            continue;
-        }
-        if done.contains(seed) {
-            continue;
-        }
-        let mut rec = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            play_run(seed, idx, &args, &model, net.as_ref(), &mut carry)
-        }))
-        .unwrap_or_else(|p| {
-            let why = p
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
-                .unwrap_or_default();
-            json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1,
-                       "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
-        });
-        rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
-        // The model read the tactical block (an `ADINFER2` server).
-        if model.tactical_calc() {
-            rec["tactical_calc"] = json!(1);
-        }
-        // A non-default mode is recorded with the vocabulary keys the encoder has missed
-        // so far in this process (header 14 counts them); standard rows are unchanged.
-        if !args.game_mode.is_default() {
-            rec["game_mode"] = json!(args.game_mode.as_str());
-            rec["vocab_missing"] = json!(fool_alphadefect_adapter::obs::vocab::missing_keys());
-        }
-        if let Some(path) = &args.fight_net {
-            let cfg = &args.net_cfg;
-            rec["fight_net"] = json!({
-                "path": path, "front": format!("{:?}", cfg.front).to_lowercase(),
-                "margin": cfg.margin, "lcb_beta": cfg.lcb_beta, "hp_weight": cfg.hp_weight,
-                "boundary": if cfg.boundary.is_some() { "act3-boss2" } else { "legacy" },
-                "rooms": args.rooms.name()
-            });
-        }
-        writeln!(out, "{rec}").expect("write");
-        out.flush().expect("flush");
-        if args.verbose {
-            eprintln!(
-                "{idx} {seed}: win {} floor {} {}s searches {} changed {} err {}",
-                rec["win"], rec["floor"], rec["s"], rec["searches"], rec["changed"], rec["err"]
-            );
-        }
+    let todo: Vec<(usize, &str)> = seeds
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(args.start)
+        .filter(|(idx, seed)| idx % args.shard.1 == args.shard.0 && !done.contains(*seed))
+        .map(|(idx, seed)| (idx, seed.as_str()))
+        .collect();
+    if args.concurrent > 1 {
+        play_concurrent(&todo, &args, models, net.as_ref(), out);
+        return;
     }
+    let model = &models[0];
+    let mut carry = first_latches(model);
+    for (idx, seed) in todo {
+        let rec = run_record(seed, idx, &args, model, net.as_ref(), &mut carry);
+        write_record(&mut out, idx, seed, &rec, &args);
+    }
+}
+
+/// The encoder latches of a fresh process. A server that takes the tactical
+/// block (`ADINFER2`): every run's host, and so every search world copied from
+/// it, encodes it.
+fn first_latches(model: &Model) -> ObsState {
+    let mut carry = ObsState::default();
+    carry.set_tactical(model.tactical_calc());
+    carry
+}
+
+/// One run's record: [`play_run`]'s, or a panic's, with the settings it was
+/// played under.
+fn run_record(
+    seed: &str,
+    idx: usize,
+    args: &Args,
+    model: &Model,
+    net: Option<&Net>,
+    carry: &mut ObsState,
+) -> Value {
+    let mut rec = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        play_run(seed, idx, args, model, net, carry)
+    }))
+    .unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        json!({"seed": seed, "idx": idx, "win": 0, "stuck": 1,
+                   "err": format!("panic: {}", why.chars().take(200).collect::<String>())})
+    });
+    rec["ad_top_k"] = json!(args.net_cfg.ad_top_k);
+    // The model read the tactical block (an `ADINFER2` server).
+    if model.tactical_calc() {
+        rec["tactical_calc"] = json!(1);
+    }
+    // A non-default mode is recorded with the vocabulary keys the encoder has missed
+    // so far in this process (header 14 counts them); standard rows are unchanged.
+    if !args.game_mode.is_default() {
+        rec["game_mode"] = json!(args.game_mode.as_str());
+        rec["vocab_missing"] = json!(fool_alphadefect_adapter::obs::vocab::missing_keys());
+    }
+    if let Some(path) = &args.fight_net {
+        let cfg = &args.net_cfg;
+        rec["fight_net"] = json!({
+            "path": path, "front": format!("{:?}", cfg.front).to_lowercase(),
+            "margin": cfg.margin, "lcb_beta": cfg.lcb_beta, "hp_weight": cfg.hp_weight,
+            "boundary": if cfg.boundary.is_some() { "act3-boss2" } else { "legacy" },
+            "rooms": args.rooms.name()
+        });
+    }
+    rec
+}
+
+fn write_record(out: &mut dyn std::io::Write, idx: usize, seed: &str, rec: &Value, args: &Args) {
+    writeln!(out, "{rec}").expect("write");
+    out.flush().expect("flush");
+    if args.verbose {
+        eprintln!(
+            "{idx} {seed}: win {} floor {} {}s searches {} changed {} err {}",
+            rec["win"], rec["floor"], rec["s"], rec["searches"], rec["changed"], rec["err"]
+        );
+    }
+}
+
+/// `--concurrent`: the runs of `todo`, one thread per model, each thread
+/// taking the next run when it finishes one. The models share a connection
+/// ([`Model::remote_shared`]); a thread with no run left drops its model, so
+/// the others' calls no longer wait for it.
+///
+/// Every run starts from the latches of a fresh process. The ones a run
+/// inherits in the one-run loop count won combats for frame header 12, which
+/// the model does not read; here they would depend on the threads' timing.
+fn play_concurrent(
+    todo: &[(usize, &str)],
+    args: &Args,
+    mut models: Vec<Model>,
+    net: Option<&Net>,
+    out: Box<dyn std::io::Write + Send>,
+) {
+    models.truncate(todo.len().max(1));
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(out);
+    let trips = Mutex::new((0u64, 0u64));
+    std::thread::scope(|s| {
+        for model in models {
+            let (next, out, trips) = (&next, &out, &trips);
+            std::thread::Builder::new()
+                .name("run".into())
+                // The main thread's usual 8 MB, with room to spare.
+                .stack_size(16 << 20)
+                .spawn_scoped(s, move || {
+                    // The table build is set per thread.
+                    let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
+                    loop {
+                        let Some(&(idx, seed)) = todo.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        let mut carry = first_latches(&model);
+                        let rec = run_record(seed, idx, args, &model, net, &mut carry);
+                        let mut out = out.lock().expect("a worker failed to write");
+                        write_record(&mut *out, idx, seed, &rec, args);
+                    }
+                    if let Some(t) = model.shared_trips() {
+                        let mut trips = trips.lock().expect("a worker panicked");
+                        *trips = (*trips).max(t);
+                    }
+                })
+                .expect("a worker thread");
+        }
+    });
+    let (trips, frames) = trips.into_inner().expect("a worker panicked");
+    eprintln!(
+        "run_eval: {} runs, {} at a time: {frames} frames in {trips} round trips ({:.2} per trip)",
+        todo.len(),
+        args.concurrent,
+        frames as f64 / trips.max(1) as f64
+    );
 }
 
 #[cfg(test)]
@@ -1959,7 +2094,7 @@ mod tests {
     #[test]
     fn tactical_runs_and_their_ad_worlds_carry_the_block() {
         use sts2_alphadefect::ad_search::Worlds as _;
-        use fool_alphadefect_adapter::obs::{tac, ObsState};
+        use fool_alphadefect_adapter::obs::tac;
         let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
         sts2_core::event_log::arm_new_combats(true);
         let cfg = RunConfig {
@@ -2011,6 +2146,13 @@ mod tests {
                 ws.step(&mut w, 0).expect("a world step");
             }
         }
+    }
+
+    #[test]
+    fn concurrent_is_one_unless_asked() {
+        assert_eq!(parse("--infer remote:s.sock").concurrent, 1);
+        let p = parse("--concurrent 8 --infer remote:s.sock --ad");
+        assert_eq!((p.concurrent, p.remote_socket()), (8, Some(Path::new("s.sock"))));
     }
 
     #[test]
