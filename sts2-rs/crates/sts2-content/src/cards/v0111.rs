@@ -1282,6 +1282,31 @@ mod tests {
         assert_eq!(new[i], CardId::Sidestep);
     }
 
+    /// The generation pools are cached for the process, and one process can
+    /// play several builds: each build keeps its own.
+    #[test]
+    fn generation_pools_are_cached_per_build() {
+        use crate::cards::colorless::helpers::combat_generatable_pool_in;
+        use crate::cards::pool_order::{coop_combat_pool, Pool};
+        use sts2_core::cards::TargetType;
+        use sts2_core::potions::CharacterId;
+        let fool = CharacterId::Fool;
+        for _ in 0..2 {
+            for (v, want) in [
+                (GameVersion::V0_115_0, TargetType::Self_),
+                (GameVersion::V0_114_0, TargetType::Enemy),
+            ] {
+                for pool in [
+                    combat_generatable_pool_in(fool, v),
+                    coop_combat_pool(Pool::Character(fool), v),
+                ] {
+                    let card = pool.iter().find(|s| s.id == CardId::SteadyCadence);
+                    assert_eq!(card.expect("in the pool").target_type, want, "{v:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn combat_pool_drops_scare_and_non_generatable_v0111() {
         use crate::cards::colorless::helpers::combat_generatable_pool_in;

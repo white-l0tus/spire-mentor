@@ -186,7 +186,7 @@ pub fn coop_combat_pool(pool: Pool, version: GameVersion) -> &'static [CardSpec]
     use std::collections::BTreeMap;
     use std::sync::RwLock;
 
-    type Cache = RwLock<Option<(u64, BTreeMap<(u8, bool), &'static [CardSpec]>)>>;
+    type Cache = RwLock<Option<(u64, BTreeMap<(u8, GameVersion), &'static [CardSpec]>)>>;
     static CACHE: Cache = RwLock::new(None);
 
     let generation = crate::unlocks::locked_generation();
@@ -195,7 +195,7 @@ pub fn coop_combat_pool(pool: Pool, version: GameVersion) -> &'static [CardSpec]
             Pool::Character(c) => c as u8,
             Pool::Colorless => u8::MAX,
         },
-        super::v0111::is_v0111(version),
+        version,
     );
     if let Some((gen, map)) = CACHE.read().expect("pool cache poisoned").as_ref() {
         if *gen == generation {

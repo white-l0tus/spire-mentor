@@ -594,6 +594,7 @@ pub(crate) fn combat_generatable_pool_in(
     use std::sync::{OnceLock, RwLock};
 
     use sts2_core::potions::CharacterId;
+    use sts2_core::GameVersion;
 
     if !crate::cards::v0111::is_v0111(version) {
         return combat_generatable_pool(character);
@@ -635,9 +636,10 @@ pub(crate) fn combat_generatable_pool_in(
     }
     if crate::unlocks::any_locked() {
         // Same generation-keyed leak as `locked_filtered_combat_pool`.
-        static CACHE: RwLock<Option<(u64, BTreeMap<u8, &'static [CardSpec]>)>> = RwLock::new(None);
+        static CACHE: RwLock<Option<(u64, BTreeMap<(u8, GameVersion), &'static [CardSpec]>)>> =
+            RwLock::new(None);
         let generation = crate::unlocks::locked_generation();
-        let key = character as u8;
+        let key = (character as u8, version);
         if let Some((gen, map)) = CACHE.read().expect("pool cache poisoned").as_ref() {
             if *gen == generation {
                 if let Some(slice) = map.get(&key) {
@@ -659,23 +661,18 @@ pub(crate) fn combat_generatable_pool_in(
         }
         return leaked;
     }
-    static POOLS: [OnceLock<Vec<CardSpec>>; 6] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
+    // One slot per build and character: a process can play several builds.
+    static POOLS: [[OnceLock<Vec<CardSpec>>; 6]; GameVersion::ALL.len()] =
+        [const { [const { OnceLock::new() }; 6] }; GameVersion::ALL.len()];
     let slot = match character {
-        CharacterId::Ironclad => &POOLS[0],
-        CharacterId::Silent => &POOLS[1],
-        CharacterId::Defect => &POOLS[2],
-        CharacterId::Necrobinder => &POOLS[3],
-        CharacterId::Regent => &POOLS[4],
-        CharacterId::Fool => &POOLS[5],
+        CharacterId::Ironclad => 0,
+        CharacterId::Silent => 1,
+        CharacterId::Defect => 2,
+        CharacterId::Necrobinder => 3,
+        CharacterId::Regent => 4,
+        CharacterId::Fool => 5,
     };
-    slot.get_or_init(|| build(character, version))
+    POOLS[version as usize][slot].get_or_init(|| build(character, version))
 }
 
 /// The epoch-filtered variant of [`combat_generatable_pool`], reached only
