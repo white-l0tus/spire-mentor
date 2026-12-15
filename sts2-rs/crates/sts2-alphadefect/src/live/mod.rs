@@ -46,6 +46,7 @@ use self::reply::BPart;
 use self::sync::{ActionKey, EntityMap};
 use self::tactics::{Root, Runner, TrackB};
 use self::wire::{FrameReq, Manifest};
+use crate::clear_floor::clear_floor_of_board;
 use crate::surv_calib::SurvCalibrator;
 
 /// The frame lane for one model.
@@ -179,7 +180,15 @@ impl Lane {
         let mut estimate = instinct::estimate(&a.out, req.kind, fight, Some(board));
         if let Some(c) = &self.calib {
             let floor = adm.frame.header[frame_codec::H_FLOOR];
-            c.apply(&mut estimate, &a.out, Some(board), fight, floor);
+            let clear_floor = clear_floor_of_board(board);
+            c.apply(
+                &mut estimate,
+                &a.out,
+                Some(board),
+                fight,
+                floor,
+                clear_floor,
+            );
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let draft = reply::draft(&self.manifest().model, note_tag, req, &a, estimate, &b, ms);

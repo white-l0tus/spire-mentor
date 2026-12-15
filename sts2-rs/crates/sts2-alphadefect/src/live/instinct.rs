@@ -12,7 +12,8 @@ use fool_alphadefect_adapter::obs::Frame;
 use serde_json::{json, Map, Value};
 
 use super::contract::{KIND_CARD_SELECT, KIND_COMBAT};
-use crate::model::{Model, Output};
+use crate::clear_floor::clear_floor_of_board;
+use crate::model::{Model, Output, SURV_CLEAR_FLOOR};
 
 /// Something that reads a frame the way the model does: the model itself,
 /// or a stand-in in tests.
@@ -95,7 +96,8 @@ fn r4(x: f64) -> Value {
 }
 
 /// The estimate block from track A's read. `board` (the request's own
-/// fields, when it sent them) only adds the HP the fraction is of. `fight`:
+/// fields, when it sent them) adds the HP the fraction is of and says which
+/// floor the run wins on ([`clear_floor_of_board`]). `fight`:
 /// the frame stands in a fight (header 11).
 ///
 /// The value head reads an out-of-fight deck select on its own scale (the
@@ -112,7 +114,8 @@ pub fn estimate(out: &Output, kind: i64, fight: bool, board: Option<&Value>) -> 
     } else {
         e.insert("ev".into(), r4(v));
     }
-    match out.survival() {
+    let clear_floor = board.map_or(SURV_CLEAR_FLOOR, clear_floor_of_board);
+    match out.survival_with_clear_floor(clear_floor) {
         Some(s) => {
             e.insert("p_run".into(), r4(s.milestones[3]));
             e.insert("p_run_hazard".into(), r4(s.p_clear));

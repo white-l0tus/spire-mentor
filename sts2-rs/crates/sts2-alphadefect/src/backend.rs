@@ -35,6 +35,7 @@ use sts2_advisor::search::RecommendConfig;
 use sts2_core::run_manager::{RunAction, RunManager};
 use sts2_core::GameVersion;
 
+use crate::clear_floor::clear_floor_of_board;
 use crate::live::frame_codec::H_FLOOR;
 use crate::model::{Model, Output};
 use crate::roster::Roster;
@@ -1076,7 +1077,8 @@ fn rank_order(probs: &[f64]) -> Vec<usize> {
 /// ([`SurvCalibrator::apply`]).
 fn estimate(read: &Read, state: &Value, in_fight: bool, calib: Option<&SurvCalibrator>) -> Value {
     let mut e = Map::new();
-    if let Some(surv) = read.out.survival() {
+    let clear_floor = clear_floor_of_board(state);
+    if let Some(surv) = read.out.survival_with_clear_floor(clear_floor) {
         e.insert("p_run".into(), r4(surv.milestones[3]));
         e.insert("p_run_hazard".into(), r4(surv.p_clear));
         e.insert(
@@ -1127,7 +1129,7 @@ fn estimate(read: &Read, state: &Value, in_fight: bool, calib: Option<&SurvCalib
     let mut e = Value::Object(e);
     if let Some(c) = calib {
         let floor = read.frame.header[H_FLOOR];
-        c.apply(&mut e, &read.out, Some(state), in_fight, floor);
+        c.apply(&mut e, &read.out, Some(state), in_fight, floor, clear_floor);
     }
     e
 }
@@ -4504,6 +4506,51 @@ mod dread_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The estimate counts a win as the floor the request's run wins on, in
+    /// the model's numbers and the calibrated ones.
+    #[test]
+    fn the_estimate_counts_the_requests_clear_floor() {
+        use crate::model::{SURV_BINS, SURV_MILESTONES};
+        // All the mass on the clear bin.
+        let mut surv = vec![-60.0f32; SURV_MILESTONES + SURV_BINS];
+        surv[SURV_MILESTONES + SURV_BINS - 1] = 0.0;
+        let read = Read {
+            out: Output {
+                logits: vec![0.0],
+                value: 1.0,
+                aux: [0.0; 2],
+                fh: vec![],
+                surv: Some(surv),
+            },
+            kind: "Map".into(),
+            next_value: None,
+            ms_model: 0.0,
+            ms_lookahead: 0.0,
+            frame: FrameCopy {
+                header: (0..16).map(|i| if i == H_FLOOR { 20 } else { 0 }).collect(),
+                ti: vec![],
+                tf: vec![],
+                ci: vec![],
+                cf: vec![],
+            },
+            keys: vec![],
+        };
+        let calib = SurvCalibrator::parse(
+            r#"{"version": 1, "modes": {"standard": {"expected_floor": {"clear_floor": 49.0,
+                "combat": {"intercept": 0, "expected_floor": 1, "ev": 0, "logit_p_run": 0, "floor": 0},
+                "ooc": {"intercept": 0, "expected_floor": 1, "ev": 0, "logit_p_run": 0, "floor": 0}}}}}"#,
+        )
+        .expect("a calibration");
+        for (relics, clear) in [(json!([]), 49.0), (json!([{"id": "GOLDEN_COMPASS"}]), 51.0)] {
+            let state = json!({"act": 2, "run_state": {"ascension": 10, "relics": relics}});
+            let e = estimate(&read, &state, false, None);
+            assert_eq!(e["expected_floor"], json!(clear));
+            let e = estimate(&read, &state, false, Some(&calib));
+            assert_eq!(e["expected_floor_raw"], json!(clear));
+            assert_eq!(e["expected_floor"], json!(clear));
+        }
+    }
 
     /// The advised run's host writes the model's observation format, over a
     /// restart too: 27 unless the model is of another.

@@ -353,7 +353,8 @@ pub struct Output {
 pub struct SurvivalRead {
     /// Probability of clearing Act 1 boss, Act 2 boss, Act 3 first boss, and the run.
     pub milestones: [f64; 4],
-    /// Expected final floor (`sum_{k=0..54} k * p_k + 49.0 * p_55`).
+    /// Expected final floor (`sum_{k=0..54} k * p_k + clear_floor * p_55`,
+    /// with the clear floor the decode was given).
     pub expected_floor: f64,
     /// The clear bin's share of the floor distribution: the run's win
     /// probability as the floors tell it, beside `milestones[3]`. On a
@@ -367,8 +368,9 @@ pub struct SurvivalRead {
 pub const SURV_MILESTONES: usize = 4;
 /// Number of floor distribution bins in `surv` (death floor 0..54 + clear bin 55).
 pub const SURV_BINS: usize = 56;
-/// Representative floor assigned to the clear bin (`SURV_BINS - 1`) in A10 full runs:
-/// the floor a won run ends on, past Act 3's second boss.
+/// The floor the clear bin (`SURV_BINS - 1`) counts as in a standard A10 run:
+/// the floor a won run ends on, past Act 3's second boss. Other runs end
+/// elsewhere ([`crate::clear_floor`]).
 pub(crate) const SURV_CLEAR_FLOOR: f64 = 49.0;
 
 impl Output {
@@ -403,9 +405,23 @@ impl Output {
         1.0 / (1.0 + (-f64::from(self.aux[0])).exp())
     }
 
-    /// Decode the optional v4 survival head into milestone probabilities and expected floor.
+    /// Decode the optional v4 survival head into milestone probabilities and
+    /// expected floor, for a run that ends on floor 49.
     #[must_use]
     pub fn survival(&self) -> Option<SurvivalRead> {
+        self.survival_with_clear_floor(SURV_CLEAR_FLOOR)
+    }
+
+    /// [`Self::survival`] for a run that wins on floor `clear_floor`
+    /// ([`crate::clear_floor`]): the clear bin counts as that floor, the death
+    /// floors as themselves. A `clear_floor` that is no number reads as 49.
+    #[must_use]
+    pub fn survival_with_clear_floor(&self, clear_floor: f64) -> Option<SurvivalRead> {
+        let clear_floor = if clear_floor.is_finite() {
+            clear_floor
+        } else {
+            SURV_CLEAR_FLOOR
+        };
         let surv = self.surv.as_deref()?;
         if surv.len() != SURV_MILESTONES + SURV_BINS {
             return None;
@@ -424,7 +440,7 @@ impl Output {
             .enumerate()
             .map(|(i, &e)| {
                 let floor = if i + 1 == SURV_BINS {
-                    SURV_CLEAR_FLOOR
+                    clear_floor
                 } else {
                     i as f64
                 };

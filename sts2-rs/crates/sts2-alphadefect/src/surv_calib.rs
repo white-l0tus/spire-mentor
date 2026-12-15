@@ -18,14 +18,18 @@
 //!
 //! ```text
 //! p_run          = sigmoid(intercept + a * logit(p) + b * f + c * f^2)
-//! expected_floor = intercept + a * E + b * ev + c * logit(p) + d * floor,
-//!                  clamped to [floor, 49]
+//! expected_floor = intercept + a * E + b * ev + c * logit(p) + d * floor
+//!                  + q * (C - 49), clamped to [floor, max(C, floor)]
 //! ```
 //!
 //! `logit` clips `p` to `[1e-6, 1 - 1e-6]`. `E` is the model's expected floor
 //! with the clear bin counted as `clear_floor`, the decode the coefficients
 //! were fitted on. A decision with no `ev` (a deck select out of a fight)
 //! keeps the model's expected floor.
+//!
+//! `C` is the floor the run wins on ([`crate::clear_floor`]). The fits were
+//! made on runs with `C = 49`, so elsewhere the won share `q` (the calibrated
+//! `p_run`, else the floor distribution's) moves with it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -99,6 +103,8 @@ pub struct Position<'a> {
     pub combat: bool,
     /// The run's floor (frame header 7).
     pub floor: i32,
+    /// The floor the run wins on ([`crate::clear_floor`]).
+    pub clear_floor: f64,
     /// The value head, `None` where the estimate shows no `ev`.
     pub ev: Option<f64>,
 }
@@ -175,7 +181,8 @@ impl SurvCalibrator {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The calibrated numbers of `surv` at `at`.
+    /// The calibrated numbers of `surv` at `at`. `surv` is the floor-49
+    /// decode ([`Output::survival`]), whatever `at.clear_floor` says.
     #[must_use]
     pub fn calibrate(&self, surv: &SurvivalRead, at: &Position<'_>) -> Calibrated {
         let Some(mode) = self
@@ -187,6 +194,11 @@ impl SurvCalibrator {
         };
         let lp = logit(surv.milestones[3]);
         let floor = f64::from(at.floor);
+        let clear = if at.clear_floor.is_finite() {
+            at.clear_floor
+        } else {
+            SURV_CLEAR_FLOOR
+        };
         let p_run = mode.p_run.map(|s| {
             let w = if at.combat { s.combat } else { s.ooc };
             let f = floor / 50.0;
@@ -195,12 +207,15 @@ impl SurvCalibrator {
         let expected_floor = mode.expected_floor.zip(at.ev).map(|(s, ev)| {
             let w = if at.combat { s.combat } else { s.ooc };
             let fitted = surv.expected_floor - (SURV_CLEAR_FLOOR - s.clear_floor) * surv.p_clear;
-            let y = w.intercept
+            let mut y = w.intercept
                 + w.expected_floor * fitted
                 + w.ev * ev
                 + w.logit_p_run * lp
                 + w.floor * floor;
-            y.clamp(floor.min(SURV_CLEAR_FLOOR), SURV_CLEAR_FLOOR)
+            if clear != SURV_CLEAR_FLOOR {
+                y += p_run.unwrap_or(surv.p_clear) * (clear - SURV_CLEAR_FLOOR);
+            }
+            y.clamp(floor, clear.max(floor))
         });
         Calibrated {
             p_run,
@@ -219,6 +234,7 @@ impl SurvCalibrator {
         state: Option<&Value>,
         combat: bool,
         floor: i32,
+        clear_floor: f64,
     ) {
         let (Some(surv), Some(e)) = (out.survival(), estimate.as_object_mut()) else {
             return;
@@ -234,6 +250,7 @@ impl SurvCalibrator {
                 mode: &mode,
                 combat,
                 floor,
+                clear_floor,
                 ev,
             },
         );
@@ -246,10 +263,10 @@ impl SurvCalibrator {
             }
         }
         if let Some(f) = got.expected_floor {
-            e.insert(
-                "expected_floor_raw".into(),
-                json!(py::round(surv.expected_floor, 1)),
-            );
+            let raw = out
+                .survival_with_clear_floor(clear_floor)
+                .map_or(surv.expected_floor, |s| s.expected_floor);
+            e.insert("expected_floor_raw".into(), json!(py::round(raw, 1)));
             e.insert("expected_floor".into(), json!(py::round(f, 1)));
         }
     }

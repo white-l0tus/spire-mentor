@@ -39,6 +39,7 @@ pub mod aoti;
 pub mod backend;
 pub mod boundary_utility;
 pub mod choice_order;
+pub mod clear_floor;
 pub mod dominance;
 pub mod draw_first;
 pub mod front;

@@ -45,6 +45,7 @@ fn at(mode: &str, combat: bool, floor: i32, ev: f64) -> Position<'_> {
         mode,
         combat,
         floor,
+        clear_floor: 49.0,
         ev: Some(ev),
     }
 }
@@ -110,7 +111,7 @@ fn the_estimate_block_carries_both_numbers() {
     let s = o.survival().unwrap();
     let want = dread().calibrate(&s, &at("dread", false, 1, 3.0));
     let mut e = raw.clone();
-    dread().apply(&mut e, &o, Some(&state(json!("Dread"))), false, 1);
+    dread().apply(&mut e, &o, Some(&state(json!("Dread"))), false, 1, 49.0);
     assert_eq!(e["p_run"], json!(py::round(want.p_run.unwrap(), 4)));
     assert_eq!(e["milestones"]["win"], e["p_run"]);
     assert_eq!(e["p_run_raw"], raw["p_run"]);
@@ -138,13 +139,13 @@ fn a_mode_the_file_does_not_name_stays_the_models() {
         None,
     ] {
         let mut e = raw.clone();
-        dread().apply(&mut e, &o, s.as_ref(), true, 9);
+        dread().apply(&mut e, &o, s.as_ref(), true, 9, 49.0);
         assert_eq!(e.to_string(), raw.to_string(), "{s:?}");
     }
     // `default` takes every mode the file does not name.
     let with_default = SurvCalibrator::parse(&DREAD.replace("\"dread\":", "\"default\":")).unwrap();
     let mut e = raw.clone();
-    with_default.apply(&mut e, &o, Some(&state(json!("standard"))), true, 9);
+    with_default.apply(&mut e, &o, Some(&state(json!("standard"))), true, 9, 49.0);
     assert_ne!(e["p_run"], raw["p_run"]);
 }
 
@@ -157,13 +158,13 @@ fn no_survival_head_and_no_ev() {
     };
     let raw = json!({"p_run": null, "p_run_hazard": null, "ev": 3.0});
     let mut e = raw.clone();
-    dread().apply(&mut e, &v3, Some(&state(json!("dread"))), false, 5);
+    dread().apply(&mut e, &v3, Some(&state(json!("dread"))), false, 5, 49.0);
     assert_eq!(e, raw);
     // A deck select out of a fight shows no `ev`: `p_run` alone.
     let o = out(0.3, 12, 0.25);
     let raw = block(&o, Value::Null);
     let mut e = raw.clone();
-    dread().apply(&mut e, &o, Some(&state(json!("dread"))), false, 5);
+    dread().apply(&mut e, &o, Some(&state(json!("dread"))), false, 5, 49.0);
     assert_ne!(e["p_run"], raw["p_run"]);
     assert_eq!(e["expected_floor"], raw["expected_floor"]);
     assert!(e.get("expected_floor_raw").is_none());
@@ -189,7 +190,8 @@ fn the_edges_stay_in_range() {
     // Below the floor the run stands on, above the last one, and past it.
     assert_eq!(ef(0.0, 40, 30.0), 40.0);
     assert_eq!(ef(54.0, 40, -30.0), 49.0);
-    assert_eq!(ef(30.0, 52, 3.0), 49.0);
+    // A floor past the clear floor (no standard run has one) is where it stays.
+    assert_eq!(ef(30.0, 52, 3.0), 52.0);
 }
 
 #[test]
@@ -225,4 +227,122 @@ fn the_file_beside_the_model_or_the_one_named() {
     assert_eq!(empty, found);
     // A named file is the only one read, there or not.
     assert_eq!(named, Some(PathBuf::from("/elsewhere/other.json")));
+}
+
+/// The calibration as `08a7d3c3` computed it, with the floor-49 clamp.
+fn before_variable_clear_floors(c: &SurvCalibrator, surv: &SurvivalRead, at: &Position<'_>) -> f64 {
+    let s = c.modes["dread"].expected_floor.unwrap();
+    let w = if at.combat { s.combat } else { s.ooc };
+    let floor = f64::from(at.floor);
+    let fitted = surv.expected_floor - (49.0 - s.clear_floor) * surv.p_clear;
+    let y = w.intercept
+        + w.expected_floor * fitted
+        + w.ev * at.ev.unwrap()
+        + w.logit_p_run * logit(surv.milestones[3])
+        + w.floor * floor;
+    y.clamp(floor.min(49.0), 49.0)
+}
+
+#[test]
+fn a_floor_49_run_reads_bit_for_bit_as_before() {
+    let c = dread();
+    for combat in [false, true] {
+        for floor in 0..=49 {
+            for (p, ef48, p_clear, ev) in [
+                (0.0, 0.0, 0.0, -30.0),
+                (0.31, 27.3, 0.29, 2.5),
+                (0.97, 47.9, 0.96, 5.5),
+                (1.0, 48.0, 1.0, -3.0),
+            ] {
+                let s = read(p, ef48, p_clear);
+                let at = at("dread", combat, floor, ev);
+                let got = c.calibrate(&s, &at).expected_floor.unwrap();
+                let was = before_variable_clear_floors(&c, &s, &at);
+                assert_eq!(got.to_bits(), was.to_bits(), "{floor} {p} {got} {was}");
+            }
+        }
+    }
+}
+
+#[test]
+fn another_clear_floor_moves_the_won_share_with_it() {
+    let c = dread();
+    let no_p_run = SurvCalibrator::parse(&{
+        let mut v: Value = serde_json::from_str(DREAD).unwrap();
+        v["modes"]["dread"].as_object_mut().unwrap().remove("p_run");
+        v.to_string()
+    })
+    .unwrap();
+    // A mid-run read far from both clamps.
+    let s = read(0.5, 30.0, 0.4);
+    for (combat, floor) in [(false, 9), (true, 20), (false, 33)] {
+        let ef = |c: &SurvCalibrator, clear_floor: f64| {
+            let got = c.calibrate(
+                &s,
+                &Position {
+                    clear_floor,
+                    ..at("dread", combat, floor, 3.0)
+                },
+            );
+            (got.expected_floor.unwrap(), got.p_run)
+        };
+        let (base, p) = ef(&c, 49.0);
+        for clear in [46.0, 48.0, 51.0, 52.0] {
+            let (moved, q) = ef(&c, clear);
+            assert_eq!(q, p);
+            let want = base + p.unwrap() * (clear - 49.0);
+            assert!((moved - want).abs() < 1e-9, "{clear}: {moved} {want}");
+        }
+        // With no `p_run` fit the floor distribution's share moves it.
+        let (base, p) = ef(&no_p_run, 49.0);
+        assert_eq!(p, None);
+        assert!((ef(&no_p_run, 51.0).0 - base - 2.0 * s.p_clear).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn the_calibrated_floor_is_clamped_to_the_runs_clear_floor() {
+    let c = dread();
+    let ef = |floor: i32, ev: f64, clear_floor: f64| {
+        c.calibrate(
+            &read(1.0, 48.0, 1.0),
+            &Position {
+                clear_floor,
+                ..at("dread", false, floor, ev)
+            },
+        )
+        .expected_floor
+        .unwrap()
+    };
+    // A sure win of a 51-floor run is not cut off at 49, up to 51 itself.
+    for floor in [1, 20, 33, 45, 48, 50, 51] {
+        let got = ef(floor, 3.0, 51.0);
+        assert!(
+            (f64::from(floor.max(49))..=51.0).contains(&got),
+            "{floor}: {got}"
+        );
+    }
+    assert_eq!(ef(50, -30.0, 51.0), 51.0);
+    assert_eq!(ef(48, -30.0, 48.0), 48.0);
+    assert_eq!(ef(45, -30.0, 46.0), 46.0);
+    // No number reads as 49.
+    assert_eq!(ef(45, -30.0, f64::NAN), 49.0);
+}
+
+#[test]
+fn the_estimate_block_counts_the_runs_own_clear_floor() {
+    let o = out(0.99, 12, 0.99);
+    let s49 = o.survival().unwrap();
+    let s51 = o.survival_with_clear_floor(51.0).unwrap();
+    assert!((s51.expected_floor - s49.expected_floor - 2.0 * s49.p_clear).abs() < 1e-9);
+    assert_eq!((s51.p_clear, s51.milestones), (s49.p_clear, s49.milestones));
+    assert_eq!(o.survival_with_clear_floor(f64::NAN), Some(s49));
+    let mut e = block(&o, json!(3.0));
+    dread().apply(&mut e, &o, Some(&state(json!("dread"))), false, 50, 51.0);
+    assert_eq!(
+        e["expected_floor_raw"],
+        json!(py::round(s51.expected_floor, 1))
+    );
+    let got = e["expected_floor"].as_f64().unwrap();
+    assert!((50.0..=51.0).contains(&got), "{got}");
 }
