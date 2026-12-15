@@ -25,9 +25,11 @@
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
-use fool_alphadefect_adapter::obs::Frame;
+use fool_alphadefect_adapter::obs::{Frame, ObsState};
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{
@@ -35,7 +37,9 @@ use sts2_alphadefect::ad_search::{
 };
 use sts2_alphadefect::ad_world::EngineWorlds;
 use sts2_alphadefect::model::Model;
+use sts2_core::potions::CharacterId;
 use sts2_core::run_manager::Phase;
+use sts2_core::{GameMode, GameVersion};
 
 struct Args {
     seeds: PathBuf,
@@ -49,6 +53,25 @@ struct Args {
     cands: usize,
     stride: usize,
     cap: usize,
+    character: CharacterId,
+    game_version: GameVersion,
+    game_mode: GameMode,
+    obs_format: Option<i32>,
+    tactical_calc: Option<u32>,
+    concurrent: usize,
+    rewards: Rewards,
+}
+
+fn parse_character(s: &str) -> CharacterId {
+    match s.to_ascii_lowercase().as_str() {
+        "fool" => CharacterId::Fool,
+        "ironclad" => CharacterId::Ironclad,
+        "silent" => CharacterId::Silent,
+        "defect" => CharacterId::Defect,
+        "regent" => CharacterId::Regent,
+        "necrobinder" => CharacterId::Necrobinder,
+        o => panic!("unknown character {o}"),
+    }
 }
 
 fn parse() -> Args {
@@ -64,10 +87,22 @@ fn parse() -> Args {
         cands: 4,
         stride: 4,
         cap: 400,
+        character: CharacterId::Fool,
+        game_version: GameVersion::V0_115_0,
+        game_mode: GameMode::Standard,
+        obs_format: None,
+        tactical_calc: None,
+        concurrent: 1,
+        rewards: Rewards::default(),
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < v.len() {
+        if v[i] == "--dread" {
+            a.game_mode = GameMode::Dread;
+            i += 1;
+            continue;
+        }
         let x = v.get(i + 1).cloned().unwrap_or_default();
         match v[i].as_str() {
             "--seeds" => a.seeds = x.into(),
@@ -84,6 +119,24 @@ fn parse() -> Args {
             "--cands" => a.cands = x.parse().expect("cands"),
             "--stride" => a.stride = x.parse().expect("stride"),
             "--cap" => a.cap = x.parse().expect("cap"),
+            "--character" => a.character = parse_character(&x),
+            "--game-version" => a.game_version = x.parse().expect("game-version"),
+            "--game-mode" => a.game_mode = GameMode::parse(&x).expect("game-mode"),
+            "--obs-format" => a.obs_format = Some(x.parse().expect("obs-format")),
+            "--tactical-calc" => a.tactical_calc = Some(x.parse().expect("tactical-calc")),
+            "--concurrent" => a.concurrent = x.parse::<usize>().expect("concurrent").max(1),
+            "--rewards" => {
+                let parts: Vec<f64> = x.split(',').map(|p| p.parse().expect("reward float")).collect();
+                assert_eq!(parts.len(), 6, "--rewards expects floor,a1,a2,a3,victory,a3b2");
+                a.rewards = Rewards {
+                    floor: parts[0],
+                    act1_boss: parts[1],
+                    act2_boss: parts[2],
+                    act3_boss: parts[3],
+                    victory: parts[4],
+                    act3_boss2: parts[5],
+                };
+            }
             o => panic!("unknown argument {o}"),
         }
         i += 2;
@@ -140,7 +193,7 @@ fn audit(
     root: &Frame,
     args: &Args,
 ) -> Result<Grid, String> {
-    let rw = Rewards::default();
+    let rw = &args.rewards;
     let nk = first.len();
     let nw = args.worlds as usize;
     let mut g = Grid {
@@ -173,7 +226,7 @@ fn audit(
         let mut keep = Vec::new();
         for mut t in live.drain(..) {
             let h = ws.frame(&t.w).header;
-            t.path.add(&rw, &ctx, &h);
+            t.path.add(rw, &ctx, &h);
             if ended(&h) {
                 let (c, w) = (t.cand, t.world);
                 if t.q1.is_none() {
@@ -233,13 +286,21 @@ fn play(
     model: &Model,
     out: &mut impl std::io::Write,
 ) -> Value {
-    let (mut host, mut rm) = match Host::new_run(&RunConfig {
-        seed: seed.to_string(),
-        ascension: 10,
-        stall_turns: 20,
-        loop_cut: true,
-        route_summary: true,
-    }) {
+    let mut carry = ObsState::default();
+    carry.set_format(model.obs_format().ver);
+    carry.set_tactical(model.tactical().ver);
+    let (mut host, mut rm) = match Host::new_run_as(
+        carry,
+        &RunConfig {
+            seed: seed.to_string(),
+            ascension: 10,
+            stall_turns: 20,
+            loop_cut: true,
+            route_summary: true,
+        },
+        args.game_mode,
+        args.character,
+    ) {
         Ok(x) => x,
         Err(e) => return json!({"seed": seed, "idx": idx, "err": e}),
     };
@@ -404,6 +465,7 @@ fn play(
 
 fn main() {
     let args = parse();
+    let _scope = sts2_e2e::build::Scope::enter(args.game_version);
     sts2_advisor::serve::install_engine();
     let raw = std::fs::read_to_string(&args.seeds).expect("seed file");
     let v: Value = serde_json::from_str(&raw).expect("seed json");
@@ -413,10 +475,43 @@ fn main() {
         .iter()
         .map(|s| s.as_str().expect("seed").to_string())
         .collect();
-    let model = Model::open(&args.infer, &args.model).unwrap_or_else(|e| {
+    let mut models = if args.concurrent > 1 {
+        Model::open_shared(&args.infer, args.concurrent)
+    } else {
+        Model::open(&args.infer, &args.model).map(|m| vec![m])
+    }
+    .unwrap_or_else(|e| {
         eprintln!("value_audit: model: {e}");
         std::process::exit(2)
     });
+    if let Some(ver) = args.tactical_calc {
+        for m in &mut models {
+            m.ask_tactical(ver).unwrap_or_else(|e| {
+                eprintln!("value_audit: --tactical-calc {ver}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
+    if let Some(ver) = args.obs_format {
+        for m in &mut models {
+            m.ask_obs_format(ver).unwrap_or_else(|e| {
+                eprintln!("value_audit: --obs-format {ver}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
+    eprintln!(
+        "value_audit: char={:?} mode={:?} ver={:?} fmt={} tac={} concurrent={} worlds={} cands={} stride={}",
+        args.character,
+        args.game_mode,
+        args.game_version,
+        models[0].obs_format().ver,
+        models[0].tactical().ver,
+        args.concurrent,
+        args.worlds,
+        args.cands,
+        args.stride,
+    );
     // Resume: the runs this shard's file already finished.
     let done: BTreeSet<String> = std::fs::read_to_string(&args.out)
         .unwrap_or_default()
@@ -425,26 +520,74 @@ fn main() {
         .filter(|r| r["run"] == true)
         .filter_map(|r| r["seed"].as_str().map(str::to_string))
         .collect();
-    let mut out = std::fs::OpenOptions::new()
+    let out = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&args.out)
         .expect("out");
     let end = (args.start + args.count).min(seeds.len());
-    for (idx, seed) in seeds.iter().enumerate().take(end).skip(args.start) {
-        if idx % args.shard.1 != args.shard.0 || done.contains(seed) {
-            continue;
+    let todo: Vec<(usize, &str)> = seeds
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(args.start)
+        .filter(|(idx, seed)| idx % args.shard.1 == args.shard.0 && !done.contains(*seed))
+        .map(|(idx, seed)| (idx, seed.as_str()))
+        .collect();
+
+    if args.concurrent <= 1 {
+        let model = &models[0];
+        let mut out = out;
+        for (idx, seed) in todo {
+            let mut buf: Vec<u8> = Vec::new();
+            let rec = play(seed, idx, &args, model, &mut buf);
+            out.write_all(&buf).expect("write");
+            writeln!(out, "{rec}").expect("write");
+            out.flush().expect("flush");
+            eprintln!(
+                "[{idx}] {seed}: win={} floor={} audited={}/{} ({:.1}s)",
+                rec["win"], rec["floor"], rec["audited"], rec["decisions_seen"], rec["s"]
+            );
         }
-        // Each run's decision lines are written as it goes; its run line
-        // marks it finished.
-        let mut buf: Vec<u8> = Vec::new();
-        let rec = play(seed, idx, &args, &model, &mut buf);
-        out.write_all(&buf).expect("write");
-        writeln!(out, "{rec}").expect("write");
-        out.flush().expect("flush");
-        eprintln!(
-            "{idx} {}: audited {} of {} in {}s err {}",
-            seed, rec["audited"], rec["decisions_seen"], rec["s"], rec["err"]
-        );
+        return;
     }
+
+    models.truncate(todo.len().max(1));
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(out);
+    let done_cnt = AtomicUsize::new(0);
+    let total = todo.len();
+    std::thread::scope(|s| {
+        for model in models {
+            let (next, out, done_cnt, todo, args) = (&next, &out, &done_cnt, &todo, &args);
+            std::thread::Builder::new()
+                .name("va".into())
+                .stack_size(16 << 20)
+                .spawn_scoped(s, move || {
+                    let _scope = sts2_e2e::build::Scope::enter(args.game_version);
+                    loop {
+                        let Some(&(idx, seed)) = todo.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        let mut buf: Vec<u8> = Vec::new();
+                        let rec = play(seed, idx, args, &model, &mut buf);
+                        {
+                            let mut w = out.lock().expect("out lock");
+                            w.write_all(&buf).expect("write");
+                            writeln!(w, "{rec}").expect("write");
+                            w.flush().expect("flush");
+                        }
+                        let k = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        if k <= 5 || k % 10 == 0 || k == total {
+                            eprintln!(
+                                "[{k}/{total} idx={idx}] {seed}: win={} floor={} audited={}/{} ({:.1}s)",
+                                rec["win"], rec["floor"], rec["audited"], rec["decisions_seen"], rec["s"]
+                            );
+                        }
+                    }
+                })
+                .expect("worker thread");
+        }
+    });
 }
