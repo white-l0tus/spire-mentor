@@ -29,6 +29,8 @@
 //! the reference's mass on candidates the brain lacks, and the value
 //! head's difference.
 //!
+//! `--dread` plays Dread runs.
+//!
 //! `--fight board` sends the fight as the LIVE path gets it: the mod's
 //! `combat_action` board (only the fields `SimCombatHandler` sends, built
 //! from the engine wire), through the board import, and with `--mirror` the
@@ -94,6 +96,9 @@ struct Args {
     /// Whose runs are played, and on which build.
     character: sts2_core::CharacterId,
     game_version: GameVersion,
+    /// `--dread`: the reference plays Dread runs, and the envelope names the
+    /// mode and the dominion as the mod does.
+    game_mode: sts2_core::GameMode,
 }
 
 fn parse_args() -> Args {
@@ -115,6 +120,7 @@ fn parse_args() -> Args {
         mirror: false,
         character: sts2_core::CharacterId::Fool,
         game_version: GameVersion::V0_114_0,
+        game_mode: sts2_core::GameMode::Standard,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -141,6 +147,11 @@ fn parse_args() -> Args {
             }
             "--plans" => {
                 a.plans = true;
+                i += 1;
+                continue;
+            }
+            "--dread" => {
+                a.game_mode = sts2_core::GameMode::Dread;
                 i += 1;
                 continue;
             }
@@ -289,6 +300,10 @@ fn envelope(rm: &RunManager, seed: &str) -> Value {
         "rng": {"run_seed": rs.rng.seed, "counters": counters},
         "map": map,
     });
+    if rs.game_mode.is_dread() {
+        env["run_state"]["game_mode"] = json!(rs.game_mode.as_str());
+        env["run_state"]["dominion"] = json!(sts2_wire::emit::run_manager::current_dominion(rm));
+    }
     if let Some(r) = rs.current_room {
         env["current_room"] = json!(format!("{:?}", r.room_type));
         // A fight an event option starts: the game's room is the fight's
@@ -1255,7 +1270,7 @@ fn main() {
             stall_turns: 20,
             loop_cut: true,
             route_summary: sts2_alphadefect::backend::MODEL_ROUTE_SUMMARY,
-        }, sts2_core::GameMode::Standard, args.character)
+        }, args.game_mode, args.character)
         .expect("new run");
         host.obs_state_mut().set_format(model.obs_format().ver);
         host.obs_state_mut().set_tactical(model.tactical().ver);
