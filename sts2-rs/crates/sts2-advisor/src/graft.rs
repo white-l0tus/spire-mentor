@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sts2_core::map::{ActMap, MapCoord, MapPointType};
 use sts2_core::run_manager::RunManager;
 use sts2_core::runstate::engine_total_floor;
-use sts2_core::{GameMode, GameVersion};
+use sts2_core::{GameMode, GameVersion, RelicId};
 use sts2_wire::run_builder::{build_run, RunOptions};
 use sts2_workbench::game::map_disagreements;
 use sts2_workbench::state_import::{run_snapshot, RunSnapshot};
@@ -23,6 +23,10 @@ use crate::py;
 /// The act whose map the Spoils Map quest card replaces (`SpoilsActIndex =
 /// 1`, 0-based, `SpoilsMap.cs:47-50`).
 pub const SPOILS_MAP_ACT: i64 = 2;
+
+/// The act Golden Compass is picked up in, and so lays out as the golden
+/// path: only Tezcatara, an Act 2 Ancient, offers it.
+pub const GOLDEN_COMPASS_ACT: i64 = 2;
 
 /// The note when a co-op run stands on the nearest node of a map that is
 /// not the screen's.
@@ -203,6 +207,54 @@ pub fn is_coop(state: &Value) -> bool {
             .is_some_and(|v| v > 1),
         Value::String(s) => s.trim().parse::<i64>().is_ok_and(|v| v > 1),
         _ => false,
+    }
+}
+
+/// Whether `run_state.relics` (the mod's objects, or bare ids) holds Golden
+/// Compass.
+fn holds_golden_compass(run: &Value) -> bool {
+    py::list(run, "relics").iter().any(|r| {
+        let id = r.get("id").unwrap_or(r).as_str().unwrap_or("");
+        let id = id.strip_prefix("RELIC.").unwrap_or(id);
+        sts2_content::names::relic_id_from_str_any_build(id) == Some(RelicId::GoldenCompass)
+    })
+}
+
+/// Whether the request's act map (`nodes`, or headless `rows`) is one path up
+/// the middle column, as the golden path is. `None` when it shows no node.
+fn single_path(state: &Value) -> Option<bool> {
+    let map = py::get(state, "map");
+    let cols: Vec<Option<i64>> = py::list(map, "nodes")
+        .iter()
+        .chain(py::list(map, "rows").iter().flat_map(py::as_list))
+        .map(|n| n.get("col").and_then(Value::as_i64))
+        .collect();
+    (!cols.is_empty()).then(|| cols.len() > 2 && cols.iter().all(|&c| c == Some(3)))
+}
+
+/// The act that is the golden path on the run behind `state`, when it holds
+/// Golden Compass (C# `GoldenCompass.GoldenPathAct`). The mod sends no such
+/// number (the relic shows no counter), so the screen's map says it: the act
+/// on screen when the map is one path, [`GOLDEN_COMPASS_ACT`] when a later
+/// act's map forks, and no act when the map of Act 2 or earlier forks. A
+/// request without a map (a fight's) is read as picked up in Act 2.
+#[must_use]
+pub fn golden_path_act(state: &Value) -> Option<i64> {
+    if !holds_golden_compass(py::get(state, "run_state")) {
+        return None;
+    }
+    let act = py::get(state, "act");
+    let Some(act) = act
+        .as_i64()
+        .or_else(|| act.as_str()?.trim().parse().ok())
+        .filter(|&a| a >= 1)
+    else {
+        return Some(GOLDEN_COMPASS_ACT);
+    };
+    match single_path(state) {
+        Some(true) => Some(act),
+        Some(false) => (act > GOLDEN_COMPASS_ACT).then_some(GOLDEN_COMPASS_ACT),
+        None => Some(act.min(GOLDEN_COMPASS_ACT)),
     }
 }
 
@@ -475,6 +527,20 @@ fn new_run(snap: &RunSnapshot, state: &Value, version: &str, spoils: bool) -> Re
             &[("e", &e)],
         ))
     })?;
+    // Golden Compass replaces its act's map as the act is built
+    // (`GoldenCompass.ModifyGeneratedMap`), and the relics are restored only
+    // after placement: hold it first, with its `GoldenPathAct`, or the act is
+    // built as a standard map and the screen's node is not on it.
+    if let Some(act) = golden_path_act(state).and_then(|a| i32::try_from(a).ok()) {
+        let rs = &mut rm.run_state;
+        if !rs.relics.contains(&RelicId::GoldenCompass) {
+            rs.relics.push(RelicId::GoldenCompass);
+        }
+        rs.relic_counters.insert(RelicId::GoldenCompass, act);
+        if act == i32::from(rs.act_index) {
+            rs.generate_map();
+        }
+    }
     if is_coop(state) {
         // The game builds co-op act maps one room shorter, from the same map
         // RNG (`ActModel.GetNumberOfRooms(isMultiplayer)`): the engine then
@@ -726,28 +792,16 @@ pub fn graft_run(state: &Value, version: &str) -> Result<(RunManager, Vec<String
     }
     rm.run_state.relics = live;
     rm.run_state.current_act_map = placed_map;
-    // Golden Compass's act, which no screen names: this one when the screen's
-    // map is its single path, an earlier one otherwise (none of a later
-    // act's maps is then the golden path).
-    if rm
-        .run_state
-        .relics
-        .contains(&sts2_core::RelicId::GoldenCompass)
-    {
-        let golden = rm
-            .run_state
-            .current_act_map
-            .as_ref()
-            .is_some_and(|m| m.points.len() > 2 && m.points.iter().all(|p| p.coord.col == 3));
-        if golden {
-            let act = i32::from(rm.run_state.act_index);
+    // Golden Compass's `GoldenPathAct`: its pickup hook above took the act
+    // the screen stands in.
+    match golden_path_act(state).and_then(|a| i32::try_from(a).ok()) {
+        Some(act) => {
             rm.run_state
                 .relic_counters
-                .insert(sts2_core::RelicId::GoldenCompass, act);
-        } else {
-            rm.run_state
-                .relic_counters
-                .remove(&sts2_core::RelicId::GoldenCompass);
+                .insert(RelicId::GoldenCompass, act);
+        }
+        None => {
+            rm.run_state.relic_counters.remove(&RelicId::GoldenCompass);
         }
     }
     // The pickup hooks queue the choices the live run already made (Lead
@@ -1087,6 +1141,281 @@ pub(crate) mod tests {
             regen.points.len() > 18,
             "act 3 is not the golden-path act: {} points",
             regen.points.len()
+        );
+    }
+
+    const COMPASS_SEED: &str = "REFERENCE";
+
+    /// A Silent A10 v0.115.0 run at `act`'s entrance. With `compass`, it took
+    /// Golden Compass at Act 2's, as Tezcatara hands it over.
+    fn run_at(act: i64, players: u8, compass: bool) -> RunManager {
+        sts2_e2e::env::ensure_engine_installed();
+        let (mut rm, _) = build_run(&RunOptions {
+            game_version: Some("v0.115.0"),
+            string_seed: Some(COMPASS_SEED),
+            character: "Silent",
+            ascension_level: 10,
+            neow_start: false,
+            mode: Some("agent"),
+            interactive_potion_swap: true,
+            act1: "roll",
+            ..RunOptions::default()
+        })
+        .expect("reference run");
+        if players > 1 {
+            rm.debug_use_coop_maps().expect("co-op maps");
+        }
+        let mut behind = 0;
+        for a in 2..=act {
+            behind += rm
+                .run_state
+                .current_act_map
+                .as_ref()
+                .expect("map")
+                .map_length;
+            rm.debug_park_at_act_entrance(a as u8, behind).expect("act");
+            if a == GOLDEN_COMPASS_ACT && compass {
+                sts2_wire::graft::force_add_relic(&mut rm, "GOLDEN_COMPASS").expect("compass");
+            }
+        }
+        rm
+    }
+
+    /// `entrance` moved to every row of its act's map, the start and both
+    /// bosses included, along one path: `(row, run)`.
+    fn every_row(entrance: &RunManager) -> Vec<(i32, RunManager)> {
+        let map = entrance.run_state.current_act_map.clone().expect("map");
+        let mut path = Vec::new();
+        let mut at = map.start.expect("a start");
+        while let Some(&next) = map.children_idx_of(at).first() {
+            path.push(map.point(next).coord);
+            at = next;
+        }
+        let act = entrance.run_state.act_index;
+        let behind = entrance.run_state.total_floor;
+        let mut rows = vec![(0, entrance.clone())];
+        for (i, &c) in path.iter().enumerate() {
+            let mut rm = entrance.clone();
+            rm.debug_place_on_map(act, c, path[..i].to_vec(), c.row, behind + c.row)
+                .expect("a row");
+            rows.push((c.row, rm));
+        }
+        rows
+    }
+
+    /// The run-level request the mod sends from where `rm` stands.
+    fn compass_request(rm: &RunManager, players: u8) -> Value {
+        let rs = &rm.run_state;
+        let mut map = screen_map(rm);
+        let at = rs.current_room.and_then(|r| r.map_coord);
+        map["current"] = at.map_or(
+            json!({"col": 3, "row": 0}),
+            |c| json!({"col": c.col, "row": c.row}),
+        );
+        map["visited"] = rs
+            .visited_map_coords
+            .iter()
+            .map(|c| json!({"col": c.col, "row": c.row}))
+            .collect();
+        let relics: Vec<Value> = rs
+            .relics
+            .iter()
+            .map(|r| json!({"id": r.to_python_name(), "counter": null}))
+            .collect();
+        json!({
+            "type": "advice_request",
+            "advice_for": "card_reward",
+            "seed": COMPASS_SEED,
+            "act": rs.act_index,
+            "floor": rs.total_floor + i32::from(rs.act_index),
+            "player_count": players,
+            "map": map,
+            "run_state": {
+                "character": "SILENT", "ascension": 10, "hp": 56, "max_hp": 70,
+                "relics": relics,
+                "master_deck": [{"id": "STRIKE_SILENT"}],
+            },
+        })
+    }
+
+    /// The rebuild of `msg` stands where `native` does, on its map, and
+    /// builds that map again.
+    fn assert_rebuilt(msg: &Value, native: &RunManager, exact_node: bool, at: &str) {
+        let (rm, notes) = graft_run(msg, "v0.115.0").unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(
+            !notes.iter().any(|n| n.contains("map differs")
+                || n.contains("not on")
+                || n.contains("nearest node")),
+            "{at}: {notes:?}"
+        );
+        let (got, want) = (&rm.run_state, &native.run_state);
+        let (map, native_map) = (screen_map(&rm), screen_map(native));
+        assert_eq!(rows_of(&map), rows_of(&native_map), "{at}");
+        assert_eq!(map["boss"]["row"], native_map["boss"]["row"], "{at}");
+        assert_eq!(map["second_boss"], native_map["second_boss"], "{at}");
+        assert_eq!(got.act_index, want.act_index, "{at}");
+        assert_eq!(got.total_floor, want.total_floor, "{at}");
+        let here = |r: &sts2_core::runstate::RunState| r.current_room.and_then(|x| x.map_coord);
+        if exact_node {
+            assert_eq!(here(got), here(want), "{at}");
+        } else {
+            assert_eq!(here(got).map(|c| c.row), here(want).map(|c| c.row), "{at}");
+        }
+        assert_eq!(
+            got.relic_counters.get(&RelicId::GoldenCompass),
+            want.relic_counters.get(&RelicId::GoldenCompass),
+            "{at}"
+        );
+        assert_eq!(rm.phase(), sts2_core::run_manager::Phase::MapChoice, "{at}");
+        // A map built again from the rebuilt run is the same act's: the
+        // golden path on Act 2 alone.
+        let regenerated = |r: &sts2_core::runstate::RunState| {
+            let mut r = r.clone();
+            r.generate_map();
+            r.current_act_map.expect("map").points.len()
+        };
+        let golden = |r: &sts2_core::runstate::RunState| {
+            r.relics.contains(&RelicId::GoldenCompass) && i64::from(r.act_index) == 2
+        };
+        assert_eq!(golden(got), golden(want), "{at}");
+        if golden(want) {
+            assert_eq!(regenerated(got), map_len(&rm), "{at}");
+        } else {
+            assert!(regenerated(got) > 18, "{at}");
+        }
+    }
+
+    fn map_len(rm: &RunManager) -> usize {
+        rm.run_state
+            .current_act_map
+            .as_ref()
+            .expect("map")
+            .points
+            .len()
+    }
+
+    /// Every row of an act's map, on the screens that carry it and on a fight
+    /// request, which carries none.
+    fn assert_act_rebuilds(act: i64, players: u8, compass: bool, boss_row: i32) {
+        let entrance = run_at(act, players, compass);
+        let map = entrance.run_state.current_act_map.as_ref().expect("map");
+        assert_eq!(map.map_length, boss_row, "act {act}, {players} players");
+        let rows = every_row(&entrance);
+        let last = boss_row + i32::from(map.second_boss.is_some());
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            (0..=last).collect::<Vec<_>>()
+        );
+        for (row, native) in rows {
+            let at = format!("act {act} row {row}, {players} players, compass {compass}");
+            let mut msg = compass_request(&native, players);
+            assert_rebuilt(&msg, &native, true, &at);
+            // A fight carries no map: it is placed by its floor.
+            if row > 0 {
+                msg.as_object_mut().expect("msg").remove("map");
+                if row >= boss_row {
+                    msg["room_type"] = json!("Boss");
+                }
+                assert_rebuilt(&msg, &native, row >= boss_row, &format!("{at}, no map"));
+            }
+        }
+    }
+
+    /// Golden Compass makes Act 2 the 16-room golden path, which a standard
+    /// Act 2 map (14 rooms) has no row 15, 16 or boss row 17 of.
+    #[test]
+    fn a_golden_compass_act_2_is_rebuilt_on_the_golden_path() {
+        assert_act_rebuilds(2, 1, true, 17);
+    }
+
+    /// The game builds the golden path one room shorter in co-op.
+    #[test]
+    fn a_coop_golden_path_is_one_room_shorter() {
+        assert_act_rebuilds(2, 2, true, 16);
+    }
+
+    /// Act 3 keeps its own map with Golden Compass held, and runs two floors
+    /// late.
+    #[test]
+    fn a_golden_compass_leaves_act_3_standard_at_every_row() {
+        assert_act_rebuilds(3, 1, true, 14);
+        assert_act_rebuilds(3, 2, true, 13);
+    }
+
+    #[test]
+    fn a_standard_act_2_is_rebuilt_as_before() {
+        assert_act_rebuilds(2, 1, false, 15);
+    }
+
+    /// The Spoils Map card's hourglass map is built before relics change it,
+    /// so the golden path wins (`RunState.IterateHookListeners`: cards first).
+    #[test]
+    fn a_golden_compass_act_2_beats_the_spoils_map() {
+        for (row, native) in every_row(&run_at(2, 1, true)) {
+            let mut msg = compass_request(&native, 1);
+            msg["run_state"]["master_deck"] = json!([{"id": "SPOILS_MAP"}]);
+            assert_rebuilt(&msg, &native, true, &format!("spoils, row {row}"));
+        }
+    }
+
+    #[test]
+    fn a_seedless_golden_compass_rebuild_stands_on_the_golden_path() {
+        for act in [2, 3] {
+            for (row, native) in every_row(&run_at(act, 1, true)) {
+                let mut msg = compass_request(&native, 1);
+                msg["seedless"] = json!(true);
+                msg["act1"] = json!("underdocks");
+                let (rm, notes) = graft_run(&msg, "v0.115.0").expect("graft");
+                let at = format!("act {act} row {row}: {notes:?}");
+                assert_eq!(
+                    rows_of(&screen_map(&rm)),
+                    rows_of(&screen_map(&native)),
+                    "{at}"
+                );
+                assert_eq!(
+                    rm.run_state.total_floor, native.run_state.total_floor,
+                    "{at}"
+                );
+                assert_eq!(
+                    rm.run_state.relic_counters.get(&RelicId::GoldenCompass),
+                    Some(&2),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_golden_path_act_is_read_off_the_screens_map() {
+        let held = json!([{"id": "RELIC.GOLDEN_COMPASS"}]);
+        let path: Vec<Value> = (1..=16).map(|r| json!({"col": 3, "row": r})).collect();
+        let forked = vec![json!({"col": 1, "row": 1}), json!({"col": 3, "row": 1})];
+        for (act, nodes, want) in [
+            (2, Some(&path), Some(2)),
+            (3, Some(&path), Some(3)),
+            (3, Some(&forked), Some(2)),
+            (2, Some(&forked), None),
+            (1, Some(&forked), None),
+            (1, None, Some(1)),
+            (2, None, Some(2)),
+            (3, None, Some(2)),
+        ] {
+            let mut msg = json!({"act": act, "run_state": {"relics": held}});
+            if let Some(nodes) = nodes {
+                msg["map"] = json!({"nodes": nodes});
+                assert_eq!(golden_path_act(&msg), want, "{msg}");
+                // Headless `rows`.
+                msg["map"] = json!({"rows": [nodes]});
+            }
+            assert_eq!(golden_path_act(&msg), want, "{msg}");
+        }
+        // A map that could not be read is no map.
+        let unread = json!({"act": 3, "map": {"error": "x"}, "run_state": {"relics": held}});
+        assert_eq!(golden_path_act(&unread), Some(2));
+        assert_eq!(golden_path_act(&json!({"act": 2, "run_state": {}})), None);
+        assert_eq!(
+            golden_path_act(&json!({"run_state": {"relics": ["GOLDEN_COMPASS"]}})),
+            Some(2)
         );
     }
 

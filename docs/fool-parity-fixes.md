@@ -932,6 +932,19 @@ Phase 3 완료 감사가 C# 대조로 넘긴 항목을 **C# v0.114.0 실엔진**
 
 C#과 같아 바꾸지 않은 것: 드로우 재개 표의 `Stop::DropRest`(뒤 꼬리 버림)와 `CARRIED_AGAIN`(재승계)는 v0.114.0 카드로 도달하지 않는다(실카드 무작위 탐색 20만 회와 C# 대조 1만 9천 시나리오에서 0회). 서류 폭풍·순회 리스너 드로우와 책략이 겹친 동시 꼬리 순서, 1단계 재개(쇄도) 뒤 적 턴의 백년퍼즐 재셔플 선택은 C#과 같았다. 남은 차이(교활 자동 사용의 4단 중첩 1건, 적 턴·턴 시작 처치의 그렘린 뿔 선택 보류, 그렘린 뿔이 뽑은 카드의 리스너 재셔플)는 트랙 문서 5절에 기록했다.
 
+## 2026-12-15 · 황금 나침반 협동 경로 길이 (GC-1, 합성 회귀 사례만)
+
+C# `GoldenPathActMap`은 플레이어가 둘 이상이면 방 종류 목록에서 한 칸을 빼 15방짜리 길을 만든다(`MegaCrit.Sts2.Core.Map/GoldenPathActMap.cs`, v0.114.0과 v0.115.0 동일). Rust의 유물 리스너는 협동에서도 16방을 만들었다. 실게임 협동 런의 SimAdvisor 재구성 경로를 점검하다 코드 대조로 찾았고, **재현 게임 시드와 관측 프레임은 없다.** 단일 플레이 결과는 바뀌지 않으며, 모델과 정책 선택은 관여하지 않는다.
+
+| 항목 | 값 |
+| --- | --- |
+| 엔진 기준 | 수정 전 `d155eb02` |
+| 첫 분기 | 협동 2인, 2막 `황금 나침반` 지도: C# 보스 행 16 / Rust 보스 행 17 |
+| 수정 위치 | `sts2-content/src/relics/shop_event.rs` `listener_golden_compass_modify_generated_map` (`RunState::coop_maps`일 때 2인 길이) |
+| 재현·확인 | `cargo nextest run -p sts2-advisor a_coop_golden_path_is_one_room_shorter` (합성 사례, A10 사일런트 2인, 런 시드 문자열 `REFERENCE`) |
+
+같은 패치의 나머지 수정(관전 재구성에서 유물을 놓기 전에 2막 지도를 만들던 문제)은 C#과 Rust 엔진의 불일치가 아니라 조언기 재구성 버그라 이 원장에 넣지 않는다.
+
 ## Maintaining the ledger
 
 Give each new mismatch a stable ID and append it in the patch that addresses it. Record the engine revisions or binary digests, model digest and policy mode, ruleset, character, ascension, game seed, separate combat seed or saved RNG cursors, fixture path, and the first differing step. Include the previous action, expected and actual values, fix location and exact reproduction command. For an observation change, identify whether it changed the selected action. For a harness change, name the harness.

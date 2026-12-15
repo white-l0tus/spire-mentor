@@ -6,7 +6,7 @@ use sts2_content::run_callbacks::{
     new_run_manager_for_character_with_ascension,
 };
 use sts2_core::run_manager::{ActionResult, Phase, RunAction, RunManager};
-use sts2_core::{CharacterId, GameVersion};
+use sts2_core::{CharacterId, GameVersion, RelicId};
 use sts2_wire::emit::run_manager::full_map;
 
 use super::*;

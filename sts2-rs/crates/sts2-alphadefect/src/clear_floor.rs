@@ -10,7 +10,7 @@
 
 use serde_json::Value;
 use sts2_core::runstate::RunState;
-use sts2_core::{GameMode, RelicId};
+use sts2_core::GameMode;
 
 use crate::model::SURV_CLEAR_FLOOR;
 
@@ -21,10 +21,6 @@ const ROOMS: [i64; 3] = [15, 14, 13];
 const GOLDEN_ROOMS: i64 = 16;
 /// Rooms of a Blitz act (`BlitzActMap.pointTypes`).
 const BLITZ_ROOMS: i64 = 6;
-/// The act Golden Compass is picked up in: only Tezcatara, an Act 2 Ancient,
-/// offers it.
-const COMPASS_ACT: i64 = 2;
-
 /// The floor `rs` ends on if it wins: the floor it stands on plus every one
 /// ahead, read off its own maps (`map_length` is the boss row).
 ///
@@ -69,34 +65,11 @@ fn int(v: Option<&Value>) -> Option<i64> {
     v.and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse().ok()))
 }
 
-fn holds_golden_compass(run: &Value) -> bool {
-    run.get("relics")
-        .and_then(Value::as_array)
-        .is_some_and(|relics| {
-            relics.iter().any(|r| {
-                let id = r.get("id").unwrap_or(r).as_str().unwrap_or("");
-                let id = id.strip_prefix("RELIC.").unwrap_or(id);
-                sts2_content::names::relic_id_from_str_any_build(id) == Some(RelicId::GoldenCompass)
-            })
-        })
-}
-
-/// Whether `map` (a request's, by `nodes` or `rows`) is one path up the
-/// middle column, as the golden path is.
-fn single_path(map: &Value) -> bool {
-    let list = |k: &str| map.get(k).and_then(Value::as_array).into_iter().flatten();
-    let cols: Vec<Option<i64>> = list("nodes")
-        .chain(list("rows").filter_map(Value::as_array).flatten())
-        .map(|n| int(n.get("col")))
-        .collect();
-    cols.len() > 2 && cols.iter().all(|&c| c == Some(3))
-}
-
 /// [`clear_floor_of`] for a live request, from the fields the mod sends:
 /// `run_state` (`ascension`, `game_mode`, `relics`), `player_count`, `act`,
-/// and the act `map` where the request has one. A run rebuilt from the
-/// request cannot say: a fight request carries no map, and the rebuild lays
-/// Golden Compass's act out as a standard one.
+/// and the act `map` where the request has one. Which act Golden Compass
+/// lays out is read as the rebuild reads it
+/// ([`sts2_advisor::graft::golden_path_act`]).
 ///
 /// With no `run_state` it is a standard A10 run's 49, and a field left out is
 /// read as such a run's.
@@ -118,10 +91,7 @@ pub fn clear_floor_of_board(board: &Value) -> f64 {
     let map = board.get("map").filter(|m| m.is_object());
     // The act on screen has its own boss row, whatever laid it out.
     let shown = act.zip(map.and_then(|m| int(m.get("boss")?.get("row")).filter(|&r| r > 0)));
-    let golden = holds_golden_compass(run).then(|| match act {
-        Some(a) if a < COMPASS_ACT || map.is_some_and(single_path) => a,
-        _ => COMPASS_ACT,
-    });
+    let golden = sts2_advisor::graft::golden_path_act(board);
     let floors: i64 = (1..)
         .zip(ROOMS)
         .map(|(a, rooms)| {

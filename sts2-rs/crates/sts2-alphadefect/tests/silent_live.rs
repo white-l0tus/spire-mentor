@@ -565,3 +565,100 @@ fn the_silents_model_values_a_spent_tail_and_a_corridor() {
         );
     }
 }
+
+/// `examples/fidelity.rs --character silent --fight board --mirror --block
+/// --compass --hp 600 --dread --dump` (seed LS00100), its act maps in the
+/// mod's shape: a Dread run handed Golden Compass on reaching Act 2, so Act 2
+/// is the golden path, on every row of it, and Act 3 follows.
+const COMPASS_REQUESTS: &str = include_str!("fixtures/silent_golden_compass_requests.jsonl");
+
+fn compass_requests() -> Vec<Value> {
+    COMPASS_REQUESTS
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a request"))
+        .collect()
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().unwrap_or_else(|| panic!("a number: {v}"))
+}
+
+/// A request by its act, screen and floor.
+fn place(state: &Value) -> String {
+    format!(
+        "act {} floor {} {}",
+        state["act"], state["floor"], state["advice_for"]
+    )
+}
+
+#[test]
+fn a_golden_compass_run_is_rebuilt_and_answered_on_every_screen() {
+    // The relics' map hooks, which the advisor installs as it starts.
+    sts2_advisor::serve::install_engine();
+    let (_dir, brain) = tiny_brain("golden-compass");
+    let mut act_2_rows = std::collections::BTreeSet::new();
+    for state in compass_requests() {
+        let at = place(&state);
+        let (rm, notes) = sts2_advisor::graft::graft_run(&state, "v0.115.0")
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(
+            !notes.iter().any(|n| n.contains("map differs")),
+            "{at}: {notes:?}"
+        );
+        let rs = &rm.run_state;
+        let (act, floor) = (int(&state["act"]), int(&state["floor"]));
+        assert_eq!(i64::from(rs.total_floor), floor - act, "{at}");
+        let map = rs.current_act_map.as_ref().expect("a map");
+        let one_path = map.points.iter().all(|p| p.coord.col == 3);
+        // The golden path's boss row is 17, a standard Act 3's 14.
+        let (boss_row, golden) = if act == 2 { (17, true) } else { (14, false) };
+        assert_eq!((map.map_length, one_path), (boss_row, golden), "{at}");
+        assert_eq!(
+            rs.relic_counters.get(&sts2_core::RelicId::GoldenCompass),
+            Some(&2),
+            "{at}"
+        );
+        if act == 2 {
+            act_2_rows.insert(floor - 18);
+        }
+        assert_eq!(
+            sts2_alphadefect::clear_floor::clear_floor_of_board(&state),
+            51.0,
+            "{at}"
+        );
+        ask(&brain, &state).unwrap_or_else(|e| panic!("{at}: {e}"));
+    }
+    let every_row: std::collections::BTreeSet<i64> = (0..=17).collect();
+    assert_eq!(act_2_rows, every_row);
+}
+
+#[test]
+fn the_silents_model_reads_a_golden_compass_run() {
+    let Some(path) = std::env::var_os("STS2_SILENT_MODEL") else {
+        eprintln!("skipped: STS2_SILENT_MODEL is not set");
+        return;
+    };
+    assert!(default_switches(), "unset STS2_RULES* and STS2_AD_SEARCH");
+    sts2_advisor::serve::install_engine();
+    let brain = AlphaDefect::new(PathBuf::from(path));
+    for state in compass_requests() {
+        let at = place(&state);
+        let advice = ask(&brain, &state).unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_policy_only(&at, &advice);
+        let e = &advice["estimate"];
+        eprintln!("{at}: {} | {e}", advice["note"]);
+        let num = |k: &str| {
+            e[k].as_f64()
+                .filter(|x| x.is_finite())
+                .unwrap_or_else(|| panic!("{at}: estimate.{k}: {e}"))
+        };
+        assert!((0.0..=1.0).contains(&num("p_run")), "{at}: {e}");
+        let floor = int(&state["floor"]) as f64;
+        assert!((floor..=51.0).contains(&num("expected_floor")), "{at}: {e}");
+        // A deck screen's read states no run value.
+        let deck = state["advice_for"] == json!("card_select") && state["combat"].is_null();
+        if !deck {
+            num("ev");
+        }
+    }
+}

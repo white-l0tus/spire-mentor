@@ -5388,7 +5388,8 @@ fn listener_golden_compass_after_obtained(rs: &mut RunState) -> EffectResult {
 ///     return generate_golden_path_map(player_count=len(getattr(run_state, "players", (owner,))))
 /// ```
 ///
-/// `player_count` always passes 1 in the single-player Rust port.
+/// The game builds `GoldenPathActMap` one room shorter in co-op
+/// (`runState.Players.Count > 1`); [`RunState::coop_maps`] is that case here.
 fn listener_golden_compass_modify_generated_map(
     rs: &mut RunState,
     act_map: &mut sts2_core::map::ActMap,
@@ -5405,7 +5406,8 @@ fn listener_golden_compass_modify_generated_map(
     if captured == 0 || i32::from(act_index) != captured {
         return EffectResult::NotImplemented;
     }
-    *act_map = sts2_core::map_generator::generate_golden_path_map(1);
+    let players = if rs.coop_maps { 2 } else { 1 };
+    *act_map = sts2_core::map_generator::generate_golden_path_map(players);
     EffectResult::Resolved
 }
 

@@ -31,6 +31,12 @@
 //!
 //! `--dread` plays Dread runs.
 //!
+//! `--compass` hands the reference Golden Compass on reaching Act 2, so Act 2
+//! is the golden path and Act 3 follows it; the surfaces are then counted by
+//! act, and `--dump` keeps every Act 2 and 3 request up to `FID_DUMP_N` per
+//! act and surface, one-option ones included. `--hp N` starts the reference
+//! on N HP and max HP, to reach the later acts.
+//!
 //! `--fight board` sends the fight as the LIVE path gets it: the mod's
 //! `combat_action` board (only the fields `SimCombatHandler` sends, built
 //! from the engine wire), through the board import, and with `--mirror` the
@@ -99,6 +105,10 @@ struct Args {
     /// `--dread`: the reference plays Dread runs, and the envelope names the
     /// mode and the dominion as the mod does.
     game_mode: sts2_core::GameMode,
+    /// `--compass`: the reference takes Golden Compass on reaching Act 2.
+    compass: bool,
+    /// `--hp`: the reference's starting HP and max HP.
+    hp: Option<i32>,
 }
 
 fn parse_args() -> Args {
@@ -121,6 +131,8 @@ fn parse_args() -> Args {
         character: sts2_core::CharacterId::Fool,
         game_version: GameVersion::V0_114_0,
         game_mode: sts2_core::GameMode::Standard,
+        compass: false,
+        hp: None,
     };
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -155,6 +167,12 @@ fn parse_args() -> Args {
                 i += 1;
                 continue;
             }
+            "--compass" => {
+                a.compass = true;
+                i += 1;
+                continue;
+            }
+            "--hp" => a.hp = Some(next.parse().expect("--hp")),
             "--mirror" => {
                 a.mirror = true;
                 i += 1;
@@ -1274,6 +1292,9 @@ fn main() {
         .expect("new run");
         host.obs_state_mut().set_format(model.obs_format().ver);
         host.obs_state_mut().set_tactical(model.tactical().ver);
+        if let Some(hp) = args.hp {
+            rm.debug_set_player(Some(hp), Some(hp), None);
+        }
         brain.reset("new seed");
         EVENT_FIGHT_FLOOR.store(-99, std::sync::atomic::Ordering::Relaxed);
         let mut stepped = false;
@@ -1285,6 +1306,15 @@ fn main() {
         // The plan's picks on the choice the reference is in, and its own.
         let mut plan_choice: Option<(Vec<Value>, Vec<Value>)> = None;
         let outcome = loop {
+            if args.compass
+                && rm.run_state.act_index == 2
+                && !rm
+                    .run_state
+                    .relics
+                    .contains(&sts2_core::RelicId::GoldenCompass)
+            {
+                sts2_wire::graft::force_add_relic(&mut rm, "GOLDEN_COMPASS").expect("compass");
+            }
             let f = match host.observe(&mut rm, stepped) {
                 Ok(f) => f,
                 Err(e) => break format!("observe failed: {e}"),
@@ -1522,6 +1552,9 @@ fn main() {
                         .join(" ")
                 );
             }
+            // With `--compass`, each act's surfaces on their own.
+            let act = rm.run_state.act_index;
+            let by_act = |b: &str| format!("a{act}:{b}");
             let mut event_pick_wire = None;
             if let (Some((surface, bucket, msg)), true) = (req, host.actions().len() == probs.len())
             {
@@ -1542,13 +1575,18 @@ fn main() {
                         .get(out.argmax())
                         .and_then(|a| sts2_wire::emit::run_action_to_value(a)["idx"].as_u64());
                 }
-                if let Some(file) = dump.as_mut() {
-                    let n = dumped.entry(surface.to_string()).or_default();
+                if let Some(file) = dump.as_mut().filter(|_| !args.compass || act >= 2) {
+                    let kind = if args.compass {
+                        by_act(surface)
+                    } else {
+                        surface.to_string()
+                    };
+                    let n = dumped.entry(kind).or_default();
                     let cap: usize = std::env::var("FID_DUMP_N")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(2);
-                    if *n < cap && probs.len() > 1 {
+                    if *n < cap && (probs.len() > 1 || args.compass) {
                         use std::io::Write as _;
                         *n += 1;
                         request_id += 1;
@@ -1664,7 +1702,13 @@ fn main() {
                             .map_err(|e| e.to_string())
                     };
                 ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                let t = tallies.entry(bucket.to_string()).or_default();
+                let t = tallies
+                    .entry(if args.compass {
+                        by_act(bucket)
+                    } else {
+                        bucket.to_string()
+                    })
+                    .or_default();
                 match got {
                     Ok(Some((pick, read))) => {
                         let bframe = &read.frame;
@@ -1824,7 +1868,10 @@ fn main() {
         // The next seed's reference host continues from this one's encoder
         // latches (the won-combat count is process-wide, as in the reference host).
         ref_carry = host.obs_state().clone();
-        println!("{seed}: {steps} steps, {outcome}");
+        println!(
+            "{seed}: {steps} steps, act {}, {outcome}",
+            rm.run_state.act_index
+        );
     }
     println!(
         "\nsurface            n   agree    mean TV  unmatched  unavailable  mean|dV|  max|dV|"
