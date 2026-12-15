@@ -23,6 +23,9 @@
 //! The Silent is played by the policy alone: no combat rule and no search
 //! unless the environment turns one on ([`seat::Seat::policy_only`]).
 //!
+//! A `<model>.calib.json` beside a model calibrates the run win chance and
+//! expected floor it shows ([`surv_calib`]).
+//!
 //! The Fool's fight search: the AD search ([`ad_live`]) by default; with
 //! `STS2_FIGHT_NET=PATH` (an `FNN1`/`FNN2`/`FNN3` fight net) the segment
 //! search on that net in its place ([`seg_live`]: `STS2_SEG_MARGIN`,
@@ -60,6 +63,7 @@ pub mod seat;
 pub mod seg_live;
 pub mod segment;
 pub mod snapshot;
+pub mod surv_calib;
 pub mod symmetry;
 pub mod turn_context;
 pub mod turn_history;

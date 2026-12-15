@@ -1559,6 +1559,7 @@ dependencies = [
  "ort",
  "prost",
  "rayon",
+ "serde",
  "serde_json",
  "sim-advisor",
  "smallvec",

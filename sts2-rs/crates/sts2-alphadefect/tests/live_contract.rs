@@ -8,6 +8,7 @@
 //! turns of the slimes fight after kills (164: two of three left, 169: one).
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use fool_alphadefect_adapter::obs::{Frame, Tok, Zone, CAND_FEATS};
 use fool_alphadefect_adapter::{Host, LiveKit};
@@ -21,6 +22,7 @@ use sts2_alphadefect::live::tactics::{Line, Root, Runner, TrackB};
 use sts2_alphadefect::live::wire::{FrameReq, Manifest};
 use sts2_alphadefect::live::{annotate, gate, reply, Lane};
 use sts2_alphadefect::model::Output;
+use sts2_alphadefect::surv_calib::SurvCalibrator;
 
 // -- helpers ---------------------------------------------------------------
 
@@ -150,6 +152,42 @@ fn answer(req: &FrameReq, board: &Value, infer: &Fixed, runner: Option<&mut dyn 
     let lane = lane();
     let adm = lane.admit(req).expect("admitted");
     lane.answer(infer, board, req, adm, runner, "test").expect("an answer")
+}
+
+/// The survival calibration reaches the lane's estimate for the mode it
+/// names, and no other answer field.
+#[test]
+fn a_calibrator_rewrites_the_estimate_of_its_mode_only() {
+    let calib = SurvCalibrator::parse(
+        r#"{"version": 1, "modes": {"dread": {"p_run":
+            {"combat": {"intercept": 1.0, "logit_p_run": 1.0, "f": 0.0, "f2": 0.0},
+             "ooc": {"intercept": -1.0, "logit_p_run": 1.0, "f": 0.0, "f2": 0.0}}}}}"#,
+    )
+    .expect("the file reads");
+    let calib = Arc::new(calib);
+    let (req, _) = fight();
+    let ask = |calib: Option<Arc<SurvCalibrator>>, mode: &str| {
+        let mut board = fight_board(two_enemies());
+        board["run_state"]["game_mode"] = json!(mode);
+        let lane = lane().with_calibrator(calib);
+        let adm = lane.admit(&req).expect("admitted");
+        let mut a = lane.answer(&Fixed(None), &board, &req, adm, None, "test").expect("an answer");
+        a.as_object_mut().unwrap().remove("timing_ms");
+        a.as_object_mut().unwrap().remove("ms");
+        a
+    };
+    let plain = ask(None, "dread");
+    let dread = ask(Some(calib.clone()), "dread");
+    // In a fight: the `combat` fit, sigmoid(1 + logit(0.5)).
+    assert_eq!(plain["estimate"]["p_run"], json!(0.5));
+    assert_eq!(dread["estimate"]["p_run"], json!(0.7311));
+    assert_eq!(dread["estimate"]["milestones"]["win"], json!(0.7311));
+    assert_eq!(dread["estimate"]["p_run_raw"], json!(0.5));
+    assert_eq!(dread["contract"], plain["contract"]);
+    for key in ["best", "plan", "options"] {
+        assert_eq!(dread[key], plain[key], "{key}");
+    }
+    assert_eq!(ask(Some(calib), "standard")["estimate"], ask(None, "standard")["estimate"]);
 }
 
 fn ids(vs: &[Violation]) -> Vec<&'static str> {

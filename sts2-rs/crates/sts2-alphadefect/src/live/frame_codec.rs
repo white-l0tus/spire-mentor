@@ -26,6 +26,8 @@ pub const H_KIND: usize = 1;
 pub const H_TOKENS: usize = 2;
 /// Header index of the candidate count.
 pub const H_CANDS: usize = 3;
+/// The run's floor.
+pub const H_FLOOR: usize = 7;
 /// Header index of the in-fight flag (`CombatManager.IsInProgress` with the
 /// player in it: 1 in a fight, 0 out of one).
 pub const H_IN_FIGHT: usize = 11;

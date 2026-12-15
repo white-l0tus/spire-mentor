@@ -35,7 +35,7 @@ pub mod tactics;
 pub mod wire;
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
@@ -46,6 +46,7 @@ use self::reply::BPart;
 use self::sync::{ActionKey, EntityMap};
 use self::tactics::{Root, Runner, TrackB};
 use self::wire::{FrameReq, Manifest};
+use crate::surv_calib::SurvCalibrator;
 
 /// The frame lane for one model.
 #[derive(Debug)]
@@ -53,6 +54,8 @@ pub struct Lane {
     start: Startup,
     /// Header 14 of the last admitted frame (`C-IN-6`).
     last_missing: Mutex<Option<i32>>,
+    /// The model's survival calibration ([`crate::surv_calib`]).
+    calib: Option<Arc<SurvCalibrator>>,
 }
 
 /// The records track B's answer carries over (positions stripped).
@@ -69,7 +72,15 @@ impl Lane {
         Ok(Self {
             start: contract::startup(manifest, &Encoder::linked())?,
             last_missing: Mutex::new(None),
+            calib: None,
         })
+    }
+
+    /// Calibrate the run's numbers in every answer's estimate with `calib`.
+    #[must_use]
+    pub fn with_calibrator(mut self, calib: Option<Arc<SurvCalibrator>>) -> Self {
+        self.calib = calib;
+        self
     }
 
     /// The lane for the ONNX at `onnx`, from the manifest beside it.
@@ -164,7 +175,12 @@ impl Lane {
             Err(_) => Vec::new(),
         };
         let b = self.track_b_part(&adm, &a, &map, &keys, req, board, runner);
-        let estimate = instinct::estimate(&a.out, req.kind, contract::in_fight(&adm.frame), Some(board));
+        let fight = contract::in_fight(&adm.frame);
+        let mut estimate = instinct::estimate(&a.out, req.kind, fight, Some(board));
+        if let Some(c) = &self.calib {
+            let floor = adm.frame.header[frame_codec::H_FLOOR];
+            c.apply(&mut estimate, &a.out, Some(board), fight, floor);
+        }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let draft = reply::draft(&self.manifest().model, note_tag, req, &a, estimate, &b, ms);
         let mut ctx = OutCtx {

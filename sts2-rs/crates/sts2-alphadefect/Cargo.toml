@@ -108,6 +108,7 @@ sim-advisor = { path = "../sim-advisor" }
 # dependencies are this checkout's engine crates, so the graph has one sts2-core).
 fool-alphadefect-adapter = { path = "../../../../fool-cloud/alphadefect-rv1/rust-adapter" }
 tract-onnx = "=0.23.3"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 mimalloc = { version = "0.1", default-features = false }
 # ONNX Runtime, loaded at run time from the onnxruntime library beside the

@@ -35,9 +35,11 @@ use sts2_advisor::search::RecommendConfig;
 use sts2_core::run_manager::{RunAction, RunManager};
 use sts2_core::GameVersion;
 
+use crate::live::frame_codec::H_FLOOR;
 use crate::model::{Model, Output};
 use crate::roster::Roster;
 use crate::seat::{self, ModelFile, Seat};
+use crate::surv_calib::SurvCalibrator;
 
 /// The Fool's model's version: the one place its swap changes (the file
 /// looked for first follows it).
@@ -66,6 +68,8 @@ struct Slot {
     loaded: bool,
     model: Option<Arc<Model>>,
     error: Option<String>,
+    /// The model's calibration file ([`crate::surv_calib`]), read with it.
+    calib: Option<Arc<SurvCalibrator>>,
 }
 
 /// The run being advised: its host and the screens' bookkeeping.
@@ -508,6 +512,20 @@ impl Entry {
                         ),
                     ));
                     s.model = Some(Arc::new(m));
+                    match SurvCalibrator::load_for(&self.file.path) {
+                        Ok(Some((c, path))) => {
+                            log.push((
+                                "info",
+                                format!("alphadefect: survival calibration {}", path.display()),
+                            ));
+                            s.calib = Some(Arc::new(c));
+                        }
+                        Ok(None) => {}
+                        Err(e) => log.push((
+                            "warning",
+                            format!("alphadefect: survival calibration not used: {e}"),
+                        )),
+                    }
                 }
                 Err(e) => {
                     let error = trf("AlphaDefect model failed to load: {e}", &[("e", &e)]);
@@ -519,6 +537,11 @@ impl Entry {
         s.model
             .clone()
             .ok_or_else(|| s.error.clone().unwrap_or_default())
+    }
+
+    /// The calibration read with the model, if any.
+    fn calib(&self) -> Option<Arc<SurvCalibrator>> {
+        lock(&self.slot).calib.clone()
     }
 
     /// The frame lane, opened on first use from the manifest beside the
@@ -533,7 +556,7 @@ impl Entry {
                         "the model reads the tactical block, which the kit's frame lacks".into(),
                     );
                 }
-                Ok(lane)
+                Ok(lane.with_calibrator(self.calib()))
             })
             .as_ref()
             .map_err(String::as_str)
@@ -544,6 +567,7 @@ impl Entry {
 struct Serving<'a> {
     entry: &'a Entry,
     model: Arc<Model>,
+    calib: Option<Arc<SurvCalibrator>>,
     seat: Seat,
     build: GameVersion,
     /// The note's brain tag.
@@ -561,6 +585,7 @@ impl<'a> Serving<'a> {
         Self {
             entry,
             model,
+            calib: entry.calib(),
             seat,
             build: seat.build_of(state),
             note_tag: format!("AlphaDefect {} ({how})", entry.file.version),
@@ -1047,8 +1072,9 @@ fn rank_order(probs: &[f64]) -> Vec<usize> {
 /// The estimate block: the value head, optional v4 survival head (run win
 /// probability by the win milestone, `p_run`, and by the floor distribution,
 /// `p_run_hazard`; expected final floor, milestone probabilities), and in a
-/// fight the combat head.
-fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
+/// fight the combat head. `calib` then calibrates the run's numbers
+/// ([`SurvCalibrator::apply`]).
+fn estimate(read: &Read, state: &Value, in_fight: bool, calib: Option<&SurvCalibrator>) -> Value {
     let mut e = Map::new();
     if let Some(surv) = read.out.survival() {
         e.insert("p_run".into(), r4(surv.milestones[3]));
@@ -1098,7 +1124,12 @@ fn estimate(read: &Read, state: &Value, in_fight: bool) -> Value {
         e.insert("hp_loss_mean".into(), Value::Null);
     }
     e.insert("hp_loss".into(), Value::Null);
-    Value::Object(e)
+    let mut e = Value::Object(e);
+    if let Some(c) = calib {
+        let floor = read.frame.header[H_FLOOR];
+        c.apply(&mut e, &read.out, Some(state), in_fight, floor);
+    }
+    e
 }
 
 /// Tag an Instinct-shaped answer as this model's, with the position's
@@ -1360,7 +1391,7 @@ impl AlphaDefect {
         // A screen answered without the model (one button, a remembered
         // pick): the estimate is the position's all the same.
         let est = match &read {
-            Some(r) => Some(estimate(r, state, false)),
+            Some(r) => Some(estimate(r, state, false, s.calib.as_deref())),
             None => Self::unread_estimate(s, t, state),
         };
         if est.is_some() {
@@ -1444,7 +1475,7 @@ impl AlphaDefect {
         let state = slotted.as_ref().unwrap_or(state);
         let advice = sts2_advisor::combat_advice::instinct_combat_advice(&pick, state, &wire)
             .map_err(unavailable)?;
-        let est = estimate(&read, state, true);
+        let est = estimate(&read, state, true, s.calib.as_deref());
         t.estimate = Some(est.clone());
         let mut advice = tag(s, advice, Some(est));
         annotate_combat(&mut advice, &read, &pick.probs);
@@ -1602,7 +1633,7 @@ impl AlphaDefect {
             ev.block = crate::overrides::Block::of(state);
             ev.evaluate(&mut rm, &[]).ok()?;
             let read = ev.first.take()?;
-            let mut e = estimate(&read, state, false);
+            let mut e = estimate(&read, state, false, s.calib.as_deref());
             e["read_at"] = json!(decision_type(&read.kind));
             Some(e)
         }));
@@ -3175,7 +3206,7 @@ impl AlphaDefect {
         }
         let mut advice = json!({"note": note, "options": rows, "best": best,
                                 "opened_by": opener});
-        let est = estimate(&read, state, true);
+        let est = estimate(&read, state, true, s.calib.as_deref());
         t.estimate = Some(est.clone());
         advice = tag(s, advice, Some(est.clone()));
         advice["timing_ms"] = json!({"model": py::round(ms_model, 1)});
