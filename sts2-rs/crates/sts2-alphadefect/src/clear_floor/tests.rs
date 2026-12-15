@@ -153,6 +153,15 @@ fn a10_wins_on_floor_49_from_every_floor() {
 }
 
 #[test]
+fn a_dread_run_wins_on_floor_49() {
+    let mut rm = run(10, false)
+        .with_game_version(GameVersion::V0_115_0)
+        .with_game_mode(GameMode::Dread);
+    let trail = walk(&mut rm, 1);
+    check(&rm, &trail, 49, |_| 49.0);
+}
+
+#[test]
 fn a0_wins_on_floor_48() {
     let mut rm = run(0, false);
     let trail = walk(&mut rm, 1);
