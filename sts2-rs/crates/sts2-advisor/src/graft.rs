@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use sts2_core::map::{ActMap, MapCoord, MapPointType};
 use sts2_core::run_manager::RunManager;
 use sts2_core::runstate::engine_total_floor;
+use sts2_core::{GameMode, GameVersion};
 use sts2_wire::run_builder::{build_run, RunOptions};
 use sts2_workbench::game::map_disagreements;
 use sts2_workbench::state_import::{run_snapshot, RunSnapshot};
@@ -436,6 +437,18 @@ fn place_by_floor(rm: &mut RunManager, act: i64, floor: i64, room: Option<&str>)
     )))
 }
 
+/// The [`RunOptions::game_mode`] of the run behind `state` on build
+/// `version`: Dread when the mod's `run_state.game_mode` names it on a build
+/// that has the mode, else `None` (standard: an absent or null field, and
+/// every other mode). Every run rebuilt from a screen takes it: the mode and
+/// the act's dominion are what a model reads of a Dread run between fights
+/// too, not only what a fight board brings in.
+pub(crate) fn run_game_mode(state: &Value, version: &str) -> Option<&'static str> {
+    let mode = GameMode::parse(py::get(py::get(state, "run_state"), "game_mode").as_str()?)?;
+    let build: GameVersion = version.parse().ok()?;
+    (mode.is_dread() && build >= mode.min_game_version()).then(|| mode.as_str())
+}
+
 fn new_run(snap: &RunSnapshot, state: &Value, version: &str, spoils: bool) -> Result<RunManager> {
     // A seedless rebuild cannot roll the act-1 variant from the seed: the
     // screen names it (`act1`).
@@ -453,6 +466,7 @@ fn new_run(snap: &RunSnapshot, state: &Value, version: &str, spoils: bool) -> Re
         mode: Some("agent"),
         interactive_potion_swap: true,
         act1,
+        game_mode: run_game_mode(state, version),
         ..RunOptions::default()
     })
     .map_err(|e| {
@@ -826,6 +840,65 @@ pub(crate) mod tests {
     fn a_message_without_a_run_is_unavailable() {
         let e = graft_run(&json!({"type": "advice_request"}), "v0.111.0").unwrap_err();
         assert!(matches!(e, GraftError::Unavailable(m) if m.starts_with("no run to rebuild")));
+    }
+
+    /// A screen between fights, as the mod sends it on a run in `mode`
+    /// (`None`: the field left out), standing in `act` with `deck`.
+    fn mode_message(mode: Option<Value>, act: i64, deck: &[&str]) -> Value {
+        let mut msg = json!({
+            "type": "advice_request",
+            "advice_for": "card_reward",
+            "seed": "DREADTEST",
+            "act": act,
+            "floor": (act - 1) * 17 + 2,
+            "run_state": {"character": "SILENT", "ascension": 10, "hp": 56, "max_hp": 70,
+                          "master_deck": deck.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()}
+        });
+        if let Some(mode) = mode {
+            msg["run_state"]["game_mode"] = mode;
+        }
+        msg
+    }
+
+    /// `run_state.game_mode` is the rebuilt run's between fights too: a
+    /// model reads a Dread run's act dominion on every screen.
+    #[test]
+    fn a_dread_message_rebuilds_a_dread_run() {
+        for act in 1..=3 {
+            let msg = mode_message(Some(json!("dread")), act, &["ASCENDERS_BANE"]);
+            let (rm, _) = graft_run(&msg, "v0.115.0").expect("graft");
+            assert_eq!(rm.run_state.game_mode, GameMode::Dread, "act {act}");
+            assert_eq!(i64::from(rm.run_state.act_index), act);
+            let rooms = &rm.run_state.generated_rooms[usize::from(rm.run_state.act_index) - 1];
+            let boss = rooms.second_boss_id.unwrap_or(rooms.boss_id);
+            let dominion = sts2_core::Dominion::for_boss(boss);
+            assert!(dominion.is_some(), "act {act}: {boss}");
+            assert_eq!(rm.run_state.act_dominion(), dominion, "act {act}");
+            // The deck is the screen's: none of the banes a Dread run takes
+            // on the way to its act is left beside them.
+            assert_eq!(rm.run_state.master_deck.len(), 1, "act {act}");
+        }
+    }
+
+    #[test]
+    fn a_message_without_dread_rebuilds_a_standard_run() {
+        let modes = [
+            None,
+            Some(Value::Null),
+            Some(json!("standard")),
+            Some(json!("daily")),
+            Some(json!("blitz")),
+        ];
+        for mode in modes {
+            let msg = mode_message(mode.clone(), 1, &[]);
+            let (rm, _) = graft_run(&msg, "v0.115.0").expect("graft");
+            assert_eq!(rm.run_state.game_mode, GameMode::Standard, "{mode:?}");
+            assert_eq!(rm.run_state.act_dominion(), None, "{mode:?}");
+        }
+        // A build from before the mode still rebuilds the run.
+        let msg = mode_message(Some(json!("dread")), 1, &[]);
+        let (rm, _) = graft_run(&msg, "v0.111.0").expect("graft");
+        assert_eq!(rm.run_state.game_mode, GameMode::Standard);
     }
 
     #[test]

@@ -163,10 +163,11 @@ pub fn enter_live_combat(
         relabel_dense_vegetation_wrigglers(&mut fight);
     }
     return_stolen_cards(rm, &fight);
-    // A Dread board builds a Dread fight, but the grafted run under it is a
-    // standard one. What the run starts from here reads `RunState`, not this
-    // fight: the act's second boss and the next act's Ascender's Bane, both
-    // reachable from a search world.
+    // What the run starts from here reads `RunState`, not this fight (the
+    // act's second boss, the next act's Ascender's Bane, both reachable from
+    // a search world), so a Dread fight needs a Dread run. A grafted run
+    // already is one (`graft_run`); a run built another way takes the mode
+    // from the fight.
     if fight.game_mode.is_dread() {
         rm.run_state.game_mode = fight.game_mode;
     }

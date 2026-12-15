@@ -232,3 +232,43 @@ fn the_second_boss_a_search_world_reaches_is_a_dread_fight() {
         assert_eq!(attack, Some((want, want, None)), "{mode:?}");
     }
 }
+
+/// Between fights the frame of a Dread run carries the act's dominion, as
+/// training's frames do (`tac_fill` reads it off the run's mode and bosses):
+/// a run rebuilt standard would read as a Dread model's boss-only `dom_id` 0.
+#[test]
+fn a_dread_screen_between_fights_encodes_the_acts_dominion() {
+    use fool_alphadefect_adapter::obs::tac;
+    let _tables = sts2_e2e::build::Scope::enter(GameVersion::V0_115_0);
+    sts2_advisor::serve::install_engine();
+    let screen: Value = include_str!("../../tests/fixtures/silent_v0115_requests.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("a request"))
+        .find(|r| r["advice_for"] == json!("map_select"))
+        .expect("a map request");
+    for mode in [Some("dread"), Some("standard"), None] {
+        let mut state = screen.clone();
+        if let Some(mode) = mode {
+            state["run_state"]["game_mode"] = json!(mode);
+        }
+        let (mut rm, _) = graft::graft_run(&state, "v0.115.0").expect("a graft");
+        configure(&mut rm);
+        let boss = rm.run_state.generated_rooms[0].boss_id;
+        // The tactical block's two versions, which agree on a frame whose
+        // boss is known.
+        for ver in [1, 2] {
+            let mut host = RunTrack::default().host;
+            host.obs_state_mut().set_tactical(ver);
+            let f = host.observe(&mut rm.clone(), false).expect("a frame");
+            assert_ne!(f.kind, "Combat");
+            let dread = mode == Some("dread");
+            let dominion = dread.then(|| Dominion::for_boss(boss)).flatten();
+            assert_eq!(dominion.is_some(), dread, "{boss}");
+            assert_eq!(
+                f.frame.xg[tac::g::DOM_ID],
+                tac::dom_id(dominion, dread, ver),
+                "{mode:?} v{ver}"
+            );
+        }
+    }
+}

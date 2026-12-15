@@ -2116,6 +2116,7 @@ fn neow(ev: &mut dyn Evaluator, state: &Value, version: &str, options: &[&Value]
         mode: Some("agent"),
         interactive_potion_swap: true,
         act1,
+        game_mode: crate::graft::run_game_mode(state, version),
         ..sts2_wire::run_builder::RunOptions::default()
     })
     .map_err(GraftError::Value)?;
@@ -2807,6 +2808,38 @@ mod tests {
         let mut probe = Who(None);
         let _ = neow(&mut probe, &state, "v0.111.0", &opts);
         assert_eq!(probe.0.as_deref(), Some("Silent"));
+    }
+
+    /// Neow is rebuilt apart from the graft, in the screen's game mode too.
+    #[test]
+    fn neow_rebuilds_the_runs_game_mode() {
+        struct Mode(Option<sts2_core::GameMode>);
+        impl Evaluator for Mode {
+            fn evaluate(
+                &mut self,
+                rm: &mut RunManager,
+                _: &[&str],
+            ) -> std::result::Result<Pick, String> {
+                self.0 = Some(rm.run_state.game_mode);
+                Err("probe".into())
+            }
+        }
+        // The seed's own three offers, as a live Silent run showed them.
+        let options = ["LOST_COFFER", "STONE_HUMIDIFIER", "NEOWS_BONES"]
+            .map(|r| json!({"label": r, "relic_id": r, "enabled": true}));
+        let opts: Vec<&Value> = options.iter().collect();
+        for (mode, want) in [
+            (json!("dread"), sts2_core::GameMode::Dread),
+            (Value::Null, sts2_core::GameMode::Standard),
+        ] {
+            let state = json!({
+                "seed": "G72WX1MHEFQV",
+                "run_state": {"ascension": 10, "character": "Silent", "game_mode": mode},
+            });
+            let mut probe = Mode(None);
+            let _ = neow(&mut probe, &state, "v0.115.0", &opts);
+            assert_eq!(probe.0, Some(want), "{mode}");
+        }
     }
 
     /// Stops at the page the screen showed and records its engine options.
