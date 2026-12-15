@@ -353,7 +353,7 @@ pub struct Output {
 pub struct SurvivalRead {
     /// Probability of clearing Act 1 boss, Act 2 boss, Act 3 first boss, and the run.
     pub milestones: [f64; 4],
-    /// Expected final floor (`sum_{k=0..54} k * p_k + 48.0 * p_55`).
+    /// Expected final floor (`sum_{k=0..54} k * p_k + 49.0 * p_55`).
     pub expected_floor: f64,
     /// The clear bin's share of the floor distribution: the run's win
     /// probability as the floors tell it, beside `milestones[3]`. On a
@@ -367,8 +367,9 @@ pub struct SurvivalRead {
 pub const SURV_MILESTONES: usize = 4;
 /// Number of floor distribution bins in `surv` (death floor 0..54 + clear bin 55).
 pub const SURV_BINS: usize = 56;
-/// Representative floor assigned to the clear bin (`SURV_BINS - 1`) in A10 full runs.
-const SURV_CLEAR_FLOOR: f64 = 48.0;
+/// Representative floor assigned to the clear bin (`SURV_BINS - 1`) in A10 full runs:
+/// the floor a won run ends on, past Act 3's second boss.
+pub(crate) const SURV_CLEAR_FLOOR: f64 = 49.0;
 
 impl Output {
     /// The policy: softmax over the candidates.
@@ -1487,7 +1488,7 @@ mod dedup_tests {
         surv[1] = 1.0;   // act2_boss
         surv[2] = 0.0;   // act3_boss1 -> 0.5
         surv[3] = -1.0;  // win
-        // Put equal mass on floor 30 and clear bin (55 -> 48.0): mean = 39.0.
+        // Put equal mass on floor 30 and clear bin (55 -> 49.0): mean = 39.5.
         surv[SURV_MILESTONES + 30] = 0.0;
         surv[SURV_MILESTONES + SURV_BINS - 1] = 0.0;
         let out = Output {
@@ -1500,7 +1501,7 @@ mod dedup_tests {
         let read = out.survival().expect("decoded survival");
         assert!((read.milestones[2] - 0.5).abs() < 1e-6);
         assert!(read.milestones[0] > read.milestones[1] && read.milestones[1] > read.milestones[2]);
-        assert!((read.expected_floor - 39.0).abs() < 1e-3);
+        assert!((read.expected_floor - 39.5).abs() < 1e-3);
         // The clear bin's half, not the win milestone.
         assert!((read.p_clear - 0.5).abs() < 1e-6);
         assert!((read.milestones[3] - 0.268_941).abs() < 1e-5);
