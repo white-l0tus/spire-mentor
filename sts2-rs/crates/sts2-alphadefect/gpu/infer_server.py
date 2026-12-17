@@ -22,8 +22,9 @@ Wire format (little-endian; `src/remote.rs` is the other end):
             (tok_priv is not sent: it is zero, as in the tract model)
   A checkpoint with tactical_calc speaks ADINFER2 instead (sts2eval/adinfer.py):
   hello:    b"ADINFER2", u32 34, 22, 14, TAC_GLOB=24, TAC_CAND=16; then b"TACV", u32 ver if tactical_calc is not 1 (the
-            block's schema version, in the same send: a client that finds nothing after the hello takes version 1)
-  request:  the ADINFER1 request, then f32[24] tac_glob, f32[C*16] tac_cand (the frame's tactical extension block)
+            block's schema version, in the same send: a client that finds nothing after the hello takes version 1).
+            Version 3 has TAC_CAND=19 and adds u32 cap (the node cap of its turn search) after the version.
+  request:  the ADINFER1 request, then f32[24] tac_glob, f32[C*TAC_CAND] tac_cand (the frame's tactical extension block)
   response: u32 C (0xFFFFFFFF = error, then u32 len + utf-8 message), f32 value, f32 aux[2], f32 logits[C], f32 fh[C*5]
 """
 from __future__ import annotations
@@ -43,6 +44,8 @@ import numpy as np
 
 HEADER_INTS, TOK_INTS, TOK_FEATS, CAND_INTS, CAND_FEATS = 34, 5, 22, 5, 14
 TAC_GLOB, TAC_CAND = 24, 16
+TAC_CAND_TURN = 19       # version 3: the turn search's three columns after version 2's
+TURN_CAP = 1024          # the adapter's default node cap (obs::tac::TURN_CAP)
 HELLO = b"ADINFER1" + struct.pack("<III", HEADER_INTS, TOK_FEATS, CAND_FEATS)
 HELLO_TAC = b"ADINFER2" + struct.pack("<IIIII", HEADER_INTS, TOK_FEATS, CAND_FEATS, TAC_GLOB, TAC_CAND)
 HELLO_VER = b"TACV"
@@ -325,6 +328,11 @@ class Net:
         return [(lg[i, :cl[i + 1] - cl[i]], float(val[i]), aux[i], fh[cl[i]:cl[i + 1]]) for i in range(n)]
 
 
+def tac_cand(ver: int) -> int:
+    """Columns of a candidate's tactical row in schema version `ver`."""
+    return TAC_CAND_TURN if ver >= 3 else TAC_CAND
+
+
 def parse_request(buf: bytes | memoryview, S: int, C: int, tactical_calc: int = 0) -> tuple:
     o = 0
 
@@ -341,13 +349,14 @@ def parse_request(buf: bytes | memoryview, S: int, C: int, tactical_calc: int = 
     if not tactical_calc:
         return h, ti, tf, None, ci, cf
     tg = take("<f4", TAC_GLOB, (TAC_GLOB,))
-    tc = take("<f4", C * TAC_CAND, (C, TAC_CAND))
+    w = tac_cand(tactical_calc)
+    tc = take("<f4", C * w, (C, w))
     return h, ti, tf, None, ci, cf, tg, tc
 
 
 def request_len(S: int, C: int, tactical_calc: int = 0) -> int:
     """The bytes of a request after its (S, C) words."""
-    ext = TAC_GLOB + C * TAC_CAND if tactical_calc else 0
+    ext = TAC_GLOB + C * tac_cand(tactical_calc) if tactical_calc else 0
     return 4 * (HEADER_INTS + S * (TOK_INTS + TOK_FEATS) + C * (CAND_INTS + CAND_FEATS) + ext)
 
 
@@ -375,9 +384,18 @@ def server_tactical_calc(net) -> int:
     return int(getattr(contract, "tactical_calc", 0))
 
 
-def hello_bytes(tactical_calc: int) -> bytes:
+def server_turn_cap(net) -> int:
+    """The node cap version 3's turn search was trained with (the contract's `tactical_calc_cap`)."""
+    contract = getattr(getattr(net, "policy", None), "contract", None)
+    return int(getattr(contract, "tactical_calc_cap", 0) or TURN_CAP)
+
+
+def hello_bytes(tactical_calc: int, cap: int = TURN_CAP) -> bytes:
     if not tactical_calc:
         return HELLO
+    if tactical_calc >= 3:
+        dims = struct.pack("<IIIII", HEADER_INTS, TOK_FEATS, CAND_FEATS, TAC_GLOB, tac_cand(tactical_calc))
+        return b"ADINFER2" + dims + HELLO_VER + struct.pack("<II", tactical_calc, cap)
     return HELLO_TAC if tactical_calc == 1 else HELLO_TAC + HELLO_VER + struct.pack("<I", tactical_calc)
 
 
@@ -387,7 +405,7 @@ def serve(a, net: Net) -> None:
     Up to --inflight batches are queued on the device at once, so the next batch is gathered while one runs."""
     path = a.socket
     tac = server_tactical_calc(net)
-    hello = hello_bytes(tac)
+    hello = hello_bytes(tac, server_turn_cap(net))
     try:
         os.unlink(path)
     except FileNotFoundError:

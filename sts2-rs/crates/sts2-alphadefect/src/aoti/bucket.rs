@@ -178,7 +178,7 @@ impl Manifest {
             },
             xmem: on("xmem"),
             domain_calc: on("domain_calc"),
-            tactical_calc: tactical.ver != 0,
+            tactical_calc: tactical.ver,
             obs_format: obs_format.ver,
         };
         let list = |v: &Value, k: &str| -> Result<Vec<Value>, String> {
@@ -237,9 +237,10 @@ impl Manifest {
 /// The tactical block of the manifest in `doc`: `tactical_calc` (or
 /// `tactical_calc_ver`), at the top or in `contract`, as the schema version or
 /// as a switch. A switch alone is version 1: the exports before version 2 have
-/// no more than that.
+/// no more than that. `tactical_calc_cap` beside it is the node cap version 3's
+/// turn search was trained with, the adapter's default when absent.
 fn parse_tactical(doc: &Value) -> Result<Tactical, String> {
-    let (mut switch, mut ver) = (None, None);
+    let (mut switch, mut ver, mut cap) = (None, None, None);
     for (at, of) in [("", doc), ("contract: ", &doc["contract"])] {
         for k in ["tactical_calc", "tactical_calc_ver"] {
             let v = &of[k];
@@ -261,8 +262,21 @@ fn parse_tactical(doc: &Value) -> Result<Tactical, String> {
                 ));
             }
         }
+        let v = &of["tactical_calc_cap"];
+        if !v.is_null() {
+            let here = v.as_u64().ok_or_else(|| format!("{at}tactical_calc_cap={v}"))?;
+            if *cap.get_or_insert(here) != here {
+                return Err(format!(
+                    "{at}tactical_calc_cap={v} disagrees with the manifest's other tactical_calc_cap"
+                ));
+            }
+        }
     }
-    Ok(ver.unwrap_or_else(|| Tactical::unstated(switch == Some(true))))
+    let block = ver.unwrap_or_else(|| Tactical::unstated(switch == Some(true)));
+    match cap {
+        Some(cap) => block.capped(cap).map_err(|e| format!("tactical_calc_cap: {e}")),
+        None => Ok(block),
+    }
 }
 
 /// The observation format of the manifest in `doc`: `obs_format`, at the top
@@ -377,8 +391,8 @@ enum Rows {
 }
 
 impl Field {
-    /// The field's rows, and the values it writes in each.
-    fn layout(self) -> (Rows, usize) {
+    /// The field's rows, and the values it writes in each under contract `c`.
+    fn layout(self, c: &Contract) -> (Rows, usize) {
         use Field as F;
         match self {
             F::TokInts => (Rows::Tokens, TOK_INTS),
@@ -390,7 +404,7 @@ impl Field {
             F::CandInts => (Rows::Cands, CAND_INTS),
             F::CandFeats => (Rows::Cands, CAND_FEATS),
             F::CandDc => (Rows::Cands, CAND_DC),
-            F::CandTc => (Rows::Cands, tac::CAND),
+            F::CandTc => (Rows::Cands, tac::cand_width(c.tactical_calc)),
             F::CandStep | F::CandSlot | F::CandA | F::CandB | F::CandMult | F::DenseFlat => {
                 (Rows::Cands, 1)
             }
@@ -433,7 +447,7 @@ fn check_input(t: &Spec, d: &Dims, c: &Contract) -> Result<(), String> {
         Field::DenseWidth => shape == [d.cands, 0],
         Field::CoreIdx | Field::CoreMask => shape == [d.frames + 1, d.core],
         _ => {
-            let (rows, width) = field.layout();
+            let (rows, width) = field.layout(c);
             let rows = match rows {
                 Rows::Tokens => d.tokens + 1,
                 Rows::Sparse => d.tokens,
@@ -457,7 +471,7 @@ fn check_input(t: &Spec, d: &Dims, c: &Contract) -> Result<(), String> {
     let made = match t.name.split_once('_') {
         Some(("mem", _)) => c.xmem,
         Some((_, "dc")) => c.domain_calc,
-        Some((_, "tc")) => c.tactical_calc,
+        Some((_, "tc")) => c.tactical_calc != 0,
         _ => true,
     };
     if !made {
@@ -647,9 +661,12 @@ impl Input {
     }
 
     fn float_rows<'a, const N: usize>(&mut self, rows: impl Iterator<Item = &'a [f32; N]>) {
-        let pad = self.spec.shape[1] - N;
+        // A row may end in zeros of its own that the tensor has no room for (a narrower
+        // version's tactical block): `check_input` saw to the values that count.
+        let keep = N.min(self.spec.shape[1]);
+        let pad = self.spec.shape[1] - keep;
         for r in rows {
-            self.floats(r.iter().copied());
+            self.floats(r[..keep].iter().copied());
             self.pad(pad);
         }
     }

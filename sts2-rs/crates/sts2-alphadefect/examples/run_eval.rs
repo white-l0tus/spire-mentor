@@ -120,14 +120,21 @@
 //! system's). No server and no Python. The device is the manifest's kind, GPU
 //! 0 by default. A failed call ends the process (no fallback).
 //!
-//! `--tactical-calc 1|2`: the version of the tactical extension block the
+//! `--tactical-calc 1|2|3`: the version of the tactical extension block the
 //! model was trained on, for one that takes the block and does not say. A
-//! compiled checkpoint's manifest and a server's hello name version 2, and then
+//! compiled checkpoint's manifest and a server's hello name version 2 or 3, and then
 //! the frames follow them without the flag (naming another version is an
 //! error); an ONNX export, or a server from before version 2, reads as version
-//! 1. Version 2 tells a Dread boss fight from a Standard one
+//! 1. Version 2 tells a Dread boss fight from a Standard one; version 3 adds the
+//! turn search's three candidate columns
 //! (`fool_alphadefect_adapter::obs::tac`). The record's `tactical_calc` is the
 //! version played.
+//!
+//! `--tactical-calc-cap N`: the nodes version 3's turn search may expand in a
+//! decision, instead of the cap the model was trained with (its manifest's or
+//! server's `tactical_calc_cap`; 1024 when it names none). A smaller one is
+//! faster and leaves more columns at 0. The record's `tactical_calc_cap` is the
+//! cap played.
 //!
 //! `--obs-format 27|28`: the observation format of the frames the runs are
 //! encoded in (`ObsState::set_format`), for a model that does not say. A
@@ -178,7 +185,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fool_alphadefect_adapter::decision::Choice;
-use fool_alphadefect_adapter::obs::{ObsState, FORMAT_VERSION};
+use fool_alphadefect_adapter::obs::{tac, ObsState, FORMAT_VERSION};
 use fool_alphadefect_adapter::run::RunChoice;
 use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
@@ -235,6 +242,8 @@ struct Args {
     infer: String,
     /// `--tactical-calc`: the block's version, for a model that does not say.
     tactical_calc: Option<u32>,
+    /// `--tactical-calc-cap`: the turn search's node cap, over the model's.
+    tactical_calc_cap: Option<u64>,
     /// `--obs-format`: the frames' format, for a model that does not say.
     obs_format: Option<i32>,
     out: Option<PathBuf>,
@@ -312,7 +321,7 @@ impl Args {
 fn usage() -> ! {
     eprintln!(
         "run_eval --seeds FILE [--start I] [--count N] [--shard K/N] [--mode greedy|mcts] \
-         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--tactical-calc 1|2] [--obs-format 27|28] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
+         [--rooms boss|boss,elite|all] [--model ONNX] [--infer tract|remote:SOCKET|aoti:DIR[:GPU|:cpu]] [--tactical-calc 1|2|3] [--tactical-calc-cap N] [--obs-format 27|28] [--out JSONL] [--sims 4000] [--boss-sims 16000] \
          [--trees 4] [--rayon 1] [--max-steps 6000] [--max-run-secs 7200] [--draw-first] [--lethal] [--reorder] [--swap] [--next-lethal] [--rules all] \
          [--no-swap] [--no-next-lethal] [--rules-budget-ms 300] [--veto] [--overblock] \
          [--ad] [--ad-sims 32] [--ad-width 7] [--ad-lam 0.06] [--ad-k 4] [--ad-tau 0.9] [--ad-opt] [--ad-defer] \
@@ -342,6 +351,7 @@ fn parse_from(v: Vec<String>) -> Args {
         model: PathBuf::from("fool_v32260.onnx"),
         infer: "tract".into(),
         tactical_calc: None,
+        tactical_calc_cap: None,
         obs_format: None,
         out: None,
         // The live advisor's budgets (`serve::Settings`, SimAdvisor's flags).
@@ -443,9 +453,11 @@ fn parse_from(v: Vec<String>) -> Args {
                 a.tactical_calc = match next().as_str() {
                     "1" => Some(1),
                     "2" => Some(2),
+                    "3" => Some(3),
                     _ => usage(),
                 }
             }
+            "--tactical-calc-cap" => a.tactical_calc_cap = Some(next().parse().unwrap_or_else(|_| usage())),
             "--obs-format" => {
                 a.obs_format = match next().as_str() {
                     "27" => Some(27),
@@ -2003,6 +2015,15 @@ fn main() {
             });
         }
     }
+    let trained = models[0].tactical();
+    if let Some(cap) = args.tactical_calc_cap {
+        for m in &mut models {
+            m.ask_turn_cap(cap).unwrap_or_else(|e| {
+                eprintln!("run_eval: --tactical-calc-cap {cap}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
     let tactical = models[0].tactical();
     if tactical.ver != 0 {
         let from = match (tactical.stated, args.tactical_calc) {
@@ -2011,6 +2032,15 @@ fn main() {
             (false, None) => "assumed; the model does not say",
         };
         eprintln!("run_eval: tactical block version {} ({from})", tactical.ver);
+    }
+    if tactical.ver >= tac::TAC_VER_TURN {
+        let from = match (args.tactical_calc_cap, trained.cap) {
+            (Some(n), Some(t)) if n != t as u64 => format!("--tactical-calc-cap; the model names {t}"),
+            (_, Some(_)) => "the model's".into(),
+            (Some(_), None) => "--tactical-calc-cap; the model does not say".into(),
+            (None, None) => "the default; the model does not say".into(),
+        };
+        eprintln!("run_eval: turn search cap {} ({from})", tactical.turn_cap());
     }
     if let Some(ver) = args.obs_format {
         for m in &mut models {
@@ -2080,7 +2110,7 @@ fn main() {
 fn first_latches(model: &Model) -> ObsState {
     let mut carry = ObsState::default();
     carry.set_format(model.obs_format().ver);
-    carry.set_tactical(model.tactical().ver);
+    model.tactical().arm(&mut carry);
     carry
 }
 
@@ -2110,6 +2140,9 @@ fn run_record(
     // The model read the tactical block, in this version.
     if model.tactical_calc() {
         rec["tactical_calc"] = json!(model.tactical().ver);
+    }
+    if model.tactical().ver >= tac::TAC_VER_TURN {
+        rec["tactical_calc_cap"] = json!(model.tactical().turn_cap());
     }
     // A format after 27 is recorded; format 27 rows are unchanged.
     if model.obs_format().ver != FORMAT_VERSION {
@@ -2268,8 +2301,11 @@ mod tests {
     #[test]
     fn the_tactical_version_is_the_models_unless_asked() {
         assert_eq!(parse("--dread").tactical_calc, None);
-        for ver in [1, 2] {
+        let p = parse("--tactical-calc 3 --tactical-calc-cap 256");
+        assert_eq!((p.tactical_calc, p.tactical_calc_cap), (Some(3), Some(256)));
+        for ver in [1, 2, 3] {
             let p = parse(&format!("--tactical-calc {ver} --dread --character silent"));
+            assert_eq!(p.tactical_calc_cap, None);
             assert_eq!(p.tactical_calc, Some(ver));
             assert!(p.game_mode == GameMode::Dread && p.character == CharacterId::Silent);
         }
@@ -2425,7 +2461,6 @@ mod tests {
     #[test]
     fn tactical_runs_and_their_ad_worlds_carry_the_block() {
         use sts2_alphadefect::ad_search::Worlds as _;
-        use fool_alphadefect_adapter::obs::tac;
         let _scope = sts2_e2e::build::Scope::enter(GameVersion::V0_114_0);
         sts2_core::event_log::arm_new_combats(true);
         let cfg = RunConfig {
@@ -2435,8 +2470,8 @@ mod tests {
             loop_cut: true,
             route_summary: true,
         };
-        let whole = |f: &fool_alphadefect_adapter::obs::Frame| {
-            f.xg.len() == tac::GLOB && f.xc.len() == f.num_cands() * tac::CAND
+        let whole = |f: &fool_alphadefect_adapter::obs::Frame, ver: u32| {
+            f.xg.len() == tac::GLOB && f.xc.len() == f.num_cands() * tac::cand_width(ver)
         };
         let cases = [
             CharacterId::Fool,
@@ -2447,11 +2482,12 @@ mod tests {
             CharacterId::Ironclad,
         ];
         let modes = [GameMode::Dread, GameMode::Standard];
-        let arms = modes.into_iter().flat_map(|m| [0, 1, 2].map(|v| (m, v)));
+        let arms = modes.into_iter().flat_map(|m| [0, 1, 2, 3].map(|v| (m, v)));
         for (who, (mode, ver)) in cases.into_iter().flat_map(|c| arms.clone().map(move |a| (c, a))) {
             let on = ver != 0;
             let mut carry = ObsState::default();
             carry.set_tactical(ver);
+            carry.set_turn_cap(64);
             let (mut host, mut rm) = Host::new_run_as(carry, &cfg, mode, who).expect("a run");
             assert_eq!(rm.run_state.character_id, who);
             let mut stepped = false;
@@ -2459,7 +2495,7 @@ mod tests {
             for _ in 0..200 {
                 let f = host.observe(&mut rm, stepped).expect("a frame");
                 if on {
-                    assert!(whole(&f.frame), "a frame without the block");
+                    assert!(whole(&f.frame, ver), "a frame without the block");
                 } else {
                     assert!(f.frame.xg.is_empty() && f.frame.xc.is_empty());
                 }
@@ -2471,12 +2507,12 @@ mod tests {
                 stepped = true;
             }
             assert!(out_of_fight > 0 && rm.phase() == Phase::Combat);
-            assert_eq!(host.obs_state().tactical_ver(), ver);
-            // A fight whose dominion is gone, as a boss's: only version 2 tells
+            assert_eq!((host.obs_state().tactical_ver(), host.obs_state().turn_cap()), (ver, 64));
+            // A fight whose dominion is gone, as a boss's: version 1 does not tell
             // it from a Standard one.
             rm.combat.as_mut().expect("a fight").dominion = None;
             let bare = host.observe(&mut rm, true).expect("a frame").frame;
-            let dom_id = if mode.is_dread() && ver == 2 { 13.0 } else { 0.0 };
+            let dom_id = if mode.is_dread() && ver >= 2 { 13.0 } else { 0.0 };
             if on {
                 assert_eq!(bare.xg[tac::g::DOM_ID], dom_id, "{who:?} {mode:?} {ver}");
             }
@@ -2487,7 +2523,7 @@ mod tests {
                 assert_eq!(world.run_state.character_id, who);
                 let f = ws.frame(&w);
                 if on {
-                    assert!(whole(f), "a search frame without the block");
+                    assert!(whole(f, ver), "a search frame without the block");
                     if f.header[sts2_alphadefect::ad_search::hdr::DONE] == 0 {
                         // A card selection's block is the dominion alone.
                         let turn = f.header[sts2_alphadefect::ad_search::hdr::DECISION] == 1;

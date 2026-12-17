@@ -446,7 +446,7 @@ impl RunTrack {
     fn arm(&mut self, model: &Model) {
         let obs = self.host.obs_state_mut();
         obs.set_format(model.obs_format().ver);
-        obs.set_tactical(model.tactical().ver);
+        model.tactical().arm(obs);
     }
 
     /// Keep the fight a `combat_action` just read (its host and latches as

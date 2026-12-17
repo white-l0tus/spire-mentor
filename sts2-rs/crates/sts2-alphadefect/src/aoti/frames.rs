@@ -1,6 +1,7 @@
 //! Observation frames in a file, one after another, each as an `ADINFER2`
 //! request ([`crate::remote`]): little-endian `u32` tokens and candidates,
-//! the header, the token and candidate arrays, the tactical block.
+//! the header, the token and candidate arrays, the tactical block (whose
+//! version the file does not say).
 
 use fool_alphadefect_adapter::obs::{
     tac, Frame, CAND_FEATS, CAND_INTS, HEADER_INTS, TOK_FEATS, TOK_INTS,
@@ -14,7 +15,8 @@ use fool_alphadefect_adapter::obs::{
 pub fn write(out: &mut Vec<u8>, f: &Frame) {
     let (s, c) = (f.num_tokens(), f.num_cands());
     assert!(
-        f.xg.len() == tac::GLOB && f.xc.len() == c * tac::CAND,
+        f.xg.len() == tac::GLOB
+            && [tac::CAND, tac::CAND_TURN].iter().any(|w| f.xc.len() == c * w),
         "no tactical block"
     );
     let ints = |out: &mut Vec<u8>, v: &[i32]| v.iter().for_each(|x| out.extend(x.to_le_bytes()));
@@ -29,12 +31,12 @@ pub fn write(out: &mut Vec<u8>, f: &Frame) {
     floats(out, &f.xc);
 }
 
-/// Every frame in `bytes`.
+/// Every frame in `bytes`, their blocks of version `ver`.
 ///
 /// # Errors
 ///
 /// The file ends inside a frame.
-pub fn read(bytes: &[u8]) -> Result<Vec<Frame>, String> {
+pub fn read(bytes: &[u8], ver: u32) -> Result<Vec<Frame>, String> {
     let mut words = bytes.as_chunks::<4>().0;
     let mut take = |n: usize| -> Result<&[[u8; 4]], String> {
         let (a, b) = words.split_at_checked(n).ok_or("a frame is cut off")?;
@@ -53,7 +55,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Frame>, String> {
         f.ci = ints(take(c * CAND_INTS)?);
         f.cf = floats(take(c * CAND_FEATS)?);
         f.xg = floats(take(tac::GLOB)?);
-        f.xc = floats(take(c * tac::CAND)?);
+        f.xc = floats(take(c * tac::cand_width(ver))?);
         out.push(f);
     }
     Ok(out)

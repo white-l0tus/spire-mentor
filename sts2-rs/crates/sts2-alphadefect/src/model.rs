@@ -56,6 +56,9 @@ pub struct Tactical {
     /// (an ONNX export, a server or a manifest from before version 2) is
     /// version 1.
     pub stated: bool,
+    /// The node cap of version 3's turn search (`tactical_calc_cap`), when the
+    /// model or the caller names one ([`Self::turn_cap`]).
+    pub cap: Option<usize>,
 }
 
 /// The observation formats a model can read: the adapter's
@@ -120,7 +123,7 @@ impl Tactical {
     pub fn unstated(on: bool) -> Self {
         Self {
             ver: if on { tac::TAC_VER } else { 0 },
-            stated: false,
+            ..Self::default()
         }
     }
 
@@ -136,7 +139,11 @@ impl Tactical {
                 tac::TAC_VERS
             ));
         }
-        Ok(Self { ver, stated: true })
+        Ok(Self {
+            ver,
+            stated: true,
+            cap: None,
+        })
     }
 
     /// `ver` in place of the assumed version.
@@ -159,11 +166,63 @@ impl Tactical {
                 self.ver
             ));
         }
+        Ok(Self { ver, ..self })
+    }
+
+    /// The block with `cap` as its turn search's node cap. Unlike the version
+    /// this may differ from what the model was trained on: the columns mean
+    /// the same at every cap, a smaller one leaves more of them at 0.
+    ///
+    /// # Errors
+    ///
+    /// A version without the search, or a cap out of the adapter's range.
+    pub fn capped(self, cap: u64) -> Result<Self, String> {
+        if self.ver < tac::TAC_VER_TURN {
+            return Err(format!(
+                "a turn search cap for tactical block version {}, which has no search",
+                self.ver
+            ));
+        }
+        let ok = usize::try_from(cap).ok().filter(|c| (1..=tac::TURN_CAP_MAX).contains(c));
+        let cap = ok.ok_or_else(|| format!("turn search cap {cap}, want 1 to {}", tac::TURN_CAP_MAX))?;
         Ok(Self {
-            ver,
-            stated: self.stated,
+            cap: Some(cap),
+            ..self
         })
     }
+
+    /// The node cap frames are encoded with: the adapter's default unless one
+    /// is named.
+    #[must_use]
+    pub fn turn_cap(&self) -> usize {
+        self.cap.unwrap_or(tac::TURN_CAP)
+    }
+
+    /// Switch a host's latches to this block.
+    pub fn arm(&self, obs: &mut obs::ObsState) {
+        obs.set_tactical(self.ver);
+        obs.set_turn_cap(self.turn_cap());
+    }
+}
+
+/// The candidate rows of a frame's tactical block in version `ver`.
+///
+/// # Errors
+///
+/// No block, or one of another width (a zero or cut block would be a
+/// different input, silently).
+pub(crate) fn tactical_rows(f: &Frame, ver: u32) -> Result<std::slice::ChunksExact<'_, f32>, String> {
+    let (n, w) = (f.num_cands(), tac::cand_width(ver));
+    if f.xg.len() != tac::GLOB || f.xc.len() != n * w {
+        return Err(format!(
+            "tactical block: {} global values and {} candidate values for {n} candidates, want {} and {} (the host's tactical switch is off, or on another version?)",
+            f.xg.len(),
+            f.xc.len(),
+            tac::GLOB,
+            n * w
+        ));
+    }
+    Ok(f.xc.chunks_exact(w))
 }
 
 /// Frames already evaluated and what the model said: a frame the model
@@ -710,6 +769,16 @@ impl Model {
         Ok(())
     }
 
+    /// Cap version 3's turn search at `cap` nodes ([`Tactical::capped`]).
+    ///
+    /// # Errors
+    ///
+    /// The model reads a version without the search, or `cap` is out of range.
+    pub fn ask_turn_cap(&mut self, cap: u64) -> Result<(), String> {
+        self.tactical = self.tactical.capped(cap)?;
+        Ok(())
+    }
+
     /// The observation format of the frames the model reads: the hosts that
     /// encode them must write it (`ObsState::set_format`). Only a compiled
     /// checkpoint's manifest states one; the others are read as format 27
@@ -1174,18 +1243,14 @@ fn prepare(f: &Frame, sig: Signature) -> Result<(Prepared, Option<Vec<usize>>), 
         extra.push((vec![c, CAND_DC], rows));
     }
     if sig.tactical_calc {
-        let n = f.num_cands();
-        let (rows, rest) = f.xc.as_chunks::<{ tac::CAND }>();
-        if f.xg.len() != tac::GLOB || rows.len() != n || !rest.is_empty() {
-            return Err(format!(
-                "tactical block: {} global values and {} candidate values for {n} candidates (the host's tactical switch is off?)",
-                f.xg.len(),
-                f.xc.len()
-            ));
-        }
+        // An export does not say its version: the frame's width goes in, and the
+        // model refuses one that is not its input's.
+        let wide = f.num_cands() > 0 && f.xc.len() == f.num_cands() * tac::CAND_TURN;
+        let ver = if wide { tac::TAC_VER_TURN } else { tac::TAC_VER };
+        let rows: Vec<&[f32]> = tactical_rows(f, ver)?.collect();
         extra.push((vec![tac::GLOB], f.xg.clone()));
-        let rows = reps.iter().flat_map(|&i| rows[i]).collect();
-        extra.push((vec![c, tac::CAND], rows));
+        let rows = reps.iter().flat_map(|&i| rows[i]).copied().collect();
+        extra.push((vec![c, tac::cand_width(ver)], rows));
     }
     Ok((
         Prepared {
@@ -1322,17 +1387,39 @@ mod tactical_tests {
     /// A version can be named for a model that only says it reads the block.
     #[test]
     fn the_tactical_version_asked_for() {
-        let t = |ver, stated| Tactical { ver, stated };
+        let t = |ver, stated| Tactical { ver, stated, cap: None };
         assert_eq!(Tactical::unstated(true), t(1, false));
         assert_eq!(Tactical::unstated(false), t(0, false));
         assert_eq!(t(1, false).asked(2), Ok(t(2, false)));
         assert_eq!(t(1, false).asked(1), Ok(t(1, false)));
         assert_eq!(t(2, true).asked(2), Ok(t(2, true)));
         assert_eq!(t(0, false).asked(0), Ok(t(0, false)));
-        for (model, ver) in [(t(1, true), 2), (t(2, true), 1), (t(0, false), 1), (t(1, false), 0), (t(1, false), 3)] {
+        assert_eq!(t(1, false).asked(3), Ok(t(3, false)));
+        for (model, ver) in [(t(1, true), 2), (t(2, true), 1), (t(2, true), 3), (t(0, false), 1), (t(1, false), 0), (t(1, false), 4)] {
             assert!(model.asked(ver).is_err(), "{model:?} {ver}");
         }
-        assert!(Tactical::stated(3).is_err());
+        assert_eq!(Tactical::stated(3), Ok(t(3, true)));
+        assert!(Tactical::stated(4).is_err());
+    }
+
+    /// Only version 3 has a search to cap; the hosts get the version and the cap.
+    #[test]
+    fn the_turn_search_cap() {
+        let v3 = Tactical::stated(3).unwrap();
+        let mut host = obs::ObsState::default();
+        for (block, cap) in [(v3, 1024), (v3.capped(256).unwrap(), 256), (v3.capped(1024).unwrap(), 1024)] {
+            assert_eq!(block.turn_cap(), cap);
+            block.arm(&mut host);
+            assert_eq!((host.tactical_ver(), host.turn_cap()), (3, cap));
+        }
+        Tactical::unstated(true).arm(&mut host);
+        assert_eq!((host.tactical_ver(), host.turn_cap()), (1, 1024));
+        for bad in [0, 65537, u64::MAX] {
+            assert!(v3.capped(bad).is_err(), "{bad}");
+        }
+        for ver in 0..=2 {
+            assert!(Tactical::stated(ver).unwrap().capped(256).is_err(), "{ver}");
+        }
     }
 }
 

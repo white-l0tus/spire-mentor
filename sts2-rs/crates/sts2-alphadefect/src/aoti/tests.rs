@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::ops::Range;
 
-use fool_alphadefect_adapter::obs::Frame;
+use fool_alphadefect_adapter::obs::{tac, Frame};
 use serde_json::Value;
 
 use super::bucket::{select, split, Data, Dims, Dtype, Manifest, Packer};
@@ -17,7 +17,7 @@ const ALL: Contract = Contract {
     dedup: true,
     xmem: true,
     domain_calc: true,
-    tactical_calc: true,
+    tactical_calc: 1,
     obs_format: 27,
 };
 const TOLERANCE: f64 = 1e-5;
@@ -43,7 +43,7 @@ impl Fixture {
         let head: Value = serde_json::from_slice(&b[4..n]).expect("the header");
         let end = n + head["frames"].as_u64().unwrap() as usize;
         Self {
-            frames: frames::read(&b[n..end]).expect("the frames"),
+            frames: frames::read(&b[n..end], 1).expect("the frames"),
             blob: b.split_off(end),
             head,
         }
@@ -264,7 +264,8 @@ fn the_manifest_names_the_tactical_version() {
         let mut m = x.head["manifest"].clone();
         edit(&mut m);
         let m = Manifest::parse(&m).expect("a manifest");
-        assert_eq!(m.contract.tactical_calc, m.tactical.ver != 0);
+        assert_eq!(m.contract.tactical_calc, m.tactical.ver);
+        assert_eq!(m.tactical.cap, None);
         (m.tactical.ver, m.tactical.stated)
     };
     assert_eq!(of(&|m| m["contract"]["tactical_calc"] = true.into()), (1, false));
@@ -282,11 +283,46 @@ fn the_manifest_names_the_tactical_version() {
     }
 }
 
+/// A version 3 package: `cand_tc` 19 wide, the cap in the manifest, and the
+/// rows the packer writes are the frames' whole ones.
+#[test]
+fn a_version_3_manifest_takes_nineteen_candidate_columns() {
+    let x = Fixture::load();
+    let mut doc = x.head["manifest"].clone();
+    doc["tactical_calc"] = 3.into();
+    for b in doc["buckets"].as_array_mut().unwrap() {
+        b["input_shapes"]["cand_tc"][1] = tac::CAND_TURN.into();
+    }
+    assert_eq!(Manifest::parse(&doc).unwrap().tactical.turn_cap(), tac::TURN_CAP);
+    doc["tactical_calc_cap"] = 256.into();
+    let m = Manifest::parse(&doc).unwrap();
+    assert_eq!((m.contract.tactical_calc, m.tactical.ver, m.tactical.turn_cap()), (3, 3, 256));
+    doc["contract"]["tactical_calc_cap"] = 512.into();
+    assert!(Manifest::parse(&doc).unwrap_err().contains("disagrees"));
+
+    let mut f = copy(&x.frames[0]);
+    let mut e = Encoded::default();
+    assert!(e.encode(&f, &m.contract).unwrap_err().contains("tactical block"), "16 wide");
+    f.xc = (0..f.num_cands() * tac::CAND_TURN).map(|i| i as f32 + 0.5).collect();
+    assert!(e.encode(&f, &ALL).unwrap_err().contains("tactical block"), "19 wide");
+    let f = copy(&f);
+    e.encode(&f, &m.contract).unwrap();
+    let (_, bucket) = split(&m.buckets, &[&e]).next().unwrap().unwrap();
+    let mut packer = Packer::new(&m.buckets[bucket]);
+    packer.pack(&[&e]);
+    let t = packer.inputs.iter().find(|t| t.spec.name == "cand_tc").unwrap();
+    let Data::F32(got) = &t.data else { panic!("{:?}", t.spec) };
+    for (row, &i) in got.chunks(tac::CAND_TURN).zip(e.scored()) {
+        assert_eq!(row, &f.xc[i as usize * tac::CAND_TURN..][..tac::CAND_TURN]);
+    }
+}
+
 /// A frame of its own (`Frame` is not `Clone`).
 fn copy(f: &Frame) -> Frame {
     let mut b = Vec::new();
     frames::write(&mut b, f);
-    frames::read(&b).unwrap().remove(0)
+    let ver = if f.xc.len() == f.num_cands() * tac::CAND_TURN { 3 } else { 1 };
+    frames::read(&b, ver).unwrap().remove(0)
 }
 
 #[test]
@@ -300,7 +336,7 @@ fn refusals() {
     e.encode(
         &f,
         &Contract {
-            tactical_calc: false,
+            tactical_calc: 0,
             ..ALL
         },
     )
@@ -323,11 +359,15 @@ fn refusals() {
     bad(&|m| m["contract"]["attend"] = true.into(), "attend");
     bad(&|m| m["contract"]["dedup"] = "ooc".into(), "dedup");
     bad(&|m| m["contract"]["domain_calc"] = false.into(), "glob_dc");
-    bad(&|m| m["tactical_calc"] = 3.into(), "tactical_calc: tactical block version 3");
+    bad(&|m| m["tactical_calc"] = 4.into(), "tactical_calc: tactical block version 4");
     bad(&|m| m["tactical_calc"] = (-1).into(), "tactical_calc=-1");
     bad(&|m| m["tactical_calc"] = "2".into(), "tactical_calc=\"2\"");
     bad(&|m| m["tactical_calc"] = 0.into(), "disagrees");
-    bad(&|m| m["contract"]["tactical_calc"] = 3.into(), "version 3");
+    bad(&|m| m["contract"]["tactical_calc"] = 4.into(), "version 4");
+    // Version 3 needs its three more columns in every bucket's `cand_tc`.
+    bad(&|m| m["tactical_calc"] = 3.into(), "cand_tc");
+    bad(&|m| m["tactical_calc_cap"] = 256.into(), "no search");
+    bad(&|m| m["tactical_calc_cap"] = "256".into(), "tactical_calc_cap=\"256\"");
     bad(
         &|m| {
             m["tactical_calc"] = 2.into();

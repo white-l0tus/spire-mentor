@@ -29,8 +29,9 @@ pub struct Contract {
     pub xmem: bool,
     /// The domain calculator's values ([`super::domain_calc`]).
     pub domain_calc: bool,
-    /// The adapter's tactical block: every frame must carry it.
-    pub tactical_calc: bool,
+    /// The adapter's tactical block every frame must carry: its schema
+    /// version, 0 for none.
+    pub tactical_calc: u32,
     /// The observation format (header 0) every frame must be of, 27 or 28.
     pub obs_format: i32,
 }
@@ -154,7 +155,8 @@ pub struct Encoded {
     pub(super) glob_dc: [f32; GLOB_DC],
     pub(super) cand_dc: Vec<[f32; CAND_DC]>,
     pub(super) glob_tc: [f32; tac::GLOB],
-    pub(super) cand_tc: Vec<[f32; tac::CAND]>,
+    /// [`tac::cand_width`] of the contract's version, then zeros.
+    pub(super) cand_tc: Vec<[f32; tac::CAND_TURN]>,
     /// Working space.
     roles: Vec<Role>,
     calc: Calc,
@@ -224,21 +226,14 @@ impl Encoded {
         }
         self.glob_tc = [0.0; tac::GLOB];
         self.cand_tc.clear();
-        if contract.tactical_calc {
-            let rows = f.xc.as_chunks::<{ tac::CAND }>();
-            match <&[f32; tac::GLOB]>::try_from(f.xg.as_slice()) {
-                Ok(glob) if rows.0.len() == self.cands && rows.1.is_empty() => self.glob_tc = *glob,
-                _ => {
-                    return Err(format!(
-                        "tactical block: {} global values and {} candidate values for {} candidates (the host's tactical switch is off?)",
-                        f.xg.len(),
-                        f.xc.len(),
-                        self.cands
-                    ))
-                }
-            }
-            self.cand_tc
-                .extend(self.slot.iter().map(|&i| rows.0[i as usize]));
+        if contract.tactical_calc != 0 {
+            let rows: Vec<&[f32]> = crate::model::tactical_rows(f, contract.tactical_calc)?.collect();
+            self.glob_tc.copy_from_slice(&f.xg);
+            self.cand_tc.extend(self.slot.iter().map(|&i| {
+                let (from, mut row) = (rows[i as usize], [0.0; tac::CAND_TURN]);
+                row[..from.len()].copy_from_slice(from);
+                row
+            }));
         }
         Ok(())
     }

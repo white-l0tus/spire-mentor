@@ -1,6 +1,7 @@
 //! The compiled model against the Python reference, on real frames.
 //!
-//! * `dump --out FRAMES [--frames 240] [--runs 24] [--seed 0]`: random Fool
+//! * `dump --out FRAMES [--frames 240] [--runs 24] [--seed 0]
+//!   [--tactical-calc 1|2|3]`: random Fool
 //!   A10 runs (both builds and both modes, the player kept alive for most of
 //!   them, so that every act is reached), and a sample of their decisions
 //!   spread over the decision kinds and acts
@@ -48,8 +49,8 @@ fn rare(f: &Frame) -> bool {
             })
 }
 
-/// One random run's frames.
-fn play(n: u64, out: &mut Kinds) -> Result<(), String> {
+/// One random run's frames, with the tactical block of version `tactical`.
+fn play(n: u64, tactical: u32, out: &mut Kinds) -> Result<(), String> {
     let mode = if n % 4 == 3 {
         GameMode::Dread
     } else {
@@ -63,7 +64,7 @@ fn play(n: u64, out: &mut Kinds) -> Result<(), String> {
         route_summary: true,
     };
     let mut latches = ObsState::default();
-    latches.set_tactical(1);
+    latches.set_tactical(tactical);
     let (mut host, mut rm) = Host::new_run_after_mode(latches, &cfg, mode)?;
     let mut x = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     // One run in four is the player's own; in the others every decision finds
@@ -125,7 +126,7 @@ fn dump(arg: &dyn Fn(&str, &str) -> String) {
             GameVersion::V0_115_0
         };
         let _scope = sts2_e2e::build::Scope::enter(v);
-        if let Err(e) = play(n, &mut kinds) {
+        if let Err(e) = play(n, num("--tactical-calc", "1") as u32, &mut kinds) {
             eprintln!("run {n}: {e}");
         }
     }
@@ -152,13 +153,15 @@ fn dump(arg: &dyn Fn(&str, &str) -> String) {
 
 fn eval(arg: &dyn Fn(&str, &str) -> String) {
     let bytes = std::fs::read(arg("--frames", "frames.bin")).expect("--frames");
-    let frames = frames::read(&bytes).expect("--frames");
     let num = |k: &str| arg(k, "1").parse::<usize>().expect("a number").max(1);
     let (threads, repeat) = (num("--threads"), num("--repeat"));
     let models = Model::open_shared(&arg("--infer", ""), threads).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2)
     });
+    // The file is of the model's version, or its frames do not parse.
+    let ver = models[0].tactical().ver.max(1);
+    let frames = frames::read(&bytes, ver).expect("--frames");
     let outs: Mutex<Vec<Option<Output>>> = Mutex::new(vec![None; frames.len()]);
     let at = AtomicUsize::new(0);
     let trips = Mutex::new((0, 0));

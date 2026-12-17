@@ -52,7 +52,7 @@ use fool_alphadefect_adapter::{Host, RunConfig};
 use serde_json::{json, Value};
 use sts2_alphadefect::ad_search::{decision_seed, first_index, frame_keys};
 use sts2_alphadefect::ad_world;
-use sts2_alphadefect::model::Model;
+use sts2_alphadefect::model::{Model, Tactical};
 use sts2_core::run_manager::{Phase, RunAction, RunManager};
 use sts2_core::{GameMode, GameVersion};
 
@@ -185,9 +185,9 @@ struct Read {
 
 trait Policy {
     fn read(&self, frames: &[&Frame]) -> Result<Vec<Read>, String>;
-    /// The version of the tactical block the frames carry, 0 for none.
-    fn tactical_ver(&self) -> u32 {
-        0
+    /// The tactical block the frames carry.
+    fn block(&self) -> Tactical {
+        Tactical::default()
     }
 }
 
@@ -204,8 +204,8 @@ impl Policy for Model {
             .collect())
     }
 
-    fn tactical_ver(&self) -> u32 {
-        self.tactical().ver
+    fn block(&self) -> Tactical {
+        self.tactical()
     }
 }
 
@@ -408,14 +408,14 @@ enum Replayed {
 
 /// Replay `tape` as `run_eval` played it, keeping each turn's first decision of
 /// the fight under way, and restore the turn `turns_before` the death turn.
-fn replay(tape: &Tape, tactical: u32, turns_before: u16) -> Replayed {
+fn replay(tape: &Tape, tactical: Tactical, turns_before: u16) -> Replayed {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         replay_inner(tape, tactical, turns_before).unwrap_or_else(Replayed::Mismatch)
     }))
     .unwrap_or_else(|_| Replayed::Mismatch("engine panicked".into()))
 }
 
-fn replay_inner(tape: &Tape, tactical: u32, turns_before: u16) -> Result<Replayed, String> {
+fn replay_inner(tape: &Tape, tactical: Tactical, turns_before: u16) -> Result<Replayed, String> {
     let cfg = RunConfig {
         seed: tape.seed.clone(),
         ascension: 10,
@@ -424,7 +424,7 @@ fn replay_inner(tape: &Tape, tactical: u32, turns_before: u16) -> Result<Replaye
         route_summary: true,
     };
     let mut carry = ObsState::default();
-    carry.set_tactical(tactical);
+    tactical.arm(&mut carry);
     let (mut host, mut rm) = Host::new_run_after_mode(carry, &cfg, tape.mode)?;
     let mut steps = 0usize;
     let mut stepped = false;
@@ -1008,7 +1008,7 @@ fn process(input: &Result<Tape, Skip>, policy: &dyn Policy, args: &Args) -> Reco
     };
     // The table build is set per thread.
     let _scope = sts2_e2e::build::Scope::enter(tape.version);
-    let state = match replay(tape, policy.tactical_ver(), args.turns_before) {
+    let state = match replay(tape, policy.block(), args.turns_before) {
         Replayed::Fatal(s) => s,
         Replayed::OutsideFight => return Record::OutsideFight,
         Replayed::Mismatch(why) => {

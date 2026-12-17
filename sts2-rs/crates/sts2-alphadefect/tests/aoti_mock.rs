@@ -78,7 +78,7 @@ fn real_frames() -> Vec<Frame> {
         .unwrap();
     let n = 4 + u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
     let head: Value = serde_json::from_slice(&b[4..n]).unwrap();
-    frames::read(&b[n..n + head["frames"].as_u64().unwrap() as usize]).unwrap()
+    frames::read(&b[n..n + head["frames"].as_u64().unwrap() as usize], 1).unwrap()
 }
 
 /// The stand-in's loads, frees and runs (of the copy of it in `dir`).
@@ -234,7 +234,7 @@ fn games_are_the_same_four_at_a_time() {
             route_summary: true,
         };
         let mut latches = ObsState::default();
-        latches.set_tactical(model.tactical().ver);
+        model.tactical().arm(&mut latches);
         let (mut host, mut rm) =
             Host::new_run_after_mode(latches, &cfg, GameMode::Standard).unwrap();
         let mut out = Vec::new();

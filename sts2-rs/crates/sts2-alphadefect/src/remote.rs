@@ -11,14 +11,16 @@
 //!
 //! The hello names the layout. `ADINFER1` is the frame alone; `ADINFER2` (a
 //! checkpoint with `tactical_calc`) takes the tactical extension block
-//! after each frame, `f32[24]` then `f32[C x 16]`. The hosts that encode for
+//! after each frame, `f32[24]` then `f32[C x 16]` (`f32[C x 19]` in version 3,
+//! as the hello's last size says). The hosts that encode for
 //! such a server must have the block on
 //! ([`fool_alphadefect_adapter::obs::ObsState::set_tactical`],
 //! [`Remote::tactical`]); the replies are the same.
 //!
 //! The block's schema version is not in the layout. A server of another
 //! version than 1 adds `TACV` and the version (`u32`) to its hello, in the same
-//! write; one that adds nothing is taken for version 1.
+//! write; one that adds nothing is taken for version 1. Version 3 is followed by
+//! the node cap of its turn search (`u32`), which the hosts encode with.
 //!
 //! [`Remote::connect_shared`] opens one connection for several worker threads
 //! (`run_eval --concurrent N`): the requests they make at the same time go out
@@ -120,9 +122,10 @@ impl Remote {
         s.read_exact(&mut magic)
             .map_err(|e| format!("inference server at {}: no hello: {e}", socket.display()))?;
         let frame = [obs::HEADER_INTS, obs::TOK_FEATS, obs::CAND_FEATS];
+        // The tactical block's candidate width depends on the version named after it.
         let (tactical_calc, want): (bool, Vec<usize>) = match &magic {
             MAGIC1 => (false, frame.to_vec()),
-            MAGIC2 => (true, [&frame[..], &[obs::tac::GLOB, obs::tac::CAND]].concat()),
+            MAGIC2 => (true, [&frame[..], &[obs::tac::GLOB]].concat()),
             _ => {
                 return Err(format!(
                     "inference server at {} speaks another protocol: {:?}",
@@ -131,7 +134,7 @@ impl Remote {
                 ))
             }
         };
-        let mut body = vec![0u8; 4 * want.len()];
+        let mut body = vec![0u8; 4 * (want.len() + usize::from(tactical_calc))];
         s.read_exact(&mut body)
             .map_err(|e| format!("inference server at {}: short hello: {e}", socket.display()))?;
         let dims: Vec<usize> = body
@@ -140,12 +143,15 @@ impl Remote {
             .iter()
             .map(|b| u32::from_le_bytes(*b) as usize)
             .collect();
-        if dims != want {
-            return Err(format!(
+        let layout = |want: &[usize]| {
+            Err(format!(
                 "inference server at {} speaks another layout: {:?} {dims:?}, want {want:?}",
                 socket.display(),
                 String::from_utf8_lossy(&magic)
-            ));
+            ))
+        };
+        if !dims.starts_with(&want) {
+            return layout(&want);
         }
         let tactical = if tactical_calc {
             Self::stated_version(&mut s)
@@ -153,6 +159,10 @@ impl Remote {
         } else {
             Tactical::unstated(false)
         };
+        let cand = obs::tac::cand_width(tactical.ver);
+        if tactical_calc && dims.last() != Some(&cand) {
+            return layout(&[&want[..], &[cand]].concat());
+        }
         Ok((s, tactical))
     }
 
@@ -160,7 +170,7 @@ impl Remote {
     /// It writes its whole hello at once, and nothing more before a request:
     /// what is not there by now is not coming.
     fn stated_version(s: &mut UnixStream) -> Result<Tactical, String> {
-        let mut ext = [0u8; 8];
+        let mut ext = [0u8; 12];
         s.set_nonblocking(true).map_err(|e| e.to_string())?;
         let first = s.read(&mut ext);
         s.set_nonblocking(false).map_err(|e| e.to_string())?;
@@ -171,11 +181,18 @@ impl Remote {
             Ok(0) => return Err("closed after its hello".into()),
             n => n.map_err(|e| format!("hello: {e}"))?,
         };
-        let [m @ .., a, b, c, d] = ext;
-        if n != ext.len() || &m != MAGIC_VER {
-            return Err(format!("bytes after the hello: {:?}", &ext[..n]));
+        let words = ext[..n].as_chunks::<4>();
+        match *words.0 {
+            [m, ver, ref cap @ ..] if m == *MAGIC_VER && words.1.is_empty() => {
+                let t = Tactical::stated(u32::from_le_bytes(ver))?;
+                match (t.ver >= obs::tac::TAC_VER_TURN, cap) {
+                    (false, []) => Ok(t),
+                    (true, [cap]) => t.capped(u32::from_le_bytes(*cap).into()),
+                    _ => Err(format!("version {} and {} words after it", t.ver, cap.len())),
+                }
+            }
+            _ => Err(format!("bytes after the hello: {:?}", &ext[..n])),
         }
-        Tactical::stated(u32::from_le_bytes([a, b, c, d]))
     }
 
     /// The tactical extension block the server takes (`ADINFER2`): every
@@ -207,9 +224,10 @@ impl Remote {
     }
 
     /// The request bytes of `f`, and its candidate count. With
-    /// `tactical_calc` the frame's block follows; a frame without one is
-    /// refused (a zero block would be a different input, silently).
-    fn encode(f: &Frame, tactical_calc: bool) -> Result<(Vec<u8>, usize), String> {
+    /// tactical block version `ver` (not 0) the frame's block follows; a frame
+    /// without one of that version is refused (a zero block would be a
+    /// different input, silently).
+    fn encode(f: &Frame, ver: u32) -> Result<(Vec<u8>, usize), String> {
         let s = f.ti.len() / obs::TOK_INTS;
         let c = f.ci.len() / obs::CAND_INTS;
         if f.tf.len() != s * obs::TOK_FEATS || f.cf.len() != c * obs::CAND_FEATS {
@@ -221,14 +239,10 @@ impl Remote {
                 f.cf.len()
             ));
         }
-        if tactical_calc && (f.xg.len() != obs::tac::GLOB || f.xc.len() != c * obs::tac::CAND) {
-            return Err(format!(
-                "tactical block: {} global values and {} candidate values for {c} candidates (the host's tactical switch is off?)",
-                f.xg.len(),
-                f.xc.len()
-            ));
+        if ver != 0 {
+            let _checked = crate::model::tactical_rows(f, ver)?;
         }
-        let ext = if tactical_calc { f.xg.len() + f.xc.len() } else { 0 };
+        let ext = if ver != 0 { f.xg.len() + f.xc.len() } else { 0 };
         let mut req = Vec::with_capacity(
             4 * (2
                 + obs::HEADER_INTS
@@ -251,7 +265,7 @@ impl Remote {
         for x in &f.cf {
             req.extend_from_slice(&x.to_le_bytes());
         }
-        if tactical_calc {
+        if ver != 0 {
             for x in f.xg.iter().chain(&f.xc) {
                 req.extend_from_slice(&x.to_le_bytes());
             }
@@ -270,7 +284,7 @@ impl Remote {
         let mut reqs = Vec::new();
         let mut cs = Vec::with_capacity(fs.len());
         for f in fs {
-            let (r, c) = Self::encode(f, self.tactical.ver != 0)?;
+            let (r, c) = Self::encode(f, self.tactical.ver)?;
             reqs.extend_from_slice(&r);
             cs.push(c);
         }
@@ -440,12 +454,12 @@ mod tests {
         f.tf = vec![0.5; 2 * obs::TOK_FEATS];
         f.ci = vec![1; 3 * obs::CAND_INTS];
         f.cf = vec![0.25; 3 * obs::CAND_FEATS];
-        let (plain, _) = Remote::encode(&f, false).unwrap();
-        assert!(Remote::encode(&f, true).is_err(), "no block");
+        let (plain, _) = Remote::encode(&f, 0).unwrap();
+        assert!(Remote::encode(&f, 1).is_err(), "no block");
         f.xg = (0..obs::tac::GLOB).map(|i| i as f32).collect();
         f.xc = (0..3 * obs::tac::CAND).map(|i| 100.0 + i as f32).collect();
-        assert_eq!(Remote::encode(&f, false).unwrap().0, plain, "ADINFER1 ignores the block");
-        let (req, c) = Remote::encode(&f, true).unwrap();
+        assert_eq!(Remote::encode(&f, 0).unwrap().0, plain, "ADINFER1 ignores the block");
+        let (req, c) = Remote::encode(&f, 1).unwrap();
         assert_eq!(c, 3);
         assert_eq!(&req[..plain.len()], &plain[..]);
         let tail: Vec<f32> = req[plain.len()..]
@@ -457,7 +471,12 @@ mod tests {
         assert_eq!(tail, [f.xg.clone(), f.xc.clone()].concat());
         assert_eq!(req.len() - plain.len(), 96 + 64 * 3);
         f.xc.pop();
-        assert!(Remote::encode(&f, true).is_err(), "a short candidate block");
+        assert!(Remote::encode(&f, 1).is_err(), "a short candidate block");
+        f.xc = (0..3 * obs::tac::CAND_TURN).map(|i| 100.0 + i as f32).collect();
+        assert!(Remote::encode(&f, 2).is_err(), "version 3's rows for version 2");
+        let (req, _) = Remote::encode(&f, 3).unwrap();
+        assert_eq!((&req[..plain.len()], req.len() - plain.len()), (&plain[..], 96 + 76 * 3));
+        assert_eq!(&req[req.len() - 4..], &156f32.to_le_bytes());
     }
 
     /// The hello, from the literal bytes of `sts2eval/adinfer.py`.
@@ -465,7 +484,7 @@ mod tests {
     fn hellos_of_both_protocols_and_refused_ones() {
         let (sock, server) = hello_server("h2", hello_of(b"ADINFER2", &[34, 22, 14, 24, 16]));
         let r = Remote::connect(&sock).unwrap();
-        assert_eq!(r.tactical(), Tactical { ver: 1, stated: false });
+        assert_eq!(r.tactical(), Tactical::unstated(true));
         drop(server.join().unwrap());
         let tacv = |v: u32| {
             let mut h = hello_of(b"ADINFER2", &[34, 22, 14, 24, 16]);
@@ -474,6 +493,12 @@ mod tests {
         };
         for (name, hello) in [
             ("v3", tacv(3)),
+            ("v4", tacv(4)),
+            ("v3w", hello_of(b"ADINFER2", &[34, 22, 14, 24, 19])),
+            ("v3c", [hello_of(b"ADINFER2", &[34, 22, 14, 24, 19]), hello_of(b"TACV", &[3])].concat()),
+            ("v30", [hello_of(b"ADINFER2", &[34, 22, 14, 24, 19]), hello_of(b"TACV", &[3, 0])].concat()),
+            ("v2c", [hello_of(b"ADINFER2", &[34, 22, 14, 24, 16]), hello_of(b"TACV", &[2, 256])].concat()),
+            ("v2w", [hello_of(b"ADINFER2", &[34, 22, 14, 24, 19]), hello_of(b"TACV", &[2])].concat()),
             ("vx", tacv(1)[..34].to_vec()),
             ("vm", hello_of(b"ADINFER2", &[34, 22, 14, 24, 16, 0, 2])),
             ("w2", hello_of(b"ADINFER2", &[34, 22, 14, 24, 15])),
@@ -490,19 +515,24 @@ mod tests {
     /// the replies start where the hello ends, on a blocking stream.
     #[test]
     fn a_server_names_its_tactical_version() {
-        for ver in [1, 2] {
-            let mut hello = hello_of(b"ADINFER2", &[34, 22, 14, 24, 16]);
-            hello.extend_from_slice(b"TACV");
-            hello.extend_from_slice(&u32::to_le_bytes(ver));
+        for (ver, width, cap) in [(1, 16, None), (2, 16, None), (3, 19, Some(256))] {
+            let mut hello = hello_of(b"ADINFER2", &[34, 22, 14, 24, width]);
+            hello.extend(hello_of(b"TACV", &[ver]));
+            if let Some(cap) = cap {
+                hello.extend(u32::to_le_bytes(cap));
+            }
+            let width = width as usize;
             let (sock, server) = hello_server(&format!("tacv{ver}"), hello);
             let mut model =
                 Model::open(&format!("remote:{}", sock.display()), Path::new("x")).unwrap();
-            assert_eq!(model.tactical(), Tactical { ver, stated: true });
-            assert!(model.ask_tactical(3 - ver).is_err(), "it states another");
+            let cap = cap.map(|c| c as usize);
+            assert_eq!(model.tactical(), Tactical { ver, stated: true, cap });
+            assert!(model.ask_tactical(ver % 3 + 1).is_err(), "it states another");
             model.ask_tactical(ver).unwrap();
             let mut s = server.join().unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
             let answer = std::thread::spawn(move || {
-                let mut req = vec![0u8; 4 * (2 + obs::HEADER_INTS + 19 + 24 + 16)];
+                let mut req = vec![0u8; 4 * (2 + obs::HEADER_INTS + 19 + 24 + width)];
                 s.read_exact(&mut req).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 let mut out = 1u32.to_le_bytes().to_vec();
@@ -515,7 +545,7 @@ mod tests {
                 ci: vec![1; obs::CAND_INTS],
                 cf: vec![0.0; obs::CAND_FEATS],
                 xg: vec![0.0; obs::tac::GLOB],
-                xc: vec![0.0; obs::tac::CAND],
+                xc: vec![0.0; width],
                 ..Frame::default()
             };
             let o = model.eval(&f).unwrap();

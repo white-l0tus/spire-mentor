@@ -1291,7 +1291,7 @@ fn main() {
         }, args.game_mode, args.character)
         .expect("new run");
         host.obs_state_mut().set_format(model.obs_format().ver);
-        host.obs_state_mut().set_tactical(model.tactical().ver);
+        model.tactical().arm(host.obs_state_mut());
         if let Some(hp) = args.hp {
             rm.debug_set_player(Some(hp), Some(hp), None);
         }

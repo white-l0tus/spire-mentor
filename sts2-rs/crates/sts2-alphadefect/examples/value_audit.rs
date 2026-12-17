@@ -58,6 +58,7 @@ struct Args {
     game_mode: GameMode,
     obs_format: Option<i32>,
     tactical_calc: Option<u32>,
+    tactical_calc_cap: Option<u64>,
     concurrent: usize,
     rewards: Rewards,
 }
@@ -92,6 +93,7 @@ fn parse() -> Args {
         game_mode: GameMode::Standard,
         obs_format: None,
         tactical_calc: None,
+        tactical_calc_cap: None,
         concurrent: 1,
         rewards: Rewards::default(),
     };
@@ -124,6 +126,7 @@ fn parse() -> Args {
             "--game-mode" => a.game_mode = GameMode::parse(&x).expect("game-mode"),
             "--obs-format" => a.obs_format = Some(x.parse().expect("obs-format")),
             "--tactical-calc" => a.tactical_calc = Some(x.parse().expect("tactical-calc")),
+            "--tactical-calc-cap" => a.tactical_calc_cap = Some(x.parse().expect("tactical-calc-cap")),
             "--concurrent" => a.concurrent = x.parse::<usize>().expect("concurrent").max(1),
             "--rewards" => {
                 let parts: Vec<f64> = x.split(',').map(|p| p.parse().expect("reward float")).collect();
@@ -288,7 +291,7 @@ fn play(
 ) -> Value {
     let mut carry = ObsState::default();
     carry.set_format(model.obs_format().ver);
-    carry.set_tactical(model.tactical().ver);
+    model.tactical().arm(&mut carry);
     let (mut host, mut rm) = match Host::new_run_as(
         carry,
         &RunConfig {
@@ -488,6 +491,14 @@ fn main() {
         for m in &mut models {
             m.ask_tactical(ver).unwrap_or_else(|e| {
                 eprintln!("value_audit: --tactical-calc {ver}: {e}");
+                std::process::exit(2)
+            });
+        }
+    }
+    if let Some(cap) = args.tactical_calc_cap {
+        for m in &mut models {
+            m.ask_turn_cap(cap).unwrap_or_else(|e| {
+                eprintln!("value_audit: --tactical-calc-cap {cap}: {e}");
                 std::process::exit(2)
             });
         }
